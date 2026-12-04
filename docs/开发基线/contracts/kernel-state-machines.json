@@ -1,6 +1,6 @@
 {
   "version": "2.0-rc2",
-  "note": "Normative transitions for these four aggregates only. Same-state heartbeats, budget and other operations use command invariants in domain design. Event names describe corresponding domain change; one event per aggregate version. For Task.Created on READY or retry use lifecycle payload with previous/current state; preserve event compatibility via v1.1 payload version.",
+  "note": "Normative transitions for listed aggregates. Heartbeats and same-state effects use command invariants. Task/Lease/Run, method and publication events belong to separate aggregates. Event payloads name state changes and exact versions; no historical event rewrite.",
   "models": {
     "Task": {
       "initial": "CREATED",
@@ -15,7 +15,7 @@
           "from": "CREATED",
           "to": "READY",
           "command": "activate_task",
-          "event": "Task.Created",
+          "event": "Task.Ready",
           "guards": [
             "dependencies_satisfied",
             "frozen_if_formal"
@@ -38,7 +38,7 @@
           "from": "LEASED",
           "to": "RUNNING",
           "command": "start_run",
-          "event": "Task.Claimed",
+          "event": "Task.Started",
           "guards": [
             "live_lease",
             "fence"
@@ -48,7 +48,7 @@
           "from": "LEASED",
           "to": "SUBMITTED",
           "command": "submit",
-          "event": "Artifact.Submitted",
+          "event": "Task.Submitted",
           "guards": [
             "live_lease",
             "artifact_verified",
@@ -59,7 +59,7 @@
           "from": "RUNNING",
           "to": "SUBMITTED",
           "command": "submit",
-          "event": "Artifact.Submitted",
+          "event": "Task.Submitted",
           "guards": [
             "live_lease",
             "artifact_verified",
@@ -70,7 +70,7 @@
           "from": "SUBMITTED",
           "to": "VALIDATING",
           "command": "begin_validation",
-          "event": "Artifact.Submitted",
+          "event": "Task.ValidationStarted",
           "guards": [
             "validation_job_current"
           ]
@@ -89,7 +89,7 @@
           "from": "VALIDATING",
           "to": "REJECTED",
           "command": "reject_validation",
-          "event": "Artifact.Validated",
+          "event": "Task.Rejected",
           "guards": [
             "validation_job_current",
             "protocol_failed"
@@ -99,7 +99,7 @@
           "from": "LEASED",
           "to": "RETRY",
           "command": "release_retry",
-          "event": "Lease.Released",
+          "event": "Task.RetryScheduled",
           "guards": [
             "close_lease",
             "settle_known",
@@ -111,7 +111,7 @@
           "from": "LEASED",
           "to": "RETRY",
           "command": "expire_retry",
-          "event": "Lease.Expired",
+          "event": "Task.RetryScheduled",
           "guards": [
             "db_clock_expired",
             "close_lease",
@@ -136,7 +136,7 @@
           "from": "RUNNING",
           "to": "RETRY",
           "command": "release_retry",
-          "event": "Lease.Released",
+          "event": "Task.RetryScheduled",
           "guards": [
             "close_lease",
             "settle_known",
@@ -148,7 +148,7 @@
           "from": "RUNNING",
           "to": "RETRY",
           "command": "expire_retry",
-          "event": "Lease.Expired",
+          "event": "Task.RetryScheduled",
           "guards": [
             "db_clock_expired",
             "close_lease",
@@ -173,7 +173,7 @@
           "from": "RETRY",
           "to": "READY",
           "command": "retry_ready",
-          "event": "Task.Created",
+          "event": "Task.Ready",
           "guards": [
             "backoff_due",
             "authorized_project",
@@ -193,7 +193,7 @@
           "from": "CREATED",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -205,7 +205,7 @@
           "from": "READY",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -217,7 +217,7 @@
           "from": "LEASED",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -229,7 +229,7 @@
           "from": "RUNNING",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -241,7 +241,7 @@
           "from": "SUBMITTED",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -253,7 +253,7 @@
           "from": "VALIDATING",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -265,7 +265,7 @@
           "from": "RETRY",
           "to": "CANCELLED",
           "command": "cancel_task",
-          "event": "Task.Failed",
+          "event": "Task.Cancelled",
           "guards": [
             "authorized_cancel",
             "fence_any_live_lease",
@@ -336,7 +336,7 @@
           "from": "PROPOSED",
           "to": "SANDBOX_READY",
           "command": "admit_method_trial",
-          "event": "Method.ValidationRecorded",
+          "event": "Method.TrialAdmitted",
           "guards": [
             "bounded_pilot",
             "safe_manifest",
@@ -356,7 +356,7 @@
           "from": "SANDBOX_READY",
           "to": "TESTED",
           "command": "record_method_trial",
-          "event": "Method.ValidationRecorded",
+          "event": "Method.TrialCompleted",
           "guards": [
             "trial_complete",
             "source_and_budget"
@@ -519,6 +519,156 @@
             "approved_replacement",
             "explicit_old_version",
             "invalidate_projection"
+          ]
+        }
+      ]
+    },
+    "Session": {
+      "initial": "open",
+      "terminal": [
+        "closed",
+        "expired"
+      ],
+      "edges": [
+        {
+          "from": "open",
+          "to": "suspended",
+          "command": "suspend_session",
+          "event": "Session.Interrupted",
+          "guards": [
+            "unknown_action_or_fence"
+          ]
+        },
+        {
+          "from": "open",
+          "to": "closed",
+          "command": "close_session",
+          "event": "Session.Closed",
+          "guards": [
+            "no_pending_action",
+            "authorized"
+          ]
+        },
+        {
+          "from": "open",
+          "to": "expired",
+          "command": "expire_session",
+          "event": "Session.Interrupted",
+          "guards": [
+            "lease_or_grant_expired"
+          ]
+        },
+        {
+          "from": "suspended",
+          "to": "closed",
+          "command": "abort_session",
+          "event": "Session.Closed",
+          "guards": [
+            "archive_committed_trace",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "suspended",
+          "to": "expired",
+          "command": "expire_session",
+          "event": "Session.Interrupted",
+          "guards": [
+            "lease_or_grant_expired",
+            "retain_unknown"
+          ]
+        }
+      ]
+    },
+    "Action": {
+      "initial": "INTENT",
+      "terminal": [
+        "COMMITTED",
+        "ABANDONED"
+      ],
+      "edges": [
+        {
+          "from": "INTENT",
+          "to": "COMMITTED",
+          "command": "commit_action",
+          "event": "Session.Stepped",
+          "guards": [
+            "verified_receipt",
+            "atomic_world_version_and_ledger"
+          ]
+        },
+        {
+          "from": "INTENT",
+          "to": "NOT_EXECUTED",
+          "command": "record_not_executed",
+          "event": "Action.NotExecuted",
+          "guards": [
+            "trusted_negative_receipt",
+            "release_action_hold"
+          ]
+        },
+        {
+          "from": "INTENT",
+          "to": "UNKNOWN",
+          "command": "mark_uncertain",
+          "event": "Action.Uncertain",
+          "guards": [
+            "missing_receipt",
+            "suspend_session",
+            "retain_hold"
+          ]
+        },
+        {
+          "from": "UNKNOWN",
+          "to": "COMMITTED",
+          "command": "reconcile_executed",
+          "event": "Action.Reconciled",
+          "guards": [
+            "trusted_receipt",
+            "no_new_execution",
+            "settle_once"
+          ]
+        },
+        {
+          "from": "UNKNOWN",
+          "to": "NOT_EXECUTED",
+          "command": "reconcile_not_executed",
+          "event": "Action.Reconciled",
+          "guards": [
+            "trusted_negative_receipt",
+            "release_action_hold"
+          ]
+        },
+        {
+          "from": "UNKNOWN",
+          "to": "ABANDONED",
+          "command": "close_unresolved",
+          "event": "Action.Reconciled",
+          "guards": [
+            "governance_approval",
+            "conservative_accounting",
+            "not_observation"
+          ]
+        },
+        {
+          "from": "NOT_EXECUTED",
+          "to": "INTENT",
+          "command": "retry_same_command",
+          "event": "Action.IntentRegistered",
+          "guards": [
+            "same_digest",
+            "same_command_id",
+            "live_authorization",
+            "reserve_action"
+          ]
+        },
+        {
+          "from": "NOT_EXECUTED",
+          "to": "ABANDONED",
+          "command": "abandon_action",
+          "event": "Action.NotExecuted",
+          "guards": [
+            "archive_reason"
           ]
         }
       ]

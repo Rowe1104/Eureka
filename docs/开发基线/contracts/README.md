@@ -14,3 +14,5 @@
 - [状态机](kernel-state-machines.json)：Task、ResearchPermit、Method、Publication 的命令与守卫。
 - [方法及策略内部 Schema](method-strategy.schema.json)：候选、版本、验证、审批与策略试验记录，不是新公网接口。
 - [检查入口](../../../tools/check_contracts.py)：完整 YAML/OpenAPI/JSON Schema 及引用/示例、注册表、状态机检查。使用 [依赖清单](../../../tools/requirements-contracts.txt)；实际运行日志以 CI 或本地命令为准。
+
+本轮状态机已包含 Task、ResearchPermit、Method、Publication、Session、Action 六个聚合；事件注册表不重复使用旧创建/提交事件表达其他状态。运行检查：在有 Git 历史的仓库根目录，安装 tools/requirements-contracts.txt 后执行 `python tools/check_contracts.py`；兼容性基线锁定到 RC1 提取后的 commit 9096b6f25cf5e743c8a450d83bfc1f27f68e3bc7。CI 检查并非真实运行验收。

@@ -45,7 +45,24 @@
     "Method.ActivationChanged",
     "Strategy.ActivationChanged",
     "Publication.Withdrawn",
-    "GlobalGate.Changed"
+    "GlobalGate.Changed",
+    "Task.Ready",
+    "Task.Started",
+    "Task.Submitted",
+    "Task.ValidationStarted",
+    "Task.Rejected",
+    "Task.Cancelled",
+    "Task.RetryScheduled",
+    "Method.TrialAdmitted",
+    "Method.TrialCompleted",
+    "Session.Opened",
+    "Action.IntentRegistered",
+    "Action.Uncertain",
+    "Action.Reconciled",
+    "Action.NotExecuted",
+    "Workflow.Revised",
+    "Lead.Revised",
+    "Run.Closed"
   ],
   "consumers": {
     "Research": [
@@ -58,7 +75,11 @@
       "Judgment.Appended",
       "Research.Stalled",
       "Method.ActivationChanged",
-      "Strategy.ActivationChanged"
+      "Strategy.ActivationChanged",
+      "Lead.Revised",
+      "Task.Rejected",
+      "Task.Cancelled",
+      "Method.TrialCompleted"
     ],
     "Decision": [
       "Proposal.Received",
@@ -75,21 +96,29 @@
       "Strategy.ActivationChanged",
       "Authorization.Revoked",
       "GlobalGate.Changed",
-      "Project.Resumed"
+      "Project.Resumed",
+      "Task.Ready",
+      "Task.Rejected",
+      "Task.Cancelled",
+      "Task.RetryScheduled",
+      "Run.Closed",
+      "Lease.Released",
+      "Observation.Registered"
     ],
     "Workflow": [
       "Task.Completed",
+      "Task.Rejected",
       "Task.Failed",
+      "Task.Cancelled",
       "Lease.Expired",
-      "Task.Created",
       "Plan.Submitted",
       "ResearchPermit.Issued"
     ],
     "Validation": [
-      "Artifact.Submitted",
-      "Task.Completed",
+      "Task.Submitted",
       "Snapshot.Frozen",
-      "Method.Proposed"
+      "Method.Proposed",
+      "Method.TrialAdmitted"
     ],
     "Projection": [
       "Goal.Created",
@@ -133,36 +162,60 @@
       "Method.ActivationChanged",
       "Strategy.ActivationChanged",
       "Publication.Withdrawn",
-      "GlobalGate.Changed"
+      "GlobalGate.Changed",
+      "Task.Ready",
+      "Task.Started",
+      "Task.Submitted",
+      "Task.ValidationStarted",
+      "Task.Rejected",
+      "Task.Cancelled",
+      "Task.RetryScheduled",
+      "Method.TrialAdmitted",
+      "Method.TrialCompleted",
+      "Session.Opened",
+      "Action.IntentRegistered",
+      "Action.Uncertain",
+      "Action.Reconciled",
+      "Action.NotExecuted",
+      "Workflow.Revised",
+      "Lead.Revised",
+      "Run.Closed"
     ],
     "Recovery": [
       "Authorization.Revoked",
       "Project.Paused",
       "GlobalGate.Changed",
       "Publication.Withdrawn",
-      "Method.ActivationChanged"
+      "Method.ActivationChanged",
+      "Action.Uncertain",
+      "Action.Reconciled",
+      "Run.Closed"
     ]
   },
   "scans": [
     {
       "name": "observation_window",
       "key": "project+goal+pack_version+subject_config+window",
-      "event": "ObservationWindow.Due"
+      "event": "ObservationWindow.Due",
+      "command": "mark_window_due"
     },
     {
       "name": "lease_expiry",
       "key": "task+generation",
-      "event": "Lease.Expired"
+      "event": "Lease.Expired",
+      "command": "expire_lease"
     },
     {
       "name": "permit_expiry",
       "key": "permit+version",
-      "event": "ResearchPermit.Closed"
+      "event": "ResearchPermit.Closed",
+      "command": "expire_permit"
     },
     {
       "name": "stalled_research",
       "key": "project+branch+stall_window+policy",
-      "event": "Research.Stalled"
+      "event": "Research.Stalled",
+      "command": "mark_stalled"
     }
   ],
   "invariants": [
@@ -172,6 +225,9 @@
     "projection rebuild disables side effects",
     "no global total order assumed; per aggregate version contiguous",
     "ResearchDecision.Committed and ResearchPermit.Issued do not wake Decision to prevent feedback loops",
-    "read v1.0 unchanged; do not rewrite historical event bytes or create duplicate events"
+    "read v1.0 unchanged; do not rewrite historical event bytes or create duplicate events",
+    "scans issue idempotent commands and never publish a transition event before the corresponding transaction commits",
+    "Task.Submitted triggers validation; Task.Completed is terminal accepted, never a validation request",
+    "worker follow-up schedules keyed by observed version; same cause cannot requeue itself indefinitely"
   ]
 }

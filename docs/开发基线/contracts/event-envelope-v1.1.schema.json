@@ -49,7 +49,24 @@
         "Method.ActivationChanged",
         "Strategy.ActivationChanged",
         "Publication.Withdrawn",
-        "GlobalGate.Changed"
+        "GlobalGate.Changed",
+        "Task.Ready",
+        "Task.Started",
+        "Task.Submitted",
+        "Task.ValidationStarted",
+        "Task.Rejected",
+        "Task.Cancelled",
+        "Task.RetryScheduled",
+        "Method.TrialAdmitted",
+        "Method.TrialCompleted",
+        "Session.Opened",
+        "Action.IntentRegistered",
+        "Action.Uncertain",
+        "Action.Reconciled",
+        "Action.NotExecuted",
+        "Workflow.Revised",
+        "Lead.Revised",
+        "Run.Closed"
       ]
     },
     "event_id": {
