@@ -95,8 +95,11 @@ def upgrade() -> None:
             visibility text NOT NULL DEFAULT 'governance' CHECK (visibility IN ('governance','controlled','project')),
             source_refs uuid[] NOT NULL DEFAULT '{}',
             FOREIGN KEY (project_id, policy_version) REFERENCES policy_version(project_id,id),
+            FOREIGN KEY (project_id, causation_id) REFERENCES domain_event(project_id,id),
             UNIQUE (project_id,id), UNIQUE (project_id,aggregate_type,aggregate_id,aggregate_version)
         );
+        ALTER TABLE deny_pending ADD FOREIGN KEY (project_id,causation_id)
+            REFERENCES domain_event(project_id,id);
         CREATE TABLE outbox (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(), project_id uuid NOT NULL,
             event_id uuid NOT NULL, destination text NOT NULL,

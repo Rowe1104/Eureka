@@ -184,7 +184,9 @@ def _fence(ctx: CommandContext, global_gate: Gate, project: Gate) -> None:
         raise Rejected("stale_generation")
 
 
-def _replay(db: Connection, ctx: CommandContext, request: str) -> UUID | None:
+def _replay(
+    db: Connection, ctx: CommandContext, request: str, grant: Grant | None = None
+) -> UUID | None:
     row = db.execute(
         """SELECT request_sha256,event_id FROM audit
                        WHERE project_id=%s AND actor_id=%s AND command_id=%s AND event_id IS NOT NULL""",
@@ -192,6 +194,8 @@ def _replay(db: Connection, ctx: CommandContext, request: str) -> UUID | None:
     ).fetchone()
     if row is None:
         return None
+    if grant is not None and Scope.READ not in grant.scopes:
+        raise Rejected("forbidden")
     digest, event = row
     if digest != request:
         raise Rejected("command_conflict")
@@ -367,12 +371,6 @@ class PostgresAuthority:
         with self._authorized(ctx, Scope.READ) as (_, project, _grant):
             return project.policy_id
 
-    @contextmanager
-    def authorized_transaction(self, ctx: CommandContext, scope: Scope) -> Iterator[Connection]:
-        """Trusted adapter extension point. Keep business locks after the shared authority prefix."""
-        with self._authorized(ctx, scope) as (db, _project_gate, _grant):
-            yield db
-
     @_retry_contention
     def create_project(self, ctx: CommandContext, manifest: Manifest, owner: Consent) -> UUID:
         request = _request(ctx, "create_project", [asdict(manifest), asdict(owner)])
@@ -397,15 +395,16 @@ class PostgresAuthority:
                 raise Rejected("gate_closed")
             policy = uuid4()
             created = db.execute(
-                """INSERT INTO project VALUES (%s,'open',0,%s)
+                """INSERT INTO project(id,state,generation,policy_id) VALUES (%s,'open',0,%s)
                                   ON CONFLICT(id) DO NOTHING RETURNING id""",
                 (ctx.project, policy),
             ).fetchone()
             if created is None:
                 project = _project(db, ctx.project)
-                _authorize(db, ctx, _grants(db, ctx)[ctx.grant], Scope.ADMIN)
+                grant = _grants(db, ctx)[ctx.grant]
+                _authorize(db, ctx, grant, Scope.ADMIN)
                 _fence(ctx, gate, project)
-                if project.state == "open" and (event := _replay(db, ctx, request)):
+                if project.state == "open" and (event := _replay(db, ctx, request, grant)):
                     return event
                 raise Rejected("project_exists")
             _insert_grant(db, ctx, owner)
@@ -427,7 +426,7 @@ class PostgresAuthority:
     def issue_grant(self, ctx: CommandContext, consent: Consent) -> UUID:
         request = _request(ctx, "issue_grant", asdict(consent))
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
-            if event := _replay(db, ctx, request):
+            if event := _replay(db, ctx, request, grant):
                 return event
             if (
                 ctx.expected_version != 0
@@ -454,8 +453,8 @@ class PostgresAuthority:
     @_retry_contention
     def update_policy(self, ctx: CommandContext, manifest: Manifest) -> UUID:
         request = _request(ctx, "update_policy", asdict(manifest))
-        with self._authorized(ctx, Scope.POLICY, write_project=True) as (db, project, _grant):
-            if event := _replay(db, ctx, request):
+        with self._authorized(ctx, Scope.POLICY, write_project=True) as (db, project, grant):
+            if event := _replay(db, ctx, request, grant):
                 return event
             (version,) = _one(
                 db.execute(
@@ -508,7 +507,8 @@ class PostgresAuthority:
             project = _project(db, ctx.project, exclusive=kind == Denial.PAUSE)
             grants = _grants(db, ctx, target if kind == Denial.REVOKE else None)
             caller = grants[ctx.grant]
-            _authorize(db, ctx, caller, Scope.ADMIN)
+            self_revocation = kind == Denial.REVOKE and target == ctx.grant
+            _authorize(db, ctx, caller, Scope.READ if self_revocation else Scope.ADMIN)
             if kind == Denial.STOP_ALL and (
                 target != GLOBAL_GATE
                 or not _one(db.execute("SELECT may_stop_all FROM actor WHERE id=%s", (ctx.actor,)))[
@@ -521,10 +521,12 @@ class PostgresAuthority:
             _fence(ctx, gate, project)
             existing = _stored(db, ctx.project, ctx.command_id)
             if existing is not None:
+                if Scope.READ not in caller.scopes:
+                    raise Rejected("forbidden")
                 if existing.request_sha256 != request:
                     raise Rejected("command_conflict")
                 return existing.fact()
-            if _replay(db, ctx, request) is not None:
+            if _replay(db, ctx, request, caller) is not None:
                 raise Rejected("command_conflict")
             if kind == Denial.REVOKE:
                 subject = grants[target]

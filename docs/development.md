@@ -33,7 +33,7 @@ docker compose -p eureka-dev down
 
 拒绝命令使用 command_id 作固定事实 ID。第一笔事务持久化 deny_pending、即时作用域屏障及审计。独立账本端口在提交后追加并验证签名回执，第二笔事务核对事实、摘要和版本，更新代次或撤权版本并追加确认、审计与事件。失败保留屏障。受信恢复器可在进程重启后按项目及事实 ID 取回原事实，再以同一独立回执完成确认。全局 StopAll 还要求具名系统停机权限。当前没有生产独立账本适配器，生产灾备和含独立审批、风险检查的 ResumeAll 属 DEV-027；全局停机后保持关闭。实库测试中的独立回执使用合成值。
 
-隔离验证使用锁定的 PostgreSQL 16 容器，每例新建随机测试库后运行 Alembic，结束时回收该库和专属角色。实库用例覆盖复合外键、RLS、追加写权限、旧凭据、重放、暂停与业务命令互斥、进程重新连接后的拒绝及 Outbox 写失败整笔回滚。测试通过 `pg_blocking_pids` 确认阻塞关系。标准入口为 `bash tools/check_compose.sh`；已启动的隔离验证栈可定向运行以下命令。
+隔离验证使用锁定的 PostgreSQL 16 容器。事务与迁移用例各自新建随机测试库，结束时回收该库和专属角色。持久性用例将未确认的拒绝事实写入测试栈，验证独立开发栈不可见，并在数据库容器重建后使用原凭据复核屏障。其余用例覆盖复合外键、RLS、追加写权限、旧凭据、重放、暂停与业务命令互斥和 Outbox 写失败整笔回滚。测试通过 `pg_blocking_pids` 确认阻塞关系。标准入口为 `bash tools/check_compose.sh`；已启动的隔离验证栈可定向运行以下命令。
 
 ```bash
 docker compose --env-file .env.test.example -f compose.yaml -p eureka-test run --rm verify pytest -v tests/integration/test_authority.py
