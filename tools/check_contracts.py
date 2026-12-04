@@ -1,6 +1,7 @@
 """Eureka pre-development contract checks. No network or production access."""
 from pathlib import Path
 import json
+import re
 from collections import Counter
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
@@ -121,6 +122,70 @@ def check_kernel(event, spec):
         assert all(e["from"] in reachable for e in model["edges"]), name
         count += len(seen)
     print(f"Kernel: {len(r['event_types'])} event types, {len(m['models'])} machines, {count} transitions.")
+def check_design():
+    docs = CONTRACTS.parent
+    plan = (docs / "15-开发任务计划.md").read_text(encoding="utf-8")
+    inv = (docs / "18-系统架构不变量规范.md").read_text(encoding="utf-8")
+    seq = (docs / "19-核心业务交互时序设计.md").read_text(encoding="utf-8")
+    risk = (docs / "20-系统风险分析与FMEA.md").read_text(encoding="utf-8")
+    tc = (docs / "06-测试用例.md").read_text(encoding="utf-8")
+    tasks = {}
+    def expand(field, prefix, width):
+        found = set()
+        pattern = rf"\b{prefix}-(\d{{{width}}})(?:[～–](\d{{{width}}}))?((?:,\d{{{width}}})*)"
+        for start, end, extra in re.findall(pattern, field):
+            found.update(range(int(start), int(end or start) + 1))
+            found.update(int(x) for x in extra.split(",") if x)
+        return found
+    for line in plan.splitlines():
+        if re.match(r"^\| DEV-\d{3} \|", line):
+            fields = [x.strip() for x in line.strip("|").split("|")]
+            assert len(fields) == 4, line
+            ident = int(fields[0][4:])
+            assert ident not in tasks, ident
+            tasks[ident] = expand(fields[2], "DEV", 3)
+    assert set(tasks) == set(range(32)), "DEV IDs"
+    visiting, done = set(), set()
+    def visit(ident):
+        assert ident in tasks and ident not in visiting, f"Invalid/cyclic task dependency: {ident}"
+        if ident in done:
+            return
+        visiting.add(ident)
+        for dep in tasks[ident]:
+            visit(dep)
+        visiting.remove(ident)
+        done.add(ident)
+    for ident in tasks:
+        visit(ident)
+    assert 13 in tasks[21] and 26 in tasks[25] and 6 in tasks[7]
+    tc_ids = {int(x) for x in re.findall(r"\bTC-(\d{2})\b", tc)}
+    assert set(range(1, 36)) <= tc_ids
+    inv_ids = set()
+    for line in inv.splitlines():
+        if re.match(r"^\| INV-\d{3} \|", line):
+            fields = [x.strip() for x in line.strip("|").split("|")]
+            assert len(fields) == 6, line
+            ident = int(fields[0][4:])
+            assert ident not in inv_ids
+            inv_ids.add(ident)
+            dev_refs = expand(fields[4], "DEV", 3)
+            tc_refs = expand(fields[5], "TC", 2)
+            assert dev_refs and dev_refs <= set(tasks), line
+            assert tc_refs and tc_refs <= tc_ids, line
+    assert inv_ids == set(range(1, 35))
+    assert {int(x) for x in re.findall(r"^### SEQ-(\d{2})", seq, re.M)} == set(range(1, 16))
+    assert {int(x) for x in re.findall(r"^\| F-(\d{2}) \|", risk, re.M)} == set(range(1, 25))
+    checked = 0
+    for path in [ROOT / "README.md", ROOT / "AGENTS.md", *docs.rglob("*.md")]:
+        for link in re.findall(r"\[[^\]\n]*\]\(([^)\n]+)\)", path.read_text(encoding="utf-8")):
+            if re.match(r"^(https?:|mailto:|#|<|/)", link):
+                continue
+            target = link.split("#", 1)[0]
+            if target:
+                assert (path.parent / target).exists(), f"Broken local path: {path.name}: {link}"
+                checked += 1
+    print(f"Design: {len(tasks)} tasks (acyclic), {len(inv_ids)} invariants, 15 sequences, 24 FMEA entries, {checked} local document links.")
+
 def main():
     event = check_schema("event-envelope.schema.json")
     for name in ("evp-plugin.schema.json", "research-profiles.schema.json", "method-strategy.schema.json"):
@@ -129,6 +194,7 @@ def main():
     assert not Draft202012Validator(event).is_valid(unsupported)
     spec = check_oas()
     check_kernel(event, spec)
+    check_design()
     print("Static contract checks passed. This is not runtime, security, or scientific validation.")
 if __name__ == "__main__":
     main()
