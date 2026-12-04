@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from functools import wraps
+from typing import Literal
 from uuid import UUID, uuid4
 
 import psycopg
@@ -167,7 +168,9 @@ def _grants(db: Connection, ctx: CommandContext, target: UUID | None = None) -> 
     return grants
 
 
-def _authorize(db: Connection, ctx: CommandContext, grant: Grant, scope: Scope) -> None:
+def _authorize(
+    db: Connection, ctx: CommandContext, grant: Grant, scope: Scope | Literal["tasks:work"]
+) -> None:
     if (
         grant.actor_id != ctx.actor
         or grant.consent_version != ctx.consent_version
