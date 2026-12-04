@@ -15,3 +15,5 @@
 任务列表/详情包含 Task.resources；资源授权和提案使用逐单位 ResourceCap，预算按独立账户分页查询，operations 为运行投影。事件只使用一种信封，不实现旧草案转换、双写或兼容路由。未知版本、字段、非法状态按规则拒绝或隔离；将来实际发布后才按 ADR 决定兼容策略。真实科研方法、冻结、数据、证据及历史事件仍须保留版本。
 
 检查：在仓库根目录安装 `tools/requirements-contracts.txt` 后执行 `python tools/check_contracts.py`。不再依赖 Git 历史草案做结构兼容比较。实际 CI 日志仅证明静态契约；运行、安全及科学验收另行执行。
+
+Session/Action 的组合恢复以 kernel-state-machines.json 的 cross_aggregate_rules 与 [DET-06](../03-系统详细设计.md#det-06) 为准；同一动作身份不可改绑，宿主受控恢复与普通传输重放分离。静态检查覆盖组合契约的结构与所需边，实际故障与账本行为由 DEV-014/027 验证。

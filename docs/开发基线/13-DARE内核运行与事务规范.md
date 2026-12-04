@@ -73,7 +73,7 @@ flowchart TD
 | claim | 停止闸门、授权、头/许可/任务匹配，原子占配额、预留、lease、run、实际上下文清单、receipt、事件 | 执行器才获取授权输入；消耗许可并推进轮换 |
 | heartbeat / start_run | 校验当前 fence/DB 时钟，更新到期或 RUNNING、事件（有实际版本变更时） | 不超过同意与任务硬时限 |
 | submit / release / expire | 材料版本核验、关闭租约/Run 执行权、结算或保留 UNKNOWN、任务迁移、事件与回执 | 验证作业/有界重试，迟到写入拒绝 |
-| register_action / reconcile | 固定 command_id、占额、版本和序号；可信回执提交 ledger、世界版本及动作；未知封止 | 同 ID 查询，不盲重做；受控恢复器处理旧事实 |
+| register_action / reconcile / resume_after_reconcile / retry_same_command | 绑定原动作、会话、Run、代次及世界；未知同事务挂起并保留敞口；可信回执结算实际费用；恢复/重试按 DET-06 与跨聚合守卫原子提交 | 普通重传只查询；受控重试提交后才发出新的 attempt；撤权/终态只对账 |
 | record_analysis / revise_lead | 精确输入/分母/分析版本、关系、主张修订、事件 | 提案/读模型更新；不自动发布 |
 | activate_method / strategy | 独立验证、明确审批、状态、版本、范围及事件 | 只影响后续编译或选择；撤销封止在途后续动作 |
 | freeze / review / publish / withdraw | 受控快照/审查/发布或撤回版本、可见性屏障、审计 | 按当前批准范围重建公开投影 |
@@ -160,3 +160,6 @@ S1/S2 使用冻结的合成场景（真变化、共享评分器偏差、纯空�
 ## 2.0 实施切片约束
 13 的完整全局锁序为所有 DET 路径唯一顺序。DEV-004 先建立权威事务、事件/Outbox 基表、拒绝屏障与审计；DEV-006 建立 Lease/Run/Permit/Receipt 及受守卫端口，不提供不带预算的可执行认领；DEV-007 在同一应用事务整合预算、许可、代次、回执和事件；DEV-008 完成异步投递与消费；DEV-009/010 加上工件/上下文、能力匹配及安全领交。S1 只允许隔离测试夹具产生符合约束的任务/许可，公共认领未启用。DEV-013 才接入真实科研选题许可，复用同一认领命令，不另写一套调度/账本。DEV-021 外部 ARP 依赖 DEV-013，真实安全验收须先取得 G0-C/C1 受限试验许可，实测通过并获 C2 批准后才启用相应正式科研资源。独立拒绝存储与生产恢复的完整验证在 DEV-027，之前未满足的公开入口保持关闭。
 私有项目初始化、停止、审批、撤回等经授权应用命令实现；即使使用本地管理 CLI 也不得直接改写权威表。参见 19、21。
+
+## 交互动作组合约束
+[DET-06](03-系统详细设计.md#det-06) 与 [kernel-state-machines.json](contracts/kernel-state-machines.json) 的 cross_aggregate_rules 是 Session、Action、Lease、授权、资源和事件的组合权威。UNKNOWN/NOT_EXECUTED 的挂起不等于终态；仅 resume_after_reconcile（已提交事实，无外发）或 retry_same_command（可信未执行，原身份和前态、旧尝试封止、原有效执行权与额度，原子登记下一 attempt）可重开。closed/expired 不复活，撤权后只对账。Task 重领的新 generation 不能复用旧动作；原 ID 重试是同一逻辑动作的外发尝试，非任务重领。Action.Committed 属 Action 聚合，Session.Stepped 或 Session.Resumed 属 Session 聚合；每聚合版本一事件。DEV-014 落地该组合与 TC-07/35，DEV-007 先测试通用敞口及分录语义，不要求提前实现实验会话。
