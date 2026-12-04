@@ -14,6 +14,7 @@ from psycopg.conninfo import make_conninfo
 from eureka.dare.domain.authority import CommandContext, Denial, Rejected, VerifiedReceipt
 from eureka.dare.domain.execution import Claim
 from eureka.dare.domain.workflow import NewNode, Revision
+from eureka.dare.postgres import GLOBAL_GATE
 from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_workflow import PostgresWorkflow
@@ -389,7 +390,9 @@ def test_revoked_worker_only_governance_reconciles(
     budget = PostgresBudget(database)
     effect = uuid4()
     budget.hold_effect(next_command(ctx, 3), run, COST, effect, 5)
-    governor = replace(next_command(ctx, 0), actor=actor(database, governance=True), grant=uuid4())
+    governor = replace(
+        next_command(ctx, 0), actor=actor(database, governance=True, ops=True), grant=uuid4()
+    )
     budget.issue_grant(
         next_command(ctx, 0),
         replace(consent(governor), expires_at=datetime.now(UTC) + timedelta(hours=1)),
@@ -402,7 +405,16 @@ def test_revoked_worker_only_governance_reconciles(
             budget.reconcile(next_command(ctx, 0), ref)
         with pytest.raises(Rejected, match="forbidden"):
             budget.hold_effect(next_command(ctx, 3), run, COST, uuid4(), 1)
-        budget.reconcile(governor, ref)
+        stop = budget.begin_denial(next_command(governor, 0), Denial.STOP_ALL, GLOBAL_GATE)
+        with pytest.raises(Rejected, match="gate_closed"):
+            budget.reconcile(governor, ref)
+        budget.confirm_denial(stop, VerifiedReceipt(stop.id, stop.sha256, uuid4()))
+        with pytest.raises(Rejected, match="stale_generation"):
+            budget.reconcile(governor, ref)
+        refreshed = replace(governor, global_generation=1)
+        budget.reconcile(refreshed, ref)
+        with pytest.raises(Rejected, match="gate_closed"):
+            PostgresExecution(database).claim(next_command(refreshed, 2), claim)
         assert db.execute(
             "SELECT spent,held,unknown_held FROM budget_account WHERE id=%s", (COST,)
         ).fetchone() == (2, 7, 0)

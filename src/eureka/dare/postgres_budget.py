@@ -1,5 +1,7 @@
 """Private PostgreSQL budget commands. No executor or evidence ingestion transport."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -8,11 +10,17 @@ from psycopg import Connection
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Claim
 from eureka.dare.postgres import (
+    Grant,
     PostgresAuthority,
+    ProjectGate,
     _audit,
     _authorize,
     _event,
+    _fence,
+    _global,
+    _grants,
     _one,
+    _project,
     _replay,
     _request,
     _retry_contention,
@@ -182,14 +190,23 @@ def close_reservations(db: Connection, ctx: CommandContext, run: UUID, policy: U
 
 
 class PostgresBudget(PostgresAuthority):
+    @contextmanager
+    def _accounting(self, ctx: CommandContext) -> Iterator[tuple[Connection, ProjectGate, Grant]]:
+        """Drain committed liabilities after a confirmed stop, with current governance authority."""
+        with self._transaction(ctx.project, ctx.actor) as db:
+            gate = _global(db)
+            project = _project(db, ctx.project, exclusive=True)
+            grant = _grants(db, ctx)[ctx.grant]
+            _authorize(db, ctx, grant, Scope.ADMIN)
+            _fence(ctx, gate, project)
+            if gate.state not in ("open", "stopped") or project.state not in ("open", "paused"):
+                raise Rejected("gate_closed")
+            yield db, project, grant
+
     @_retry_contention
     def release_closed_run(self, ctx: CommandContext, run: UUID) -> UUID:
         request = _request(ctx, "release_closed_run", run)
-        with self._authorized(ctx, Scope.ADMIN, write_project=True, allow_paused=True) as (
-            db,
-            project,
-            grant,
-        ):
+        with self._accounting(ctx) as (db, project, grant):
             if prior := _replay(db, ctx, request, grant):
                 return prior
             event = close_reservations(db, ctx, run, project.policy_id)
@@ -267,11 +284,7 @@ class PostgresBudget(PostgresAuthority):
     def reconcile(self, ctx: CommandContext, evidence: UUID) -> UUID:
         """Governance posts a preverified, immutable observation for the original reserved effect."""
         request = _request(ctx, "reconcile", evidence)
-        with self._authorized(ctx, Scope.ADMIN, write_project=True, allow_paused=True) as (
-            db,
-            project,
-            grant,
-        ):
+        with self._accounting(ctx) as (db, project, grant):
             if prior := _replay(db, ctx, request, grant):
                 return prior
             run, account, effect, actual, outcome = _one(
