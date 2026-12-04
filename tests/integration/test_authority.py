@@ -411,7 +411,20 @@ def test_business_then_pause_and_pause_then_business(database: str) -> None:
     with pytest.raises(Rejected, match="gate_closed"):
         business.resume_project(next_command(cmd, 0))
     barrier.confirm_denial(fact, VerifiedReceipt(fact.id, fact.sha256, uuid4()))
-    business.resume_project(replace(next_command(cmd, 1), project_generation=1))
+    resume = replace(next_command(cmd, 1), project_generation=1)
+    event = business.resume_project(resume)
+    with pytest.raises(Rejected, match="stale_generation"):
+        business.resume_project(resume)
+    refreshed = replace(resume, project_generation=2, correlation_id=uuid4())
+    assert PostgresAuthority(database).resume_project(refreshed) == event
+    with pytest.raises(Rejected, match="command_conflict"):
+        business.resume_project(replace(refreshed, expected_version=2))
+    with pytest.raises(Rejected, match="gate_closed"):
+        business.resume_project(next_command(refreshed, 2))
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT count(*) FROM domain_event WHERE event_type='Project.Resumed'"
+        ).fetchone() == (1,)
     with pytest.raises(Rejected, match="stale_generation"):
         business.update_policy(cmd, manifest())
     assert business.current_policy(replace(cmd, project_generation=2))

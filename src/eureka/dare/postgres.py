@@ -60,7 +60,10 @@ def _retry_contention[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
 
 def _request(ctx: CommandContext, operation: str, data: object) -> str:
     fields = asdict(ctx)
-    del fields["correlation_id"]  # A fresh trace may retrieve the same authorized result.
+    # These belong to the authenticated attempt. The original resource, command
+    # identity, grant and expected state version still bind the requested effect.
+    for key in ("correlation_id", "global_generation", "project_generation"):
+        del fields[key]
     return _digest([fields, operation, data])
 
 
@@ -189,7 +192,8 @@ def _replay(
 ) -> UUID | None:
     row = db.execute(
         """SELECT request_sha256,event_id FROM audit
-                       WHERE project_id=%s AND actor_id=%s AND command_id=%s AND event_id IS NOT NULL""",
+                       WHERE project_id=%s AND actor_id=%s AND command_id=%s
+                       ORDER BY (event_id IS NOT NULL) DESC LIMIT 1""",
         (ctx.project, ctx.actor, ctx.command_id),
     ).fetchone()
     if row is None:
@@ -199,6 +203,8 @@ def _replay(
     digest, event = row
     if digest != request:
         raise Rejected("command_conflict")
+    if event is None:
+        raise Rejected("command_pending")
     if not isinstance(event, UUID):
         raise TypeError("Invalid event ID")
     return event
@@ -353,7 +359,7 @@ class PostgresAuthority:
         scope: Scope,
         *,
         write_project: bool = False,
-        resume: bool = False,
+        allow_paused: bool = False,
     ) -> Iterator[tuple[Connection, ProjectGate, Grant]]:
         """Hold the common lock prefix through the caller's trusted DB-only work."""
         with self._transaction(ctx.project, ctx.actor) as db:
@@ -362,7 +368,8 @@ class PostgresAuthority:
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, scope)
             _fence(ctx, gate, project)
-            if gate.state != "open" or project.state != ("paused" if resume else "open"):
+            allowed_states = ("open", "paused") if allow_paused else ("open",)
+            if gate.state != "open" or project.state not in allowed_states:
                 raise Rejected("gate_closed")
             yield db, project, grant
 
@@ -387,11 +394,7 @@ class PostgresAuthority:
                 or ctx.expected_version != 0
             ):
                 raise Rejected("forbidden")
-            if (
-                gate.state != "open"
-                or gate.generation != ctx.global_generation
-                or ctx.project_generation != 0
-            ):
+            if gate.state != "open" or gate.generation != ctx.global_generation:
                 raise Rejected("gate_closed")
             policy = uuid4()
             created = db.execute(
@@ -407,6 +410,8 @@ class PostgresAuthority:
                 if project.state == "open" and (event := _replay(db, ctx, request, grant)):
                     return event
                 raise Rejected("project_exists")
+            if ctx.project_generation != 0:
+                raise Rejected("stale_generation")
             _insert_grant(db, ctx, owner)
             event = _policy(db, ctx, policy, 1, manifest)
             _event(
@@ -473,11 +478,17 @@ class PostgresAuthority:
     @_retry_contention
     def resume_project(self, ctx: CommandContext) -> UUID:
         request = _request(ctx, "resume_project", None)
-        with self._authorized(ctx, Scope.ADMIN, write_project=True, resume=True) as (
+        with self._authorized(ctx, Scope.ADMIN, write_project=True, allow_paused=True) as (
             db,
             project,
-            _grant,
+            grant,
         ):
+            if event := _replay(db, ctx, request, grant):
+                if project.state == "open":
+                    return event
+                raise Rejected("gate_closed")
+            if project.state != "paused":
+                raise Rejected("gate_closed")
             if ctx.expected_version != project.generation:
                 raise Rejected("version_conflict")
             version = project.generation + 1
