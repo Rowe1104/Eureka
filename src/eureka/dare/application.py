@@ -12,7 +12,20 @@ from eureka.dare.domain.authority import (
     Rejected,
     VerifiedReceipt,
 )
+from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
 from eureka.dare.domain.workflow import Revision, WorkflowState
+
+
+class ExecutionTransactions(Protocol):
+    def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt: ...
+    def submit(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        artifact_version: UUID,
+    ) -> None: ...
 
 
 class WorkflowTransactions(Protocol):

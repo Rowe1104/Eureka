@@ -1,0 +1,236 @@
+"""Private, single-transaction claim and submission guard. No transport is wired."""
+
+from dataclasses import asdict
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from psycopg import Connection
+
+from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
+from eureka.dare.domain.workflow import TaskState, WorkflowState, task_transition
+from eureka.dare.postgres import (
+    PostgresAuthority,
+    _audit,
+    _authorize,
+    _clock,
+    _event,
+    _one,
+    _replay,
+    _request,
+    _retry_contention,
+)
+from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
+
+
+def _admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
+    """DEV-007/009/010 must reserve, authorize materials and match in this transaction.
+
+    Return the trusted lease deadline only after all facts are established. DEV-013
+    also revalidates the decision watermark and advances the cursor in this transaction.
+    """
+    raise Rejected("claim_prerequisites_unavailable")
+
+
+def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> ClaimReceipt:
+    lease, run, generation, expires = _one(
+        db.execute(
+            """SELECT r.lease_id,r.id,r.attempt_no,c.expires_at FROM receipt c JOIN run r
+                ON (r.project_id,r.id)=(c.project_id,c.run_id)
+                WHERE c.project_id=%s AND c.actor_id=%s AND c.command_id=%s
+                  AND c.event_id=%s AND c.request_sha256=%s""",
+            (ctx.project, ctx.actor, ctx.command_id, event, request),
+        )
+    )
+    return ClaimReceipt(event, Attempt(lease, run, generation), expires)
+
+
+class PostgresExecution(PostgresAuthority):
+    @_retry_contention
+    def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt:
+        request = _request(ctx, "claim", asdict(claim))
+        # Common project parent serializes permit replacement, grant limits and retries.
+        with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
+            if original := _replay(db, ctx, request, grant):
+                return _receipt(db, ctx, original, request)
+            _authorize(db, ctx, grant, "tasks:work")
+            key = (ctx.project, claim.task)
+            permit_current, permit_expires = _one(
+                db.execute(
+                    """SELECT state='ISSUED' AND version=%s AND task_version=%s AND policy_id=%s
+                              AND global_generation=%s AND project_generation=%s, expires_at
+                       FROM research_permit WHERE project_id=%s AND task_id=%s AND id=%s FOR UPDATE""",
+                    (
+                        claim.permit_version,
+                        ctx.expected_version,
+                        claim.policy,
+                        ctx.global_generation,
+                        ctx.project_generation,
+                        *key,
+                        claim.permit,
+                    ),
+                )
+            )
+            head = _lock_head(db, ctx.project, claim.workflow)
+            if head is None or head.state != WorkflowState.ACTIVE:
+                raise Rejected("workflow_inactive")
+            state, version, generation, revision, formal, policy = _one(
+                db.execute(
+                    """SELECT state,row_version,generation,revision,formal,policy_id FROM task
+                   WHERE project_id=%s AND id=%s AND workflow_id=%s FOR UPDATE""",
+                    (*key, claim.workflow),
+                )
+            )
+            if version != ctx.expected_version:
+                raise Rejected("version_conflict")
+            if claim.policy != project.policy_id or policy != claim.policy:
+                raise Rejected("policy_changed")
+            if not permit_current or permit_expires <= _clock(db):
+                raise Rejected("invalid_permit")
+            if state != TaskState.READY:
+                raise Rejected("illegal_task_transition")
+            reason = _dependency_reason(db, ctx.project, claim.workflow, revision, claim.task)
+            if reason != "dependencies_satisfied":
+                raise Rejected(reason)
+            if formal:
+                raise Rejected("freeze_required")
+            limit, used = _one(
+                db.execute(
+                    """SELECT claim_limit,(SELECT count(*) FROM lease WHERE project_id=g.project_id AND grant_id=g.id)
+                   FROM grant_record g WHERE project_id=%s AND id=%s""",
+                    (ctx.project, ctx.grant),
+                )
+            )
+            if used >= limit:
+                raise Rejected("grant_limit")
+            attempt = Attempt(uuid4(), uuid4(), generation + 1)
+            deadline = _admit_attempt(db, ctx, claim, attempt)
+            _authorize(db, ctx, grant, "tasks:work")
+            now = _clock(db)
+            expires = min(deadline, grant.expires_at)
+            if permit_expires <= now or expires <= now:
+                raise Rejected("deadline_elapsed")
+            rule = task_transition(
+                TaskState(state),
+                "claim",
+                {"row_version", "authorized", "valid_permit", "matched", "reserve_all"},
+            )
+            db.execute(
+                """INSERT INTO lease(project_id,task_id,id,generation,grant_id,actor_id,consent_version,
+                   global_generation,project_generation,issued_at,expires_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    *key,
+                    attempt.lease,
+                    attempt.generation,
+                    ctx.grant,
+                    ctx.actor,
+                    ctx.consent_version,
+                    ctx.global_generation,
+                    ctx.project_generation,
+                    now,
+                    expires,
+                ),
+            )
+            db.execute(
+                """INSERT INTO run(project_id,task_id,id,attempt_no,lease_id,permit_id,state)
+                   VALUES (%s,%s,%s,%s,%s,%s,'allocated')""",
+                (*key, attempt.run, attempt.generation, attempt.lease, claim.permit),
+            )
+            db.execute(
+                """UPDATE research_permit SET state='CONSUMED',version=version+1,consumed_run=%s
+                   WHERE project_id=%s AND id=%s""",
+                (attempt.run, ctx.project, claim.permit),
+            )
+            db.execute(
+                """UPDATE task SET state=%s,row_version=row_version+1,generation=%s
+                   WHERE project_id=%s AND id=%s""",
+                (rule.target, attempt.generation, *key),
+            )
+            payload = {
+                "task": claim.task,
+                "permit": claim.permit,
+                "permit_version": claim.permit_version,
+                **asdict(attempt),
+            }
+            _event(
+                db,
+                ctx,
+                event_type="ResearchPermit.Closed",
+                aggregate="research_permit",
+                entity=claim.permit,
+                version=claim.permit_version + 1,
+                policy=policy,
+                payload={**payload, "state": "CONSUMED"},
+            )
+            event = _event(
+                db,
+                ctx,
+                event_type=rule.event,
+                aggregate="task",
+                entity=claim.task,
+                version=version + 1,
+                policy=policy,
+                payload=payload,
+            )
+            db.execute(
+                """INSERT INTO receipt(project_id,actor_id,command_id,request_sha256,run_id,event_id,expires_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                (ctx.project, ctx.actor, ctx.command_id, request, attempt.run, event, expires),
+            )
+            _audit(db, ctx, "claim", request, "permit_consumed", event)
+            return ClaimReceipt(event, attempt, expires)
+
+    @_retry_contention
+    def submit(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        artifact_version: UUID,
+    ) -> None:
+        """Fence before any authoritative material write. DEV-009/010 will verify exact artifacts."""
+        with self._authorized(ctx, Scope.READ) as (db, project, grant):
+            head = _lock_head(db, ctx.project, workflow)
+            if head is None or head.state != WorkflowState.ACTIVE:
+                raise Rejected("workflow_inactive")
+            state, version, generation, policy = _one(
+                db.execute(
+                    """SELECT state,row_version,generation,policy_id FROM task
+                   WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE""",
+                    (ctx.project, workflow, task),
+                )
+            )
+            _authorize(db, ctx, grant, "tasks:work")
+            if (
+                state not in (TaskState.LEASED, TaskState.RUNNING)
+                or generation != attempt.generation
+                or policy != project.policy_id
+            ):
+                raise Rejected("stale_attempt")
+            active = db.execute(
+                """SELECT FROM lease l JOIN run r ON (r.project_id,r.lease_id)=(l.project_id,l.id)
+                   WHERE l.project_id=%s AND l.task_id=%s AND l.id=%s AND r.id=%s AND l.generation=%s
+                     AND l.grant_id=%s AND l.actor_id=%s AND l.consent_version=%s
+                     AND l.global_generation=%s AND l.project_generation=%s
+                     AND l.closed_at IS NULL AND l.expires_at > clock_timestamp()
+                     AND r.state IN ('allocated','running')""",
+                (
+                    ctx.project,
+                    task,
+                    attempt.lease,
+                    attempt.run,
+                    generation,
+                    ctx.grant,
+                    ctx.actor,
+                    ctx.consent_version,
+                    ctx.global_generation,
+                    ctx.project_generation,
+                ),
+            ).fetchone()
+            if active is None:
+                raise Rejected("stale_attempt")
+            if version != ctx.expected_version:
+                raise Rejected("version_conflict")
+            raise Rejected("submission_prerequisites_unavailable")

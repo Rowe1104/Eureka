@@ -43,6 +43,25 @@ def _lock_head(db: Connection, project: UUID, workflow: UUID) -> Head | None:
         ).fetchone()
 
 
+def _dependency_reason(
+    db: Connection, project: UUID, workflow: UUID, revision: int, task: UUID
+) -> str:
+    dependencies = db.execute(
+        """SELECT d.condition,t.state FROM dependency d
+        JOIN task t ON (t.project_id,t.workflow_id,t.id)=(d.project_id,d.workflow_id,d.predecessor)
+        WHERE d.project_id=%s AND d.workflow_id=%s AND d.revision=%s AND d.successor=%s""",
+        (project, workflow, revision, task),
+    ).fetchall()
+    reason = "dependencies_satisfied"
+    for condition, predecessor in dependencies:
+        if Condition(condition).accepts(TaskState(predecessor)):
+            continue
+        if predecessor in TERMINAL:
+            return "dependency_unsatisfiable"
+        reason = "dependencies_pending"
+    return reason
+
+
 def _append_graph(
     db: Connection,
     ctx: CommandContext,
@@ -217,21 +236,8 @@ class PostgresWorkflow(PostgresAuthority):
                 raise Rejected("illegal_task_transition")
             reason = "authorized_cancel"
             if not cancel:
-                dependencies = db.execute(
-                    """SELECT d.condition,t.state FROM dependency d
-                    JOIN task t ON (t.project_id,t.workflow_id,t.id)=(d.project_id,d.workflow_id,d.predecessor)
-                    WHERE d.project_id=%s AND d.workflow_id=%s AND d.revision=%s AND d.successor=%s""",
-                    (ctx.project, workflow, revision, task),
-                ).fetchall()
-                reason = "dependencies_satisfied"
-                for condition, predecessor in dependencies:
-                    if Condition(condition).accepts(TaskState(predecessor)):
-                        continue
-                    if predecessor in TERMINAL:
-                        reason = "dependency_unsatisfiable"
-                        cancel = True
-                        break
-                    reason = "dependencies_pending"
+                reason = _dependency_reason(db, ctx.project, workflow, revision, task)
+                cancel = reason == "dependency_unsatisfiable"
                 if reason == "dependencies_pending":
                     raise Rejected(reason)
                 if not cancel and formal:
