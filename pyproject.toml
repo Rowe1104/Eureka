@@ -1,0 +1,31 @@
+[project]
+name = "eureka"
+version = "0.1.0"
+description = "Eureka research platform"
+requires-python = ">=3.12,<3.13"
+dependencies = ["fastapi==0.165.1", "uvicorn==0.55.0"]
+
+[dependency-groups]
+dev = ["httpx==0.29.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.6"]
+
+[build-system]
+requires = ["uv-build==0.13.13"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# The existing contract checker retains its independent validation workflow.
+extend-exclude = ["tools/check_contracts.py"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/eureka", "tests/unit", "tests/architecture"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers"
+testpaths = ["tests/unit", "tests/architecture"]

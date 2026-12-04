@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+
+test("built Web entry serves the home page and returns 404 for unknown routes", async (t) => {
+  const server = spawn(
+    process.execPath,
+    [
+      "--env-file=.tooling.env",
+      "node_modules/next/dist/bin/next",
+      "start",
+      "--hostname",
+      "127.0.0.1",
+      "--port",
+      "0",
+    ],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  const exited = once(server, "exit");
+  const output = createInterface({ input: server.stdout });
+  t.after(async () => {
+    output.close();
+    server.kill();
+    await exited;
+  });
+
+  const started = new Promise((resolve) => {
+    output.on("line", (line) => {
+      const address = line.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (address) resolve(address[0]);
+    });
+  });
+  const origin = await Promise.race([
+    started,
+    exited.then(([code]) => {
+      throw new Error(`Next.js exited during startup with status ${code}`);
+    }),
+    new Promise((_, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Next.js startup timed out")),
+        15_000,
+      );
+      timer.unref();
+    }),
+  ]);
+  const home = await fetch(origin, { signal: AbortSignal.timeout(5000) });
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /<h1>Eureka<\/h1>/);
+  const missing = await fetch(`${origin}/missing`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(missing.status, 404);
+});

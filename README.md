@@ -4,7 +4,39 @@
 
 Eureka 用确定性科研控制内核 DARE、统一执行器及 ARP 接入协议、可替换 EVP 科学验证协议组织持续探索。项目不以训练大型模型为目标，不把能力评分当作 AGI 证明。研究假设、方法、实验、证据与反例可追溯、可复验、可演进。
 
-**当前阶段：2.0 顶层架构路线与首版范围已批准，DEV-000 报告已复核，工程准入按当前 SHA CI 及授权确认；尚无业务源码和运行验证。** 既有 1.2 文档的事务、权限和科学验证设计保留；D-01～08 已批准，具体生产资源及实现验证尚待执行。具体 AGI 理论与实验方法后续作为研究协议扩展。
+**当前阶段为 S0 工程基础。** 2.0 架构路线与首版范围已批准，DEV-000 报告已复核。当前工程提供 API、Worker 和 Web 启动入口，DARE 业务行为和运行验收按后续阶段实施。
+
+## 本地开发
+
+使用仓库指定的 Python `.python-version`、Node.js `.node-version` 和随该版本 Node.js 提供的 npm。Python 环境由 uv 0.13.13 管理。可通过已有 Python 在本项目隔离安装 uv，例如 Windows PowerShell：
+
+```powershell
+py -m venv .local/bootstrap
+.local/bootstrap/Scripts/python -m pip install uv==0.13.13
+$env:Path = "$(Resolve-Path .local/bootstrap/Scripts);$env:Path"
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $PWD '.local/python'
+$env:UV_CACHE_DIR = Join-Path $PWD '.local/uv-cache'
+```
+
+Linux 和 macOS 可用同版本 uv，或者用 `python3 -m venv .local/bootstrap`，将上述可执行目录换成 `.local/bootstrap/bin`。
+
+```text
+uv sync --locked --managed-python
+uv run --locked python -m uvicorn eureka.api:app --host 127.0.0.1 --port 8000
+uv run --locked python -m eureka.worker
+```
+
+在不同终端启动 API 和 Worker。访问 `http://127.0.0.1:8000/healthz` 检查 API 进程。Worker 启动后等待停止信号。按 Ctrl+C 停止服务。
+
+```text
+cd apps/web
+npm ci
+npm run dev
+```
+
+Web 在 `http://127.0.0.1:3000/` 显示开发入口。用 `npm run build` 构建，随后运行 `npm test` 验证构建产物可启动、首页和 404 路径。
+
+Python 检查从仓库根目录运行 `uv run --locked ruff format --check .`、`uv run --locked ruff check .`、`uv run --locked mypy` 和 `uv run --locked pytest`。Web 另有 `npm run format:check`、`npm run lint`、`npm run typecheck`。
 
 | 入口 | 内容 |
 | --- | --- |
