@@ -60,7 +60,9 @@
     "Action.NotExecuted",
     "Workflow.Revised",
     "Lead.Revised",
-    "Run.Closed"
+    "Run.Closed",
+    "Session.Resumed",
+    "Action.Committed"
   ],
   "consumers": {
     "Research": [
@@ -177,7 +179,9 @@
       "Action.NotExecuted",
       "Workflow.Revised",
       "Lead.Revised",
-      "Run.Closed"
+      "Run.Closed",
+      "Session.Resumed",
+      "Action.Committed"
     ],
     "Recovery": [
       "Authorization.Revoked",
@@ -226,7 +230,10 @@
     "unknown schema or event types are rejected or isolated; historical committed event bytes are never rewritten",
     "scans issue idempotent commands and never publish a transition event before the corresponding transaction commits",
     "Task.Submitted triggers validation; Task.Completed is terminal accepted, never a validation request",
-    "worker follow-up schedules keyed by observed version; same cause cannot requeue itself indefinitely"
+    "worker follow-up schedules keyed by observed version; same cause cannot requeue itself indefinitely",
+    "Session.Resumed grants no new authorization; recovery retries only via the paired Action/Session command with live original lease, grant, fence and budget",
+    "Action.Committed is an action aggregate fact; Session.Stepped records a session aggregate fact; a resumed session emits Session.Resumed; per aggregate/version one event",
+    "A transport replay and receipt reconciliation never dispatch a new external effect; retry_same_command may persist a new bounded attempt only after trusted nonexecution and fencing"
   ],
   "schema_version": "1.0"
 }

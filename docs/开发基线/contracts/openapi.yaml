@@ -860,7 +860,7 @@ paths:
       tags:
       - 会话
       summary: 执行有序动作
-      description: action_seq 从 1 开始。按会话冻结的动作 Schema 校验；同序号同载荷返回原动作回执。
+      description: action_seq 从 1 开始。按冻结 Schema 校验。相同会话、序号及载荷仅查询或返回同一动作的权威状态/最终回执，不触发重发；未决返回 EXECUTION_UNCERTAIN。可信未执行后的受控重试由宿主按 DET-06 原子恢复原会话和原动作，不由客户端改变序号或 command_id。
       security:
       - SessionBearer: []
       x-required-authority: step 单会话

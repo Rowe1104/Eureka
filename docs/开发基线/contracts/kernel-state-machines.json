@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "note": "Normative transitions for listed aggregates. Heartbeats and same-state effects use command invariants. Task/Lease/Run, method and publication events belong to separate aggregates. Event payloads name state changes and exact versions; no historical event rewrite.",
+  "note": "Normative lifecycle transitions; compound commands must satisfy cross_aggregate_rules and commit in one unit of work. Same-state factual reconciliation cannot grant execution authority. Events are per aggregate version; preserve committed history.",
   "models": {
     "Task": {
       "initial": "CREATED",
@@ -536,7 +536,8 @@
           "command": "suspend_session",
           "event": "Session.Interrupted",
           "guards": [
-            "unknown_action_or_fence"
+            "unresolved_action_or_fence",
+            "preserve_committed_prefix"
           ]
         },
         {
@@ -555,7 +556,8 @@
           "command": "expire_session",
           "event": "Session.Interrupted",
           "guards": [
-            "lease_or_grant_expired"
+            "lease_or_grant_expired",
+            "resolve_or_retain_inflight"
           ]
         },
         {
@@ -577,6 +579,48 @@
             "lease_or_grant_expired",
             "retain_unknown"
           ]
+        },
+        {
+          "from": "open",
+          "to": "closed",
+          "command": "abort_session",
+          "event": "Session.Closed",
+          "guards": [
+            "authorized_abort_or_revoke",
+            "fence_execution",
+            "archive_committed_trace",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "suspended",
+          "to": "open",
+          "command": "resume_after_reconcile",
+          "event": "Session.Resumed",
+          "guards": [
+            "suspension_matches_resolved_action",
+            "action_committed",
+            "no_unresolved_action",
+            "live_original_run_lease_grant_and_fence",
+            "current_policy_and_stop_gate",
+            "verified_post_world_version"
+          ]
+        },
+        {
+          "from": "suspended",
+          "to": "open",
+          "command": "retry_same_command",
+          "event": "Session.Resumed",
+          "guards": [
+            "suspension_matches_resolved_action",
+            "paired_not_executed_to_intent",
+            "live_original_run_lease_grant_and_fence",
+            "current_policy_and_stop_gate",
+            "verified_pre_world_version",
+            "prior_dispatch_fenced",
+            "bounded_retry",
+            "reserve_action"
+          ]
         }
       ]
     },
@@ -591,10 +635,12 @@
           "from": "INTENT",
           "to": "COMMITTED",
           "command": "commit_action",
-          "event": "Session.Stepped",
+          "event": "Action.Committed",
           "guards": [
             "verified_receipt",
-            "atomic_world_version_and_ledger"
+            "same_action_binding",
+            "atomic_world_version_and_ledger",
+            "session_open_and_live_authority"
           ]
         },
         {
@@ -604,7 +650,10 @@
           "event": "Action.NotExecuted",
           "guards": [
             "trusted_negative_receipt",
-            "release_action_hold"
+            "same_action_binding",
+            "fence_prior_dispatch",
+            "settle_verified_cost_retain_unknown_cost",
+            "suspend_session_if_open"
           ]
         },
         {
@@ -614,7 +663,8 @@
           "event": "Action.Uncertain",
           "guards": [
             "missing_receipt",
-            "suspend_session",
+            "same_action_binding",
+            "suspend_session_if_open",
             "retain_hold"
           ]
         },
@@ -625,8 +675,10 @@
           "event": "Action.Reconciled",
           "guards": [
             "trusted_receipt",
+            "same_action_binding",
             "no_new_execution",
-            "settle_once"
+            "settle_once",
+            "preserve_session_execution_authority"
           ]
         },
         {
@@ -636,7 +688,10 @@
           "event": "Action.Reconciled",
           "guards": [
             "trusted_negative_receipt",
-            "release_action_hold"
+            "same_action_binding",
+            "fence_prior_dispatch",
+            "settle_verified_cost_retain_unknown_cost",
+            "no_new_execution"
           ]
         },
         {
@@ -647,7 +702,9 @@
           "guards": [
             "governance_approval",
             "conservative_accounting",
-            "not_observation"
+            "not_observation",
+            "close_session_if_not_terminal",
+            "retain_unsettled_exposure"
           ]
         },
         {
@@ -656,9 +713,13 @@
           "command": "retry_same_command",
           "event": "Action.IntentRegistered",
           "guards": [
-            "same_digest",
-            "same_command_id",
-            "live_authorization",
+            "same_session_seq_command_digest_world_run_fence",
+            "paired_suspended_to_open",
+            "live_original_run_lease_grant_and_fence",
+            "current_policy_and_stop_gate",
+            "verified_pre_world_version",
+            "prior_dispatch_fenced",
+            "bounded_retry",
             "reserve_action"
           ]
         },
@@ -668,10 +729,108 @@
           "command": "abandon_action",
           "event": "Action.NotExecuted",
           "guards": [
-            "archive_reason"
+            "archive_reason",
+            "no_new_execution",
+            "close_session_if_not_terminal"
           ]
         }
       ]
+    }
+  },
+  "cross_aggregate_rules": {
+    "action_identity": [
+      "project_id",
+      "session_id",
+      "seq",
+      "command_id",
+      "payload_digest",
+      "world_ref",
+      "run_id",
+      "lease_generation",
+      "before_version"
+    ],
+    "retry": {
+      "command": "retry_same_command",
+      "session": {
+        "from": "suspended",
+        "to": "open"
+      },
+      "action": {
+        "from": "NOT_EXECUTED",
+        "to": "INTENT"
+      },
+      "atomic": true,
+      "dispatch": "persist_one_dispatch_intent",
+      "guard_all": [
+        "trusted_negative_receipt",
+        "same_session_seq_command_digest_world_run_fence",
+        "suspension_matches_resolved_action",
+        "live_original_run_lease_grant_and_fence",
+        "current_policy_and_stop_gate",
+        "verified_pre_world_version",
+        "prior_dispatch_fenced",
+        "bounded_retry",
+        "reserve_action"
+      ],
+      "on_failed_guard": "no_state_or_dispatch_change"
+    },
+    "resume": {
+      "command": "resume_after_reconcile",
+      "session": {
+        "from": "suspended",
+        "to": "open"
+      },
+      "action_state": "COMMITTED",
+      "atomic": true,
+      "dispatch": "none",
+      "guard_all": [
+        "suspension_matches_resolved_action",
+        "no_unresolved_action",
+        "live_original_run_lease_grant_and_fence",
+        "current_policy_and_stop_gate",
+        "verified_post_world_version"
+      ],
+      "on_failed_guard": "no_state_or_dispatch_change"
+    },
+    "reconcile": {
+      "commands": [
+        "reconcile_executed",
+        "reconcile_not_executed",
+        "close_unresolved"
+      ],
+      "allowed_session_states": [
+        "suspended",
+        "closed",
+        "expired"
+      ],
+      "dispatch": "none",
+      "terminal_session_never_reopens": true,
+      "requires_trusted_receipt_except_governance_abandon": true,
+      "settle_once": true
+    },
+    "uncertainty": {
+      "commands": [
+        "mark_uncertain",
+        "record_not_executed"
+      ],
+      "open_session_target": "suspended",
+      "terminal_session_unchanged": true,
+      "atomic": true,
+      "unknown_cost_retained": true
+    },
+    "dispatch_identity": {
+      "effect_key": "command_id",
+      "attempt_key": "command_id+dispatch_attempt",
+      "attempt_monotonic": true,
+      "previous_attempt_fenced": true,
+      "transport_replay_dispatches": false
+    },
+    "new_session": {
+      "new_session_id": true,
+      "new_command_id": true,
+      "requires_verified_checkpoint_or_isolated_world": true,
+      "previous_execution_fenced": true,
+      "unknown_world_not_reused": true
     }
   }
 }
