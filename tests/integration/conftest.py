@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from datetime import datetime
 from os import environ
 from typing import Literal
 from uuid import uuid4
@@ -7,8 +8,15 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from psycopg import sql
+from psycopg import Connection, sql
 from psycopg.conninfo import make_conninfo
+
+from eureka.dare import postgres_execution
+from eureka.dare.domain.authority import CommandContext
+from eureka.dare.domain.execution import Attempt, Claim
+
+from .authority_support import create
+from .execution_support import stage_ready
 
 
 @pytest.fixture
@@ -53,3 +61,18 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
             if preexisting_role is None:
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+
+
+@pytest.fixture
+def ready(database: str) -> tuple[CommandContext, Claim]:
+    return stage_ready(database, create(database).ctx)
+
+
+@pytest.fixture
+def synthetic_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    def admit(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
+        (deadline,) = db.execute("SELECT clock_timestamp()+interval '5 minutes'").fetchall()[0]
+        assert isinstance(deadline, datetime)
+        return deadline
+
+    monkeypatch.setattr(postgres_execution, "_admit_attempt", admit)

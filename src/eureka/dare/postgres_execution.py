@@ -20,11 +20,12 @@ from eureka.dare.postgres import (
     _request,
     _retry_contention,
 )
+from eureka.dare.postgres_budget import reserve_claim
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
 
 
 def _admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
-    """DEV-007/009/010 must reserve, authorize materials and match in this transaction.
+    """DEV-009/010 must authorize materials and match in this transaction.
 
     Return the trusted lease deadline only after all facts are established. DEV-013
     also revalidates the decision watermark and advances the cursor in this transaction.
@@ -55,10 +56,10 @@ class PostgresExecution(PostgresAuthority):
                 return _receipt(db, ctx, original, request)
             _authorize(db, ctx, grant, "tasks:work")
             key = (ctx.project, claim.task)
-            permit_current, permit_expires = _one(
+            permit_current, permit_expires, cost_cap = _one(
                 db.execute(
                     """SELECT state='ISSUED' AND version=%s AND task_version=%s AND policy_id=%s
-                              AND global_generation=%s AND project_generation=%s, expires_at
+                              AND global_generation=%s AND project_generation=%s, expires_at,cost_cap_ref
                        FROM research_permit WHERE project_id=%s AND task_id=%s AND id=%s FOR UPDATE""",
                     (
                         claim.permit_version,
@@ -110,11 +111,6 @@ class PostgresExecution(PostgresAuthority):
             expires = min(deadline, grant.expires_at)
             if permit_expires <= now or expires <= now:
                 raise Rejected("deadline_elapsed")
-            rule = task_transition(
-                TaskState(state),
-                "claim",
-                {"row_version", "authorized", "valid_permit", "matched", "reserve_all"},
-            )
             db.execute(
                 """INSERT INTO lease(project_id,task_id,id,generation,grant_id,actor_id,consent_version,
                    global_generation,project_generation,issued_at,expires_at)
@@ -136,6 +132,15 @@ class PostgresExecution(PostgresAuthority):
                 """INSERT INTO run(project_id,task_id,id,attempt_no,lease_id,permit_id,state)
                    VALUES (%s,%s,%s,%s,%s,%s,'allocated')""",
                 (*key, attempt.run, attempt.generation, attempt.lease, claim.permit),
+            )
+            reserve_claim(db, ctx, claim, cost_cap, attempt.run)
+            _authorize(db, ctx, grant, "tasks:work")
+            if min(permit_expires, expires) <= _clock(db):
+                raise Rejected("deadline_elapsed")
+            rule = task_transition(
+                TaskState(state),
+                "claim",
+                {"row_version", "authorized", "valid_permit", "matched", "reserve_all"},
             )
             db.execute(
                 """UPDATE research_permit SET state='CONSUMED',version=version+1,consumed_run=%s

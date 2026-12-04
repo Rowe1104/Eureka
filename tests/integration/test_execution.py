@@ -2,81 +2,22 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from psycopg import Connection, sql
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from sqlalchemy.exc import DBAPIError
 
-from eureka.dare import postgres_execution
 from eureka.dare.domain.authority import CommandContext, Denial, Rejected, VerifiedReceipt
-from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
-from eureka.dare.domain.workflow import NewNode, Revision
+from eureka.dare.domain.execution import Claim, ClaimReceipt
 from eureka.dare.postgres_execution import PostgresExecution
-from eureka.dare.postgres_workflow import PostgresWorkflow
 
-from .authority_support import create, inspect_as_kernel, next_command, wait_for_block
-
-
-def issue(db: Connection, project: UUID, claim: Claim, version: int) -> None:
-    db.execute(
-        """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
-            global_generation,project_generation,policy_id,task_version,version,expires_at,state)
-            VALUES (%s,%s,%s,%s,%s,%s,0,0,%s,%s,1,clock_timestamp()+interval '1 hour','ISSUED')""",
-        (project, claim.permit, claim.task, uuid4(), uuid4(), uuid4(), claim.policy, version),
-    )
-
-
-@pytest.fixture
-def ready(database: str) -> tuple[CommandContext, Claim]:
-    project = create(database)
-    ctx = project.ctx
-    service = PostgresWorkflow(database)
-    workflow = uuid4()
-    node = NewNode(uuid4(), uuid4(), "a" * 64)
-    service.revise(next_command(ctx, 0), workflow, Revision("root"))
-    service.revise(next_command(ctx, 1), workflow, Revision("fixture task", (node,)))
-    service.evaluate_task(next_command(ctx, 1), workflow, node.task)
-    claim = Claim(workflow, node.task, project.authority.current_policy(ctx), uuid4(), 1)
-    with psycopg.connect(database) as db:
-        issue(db, ctx.project, claim, 2)
-        # Only the isolated migration administrator can stage these future inputs.
-        db.execute(
-            "UPDATE grant_record SET scopes=array_append(scopes,'tasks:work'),claim_limit=2 WHERE id=%s",
-            (ctx.grant,),
-        )
-    return next_command(ctx, 2), claim
-
-
-@pytest.fixture
-def synthetic_admission(monkeypatch: pytest.MonkeyPatch) -> None:
-    def admit(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
-        (deadline,) = db.execute("SELECT clock_timestamp()+interval '5 minutes'").fetchall()[0]
-        assert isinstance(deadline, datetime)
-        return deadline
-
-    monkeypatch.setattr(postgres_execution, "_admit_attempt", admit)
-
-
-def state(db: Connection) -> tuple[object, ...]:
-    counts = []
-    for table in ("lease", "run", "receipt", "domain_event", "outbox", "audit"):
-        (count,) = db.execute(
-            sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
-        ).fetchall()[0]
-        counts.append(count)
-    return (
-        db.execute("SELECT state,row_version,generation FROM task").fetchall(),
-        db.execute(
-            "SELECT state,version,consumed_run FROM research_permit ORDER BY version"
-        ).fetchall(),
-        *counts,
-    )
+from .authority_support import inspect_as_kernel, next_command, wait_for_block
+from .execution_support import issue, state
 
 
 def test_closed_and_exact_guards(database: str, ready: tuple[CommandContext, Claim]) -> None:
@@ -99,7 +40,7 @@ def test_closed_and_exact_guards(database: str, ready: tuple[CommandContext, Cla
         with pytest.raises(Rejected, match="grant_limit"):
             service.claim(ctx, claim)
         with pytest.raises(psycopg.errors.UniqueViolation, match="permit_one_open"):
-            issue(db, ctx.project, replace(claim, permit=uuid4()), 2)
+            issue(db, ctx, replace(claim, permit=uuid4()), 2)
         assert state(db) == before
         db.execute("UPDATE research_permit SET state='EXPIRED',version=version+1")
         with pytest.raises(Rejected, match="invalid_permit"):
@@ -180,7 +121,7 @@ def test_receipt_attempt_and_expired_fence(
             """SELECT e.event_type FROM domain_event e JOIN outbox o ON e.id=o.event_id
             WHERE e.correlation_id=%s ORDER BY e.event_type""",
             (ctx.correlation_id,),
-        ).fetchall() == [("ResearchPermit.Closed",), ("Task.Claimed",)]
+        ).fetchall() == [("Budget.Changed",)] * 6 + [("ResearchPermit.Closed",), ("Task.Claimed",)]
         # Simulate passage of DB time, then the later reclamation command and new permit.
         db.execute(
             "UPDATE lease SET issued_at=clock_timestamp()-interval '1 minute',expires_at=clock_timestamp()"
@@ -196,7 +137,7 @@ def test_receipt_attempt_and_expired_fence(
         db.execute("UPDATE run SET state='closed'")
         db.execute("UPDATE task SET state='READY',row_version=5")
         second_claim = replace(claim, permit=uuid4())
-        issue(db, ctx.project, second_claim, 5)
+        issue(db, ctx, second_claim, 5)
         second = service.claim(next_command(ctx, 5), second_claim)
         assert second.attempt.generation == 2
         assert second.attempt.run != first.attempt.run

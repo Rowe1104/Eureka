@@ -16,6 +16,14 @@ from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
 from eureka.dare.domain.workflow import Revision, WorkflowState
 
 
+class BudgetTransactions(Protocol):
+    def hold_effect(
+        self, ctx: CommandContext, run: UUID, account: UUID, effect: UUID, maximum: int
+    ) -> UUID: ...
+    def reconcile(self, ctx: CommandContext, evidence: UUID) -> UUID: ...
+    def release_closed_run(self, ctx: CommandContext, run: UUID) -> UUID: ...
+
+
 class ExecutionTransactions(Protocol):
     def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt: ...
     def submit(
