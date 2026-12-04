@@ -1,5 +1,5 @@
 {
-  "version": "2.0-rc2",
+  "version": "1.0",
   "note": "Normative transitions for listed aggregates. Heartbeats and same-state effects use command invariants. Task/Lease/Run, method and publication events belong to separate aggregates. Event payloads name state changes and exact versions; no historical event rewrite.",
   "models": {
     "Task": {

@@ -1,8 +1,6 @@
 """Eureka pre-development contract checks. No network or production access."""
 from pathlib import Path
 import json
-import subprocess
-import sys
 from collections import Counter
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
@@ -10,7 +8,6 @@ from openapi_spec_validator import validate_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS = ROOT / "docs" / "开发基线" / "contracts"
-BASELINE = "9096b6f25cf5e743c8a450d83bfc1f27f68e3bc7"
 def fail(msg):
     raise AssertionError(msg)
 def load(name):
@@ -68,20 +65,13 @@ def check_oas():
             if "value" in example:
                 validate_example(example["value"], target)
                 checked += 1
-    # Exact compatibility of all old operations/component shapes. Need git history.
-    old_text = subprocess.check_output(["git", "show", BASELINE + ":docs/开发基线/contracts/openapi.yaml"], cwd=ROOT)
-    old = yaml.safe_load(old_text)
-    for path, operation in old["paths"].items():
-        assert spec["paths"][path] == operation, f"Old operation changed: {path}"
-    for section, members in old["components"].items():
-        for name, value in members.items():
-            assert spec["components"][section][name] == value, f"Old component changed: {section}/{name}"
-    for key in ("security", "jsonSchemaDialect", "openapi"):
-        assert spec.get(key) == old.get(key), f"Old top-level contract changed: {key}"
+    assert spec["info"]["version"] == "1.0.0"
+    assert "/v1/tasks/{id}/offer" not in spec["paths"]
+    version_constants = [n["properties"]["protocol_version"]["const"] for n in walk(spec["components"]["schemas"]) if isinstance(n.get("properties"), dict) and isinstance(n["properties"].get("protocol_version"), dict) and "const" in n["properties"]["protocol_version"]]
+    assert version_constants and set(version_constants) == {"1.0"}
     # New negative offer example: claimable task with unknown necessary upper bound.
-    task_offer = resolve(spec, "#/components/schemas/TaskOffer")
-    offer = {"task_id": "t", "row_version": 1, "policy_version": "p",
-             "as_of": "2026-12-04T08:00:00Z", "claimable": True,
+    task_offer = resolve(spec, "#/components/schemas/TaskResourceView")
+    offer = {"as_of": "2026-12-04T08:00:00Z", "claimable": True,
              "reason_code": "eligible", "max_runtime_seconds": 1,
              "bounds": [{"unit_ref": "action", "maximum": None, "estimate": None, "basis_ref": "template"}]}
     try:
@@ -92,14 +82,18 @@ def check_oas():
             raise
     else:
         fail("Claimable offer accepted unknown upper bound")
-    print(f"OpenAPI: {len(operations)} operations, {checked} examples, legacy shapes checked.")
-def check_kernel(old, new):
+    print(f"OpenAPI: {len(operations)} operations, {checked} examples, first-release contract checked.")
+    return spec
+
+def check_kernel(event, spec):
     r = load("event-registry.json")
     m = load("kernel-state-machines.json")
-    assert r["legacy_read"] == old["properties"]["schema_version"]["const"]
-    assert r["new_write"] == new["properties"]["schema_version"]["const"]
-    assert r["event_types"] == new["properties"]["event_type"]["enum"]
-    assert set(old["properties"]["event_type"]["enum"]) <= set(r["event_types"])
+    assert r["schema_version"] == event["properties"]["schema_version"]["const"] == "1.0"
+    assert r["envelope"] == "event-envelope.schema.json"
+    assert r["event_types"] == event["properties"]["event_type"]["enum"]
+    task_states = set(spec["components"]["schemas"]["Task"]["properties"]["state"]["enum"])
+    model = m["models"]["Task"]
+    assert task_states == ({model["initial"]} | {s for e in model["edges"] for s in (e["from"], e["to"])})
     assert len(set(r["event_types"])) == len(r["event_types"])
     for name, events in r["consumers"].items():
         assert len(set(events)) == len(events), name
@@ -128,15 +122,13 @@ def check_kernel(old, new):
         count += len(seen)
     print(f"Kernel: {len(r['event_types'])} event types, {len(m['models'])} machines, {count} transitions.")
 def main():
-    old = check_schema("event-envelope.schema.json")
-    new = check_schema("event-envelope-v1.1.schema.json")
+    event = check_schema("event-envelope.schema.json")
     for name in ("evp-plugin.schema.json", "research-profiles.schema.json", "method-strategy.schema.json"):
         check_schema(name)
-    # Same old event example must not be accepted as a new event and vice versa.
-    assert not Draft202012Validator(new).is_valid(old["examples"][0])
-    assert not Draft202012Validator(old).is_valid(new["examples"][0])
-    check_oas()
-    check_kernel(old, new)
+    unsupported = dict(event["examples"][0], schema_version="999")
+    assert not Draft202012Validator(event).is_valid(unsupported)
+    spec = check_oas()
+    check_kernel(event, spec)
     print("Static contract checks passed. This is not runtime, security, or scientific validation.")
 if __name__ == "__main__":
     main()

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Eureka internal method and strategy records 2.0 RC2",
+  "title": "Eureka method and strategy records 1.0",
   "oneOf": [
     {
       "$ref": "#/$defs/method_proposal"

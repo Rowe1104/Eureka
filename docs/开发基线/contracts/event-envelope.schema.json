@@ -1,9 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "DARE 事件信封 1.0 · 开发评审稿",
+  "title": "DARE event envelope 1.0",
   "type": "object",
   "properties": {
-    "schema_version": {"const":"1.0"},
+    "schema_version": {
+      "const": "1.0"
+    },
     "event_type": {
       "enum": [
         "Goal.Created",
@@ -33,28 +35,104 @@
         "Evidence.Published",
         "Project.Paused",
         "Project.Resumed",
-        "Authorization.Revoked"
+        "Authorization.Revoked",
+        "ObservationWindow.Due",
+        "Observation.Registered",
+        "Capability.Changed",
+        "Budget.Changed",
+        "Proposal.Received",
+        "ResearchDecision.Committed",
+        "ResearchPermit.Issued",
+        "ResearchPermit.Closed",
+        "Method.Proposed",
+        "Method.ValidationRecorded",
+        "Method.ActivationChanged",
+        "Strategy.ActivationChanged",
+        "Publication.Withdrawn",
+        "GlobalGate.Changed",
+        "Task.Ready",
+        "Task.Started",
+        "Task.Submitted",
+        "Task.ValidationStarted",
+        "Task.Rejected",
+        "Task.Cancelled",
+        "Task.RetryScheduled",
+        "Method.TrialAdmitted",
+        "Method.TrialCompleted",
+        "Session.Opened",
+        "Action.IntentRegistered",
+        "Action.Uncertain",
+        "Action.Reconciled",
+        "Action.NotExecuted",
+        "Workflow.Revised",
+        "Lead.Revised",
+        "Run.Closed"
       ]
     },
-    "event_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "project_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "aggregate_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "aggregate_type": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "aggregate_version": {"type":"integer","minimum":1},
-    "correlation_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "causation_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "occurred_at": {"type":"string","format":"date-time"},
-    "actor_ref": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "policy_version": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "payload_ref": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
-    "payload_sha256": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+    "event_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "aggregate_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "aggregate_type": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "aggregate_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "correlation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "causation_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "actor_ref": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "policy_version": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "payload_ref": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
     "source_refs": {
       "type": "array",
-      "items": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"},
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+      },
       "minItems": 0,
       "maxItems": 512
     },
-    "visibility": {"enum":["project","controlled","governance"]}
+    "visibility": {
+      "enum": [
+        "project",
+        "controlled",
+        "governance"
+      ]
+    }
   },
   "additionalProperties": false,
   "required": [
@@ -90,7 +168,9 @@
       "policy_version": "policy-1",
       "payload_ref": "payload-2",
       "payload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "source_refs": ["R-1"],
+      "source_refs": [
+        "R-1"
+      ],
       "visibility": "project"
     }
   ]

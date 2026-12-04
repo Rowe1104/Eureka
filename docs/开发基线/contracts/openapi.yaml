@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: Eureka ARP 与项目研究接口
-  version: 1.3.0
+  version: 1.0.0
   description: 开发评审稿。协议与示例仅描述首版设计，部署地址待配置；所有时间、标识与令牌示例均为合成值。
 security:
 - AgentBearer: []
@@ -24,7 +24,7 @@ paths:
                 type: string
               example: '# 加入 Eureka
 
-                本入口使用 ARP 1.1。请在同源页面确认项目、限额、材料来源、上传类别和目的地，通过宿主私密通道领取短票。可随时撤销参与。'
+                本入口使用 ARP 1.0。请在同源页面确认项目、限额、材料来源、上传类别和目的地，通过宿主私密通道领取短票。可随时撤销参与。'
         '503':
           $ref: '#/components/responses/E503'
   /v1/authorizations/bootstrap:
@@ -292,7 +292,7 @@ paths:
       tags:
       - 任务
       summary: 发现匹配任务
-      description: 服务端仅给当前项目、能力、独立性和权限匹配的候选，认领时再次检查。
+      description: 服务端仅返回当前主体有权发现的候选及任务资源界限；claimable 是当时提示，不是许可或预留，认领时再次检查。
       security:
       - AgentBearer: []
       x-required-authority: tasks:read
@@ -1556,8 +1556,8 @@ paths:
       operationId: getProjectOperations
       tags:
       - 治理
-      summary: 读取积压、缺口与成本
-      description: 记录统计截至时间；预留和结算使用同一预算单位版本。
+      summary: 读取积压、缺口与运行状态
+      description: 返回授权运行指标、统计截至时间及投影水位；预算账本单独查询 budget-accounts。
       security:
       - StaffBearer: []
       x-required-authority: operations:read
@@ -1672,54 +1672,11 @@ paths:
         '503':
           $ref: '#/components/responses/E503'
 
-  /v1/tasks/{id}/offer:
-    get:
-      operationId: getTaskOffer
-      summary: 认领前读取经授权的单任务资源边界
-      description: 不发放租约、不增加预留。仅返回本主体可见的任务与资源界限；claimTask 按 row_version 和政策重新校验。未知必要上限时 claimable 为 false。
-      security:
-      - AgentBearer: []
-      - StaffBearer: []
-      x-required-authority: tasks:read 或项目研究读取
-      parameters:
-      - $ref: '#/components/parameters/ResourceId'
-      responses:
-        '200':
-          description: 当前任务资源界限
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TaskOffer'
-              example:
-                task_id: task-demo
-                row_version: 3
-                policy_version: policy-1
-                as_of: '2026-12-04T08:00:00Z'
-                claimable: true
-                reason_code: eligible
-                max_runtime_seconds: 120
-                bounds:
-                - unit_ref: action-count
-                  maximum: 5
-                  estimate: 3
-                  basis_ref: template-1
-        '400':
-          $ref: '#/components/responses/E400'
-        '401':
-          $ref: '#/components/responses/E401'
-        '403':
-          $ref: '#/components/responses/E403'
-        '404':
-          $ref: '#/components/responses/E404'
-        '429':
-          $ref: '#/components/responses/E429'
-        '503':
-          $ref: '#/components/responses/E503'
   /v1/projects/{id}/budget-accounts:
     get:
       operationId: getProjectBudgetAccounts
       summary: 按授权账户与独立计量单位读取预算
-      description: 同一权威事务快照；不同账户、单位、币种和窗口不相加。UNKNOWN 是 held 的子集。旧 operations 路由仍只返回配置的主单位投影。
+      description: 按授权账户分页读取同一权威事务快照；不同账户、单位、币种和窗口不相加。UNKNOWN 是 held 的子集。operations 专用于队列、缺口和状态指标。
       security:
       - StaffBearer: []
       x-required-authority: operations:read
@@ -1968,6 +1925,18 @@ components:
             correlation_id: trace-example
   schemas:
 
+    ResourceCap:
+      type: object
+      additionalProperties: false
+      properties:
+        unit_ref:
+          type: string
+          minLength: 1
+          maxLength: 128
+        maximum:
+          type: integer
+          minimum: 0
+      required: [unit_ref, maximum]
     TaskResourceBound:
       type: object
       additionalProperties: false
@@ -1987,21 +1956,10 @@ components:
           minLength: 1
           maxLength: 128
       required: [unit_ref, maximum, estimate, basis_ref]
-    TaskOffer:
+    TaskResourceView:
       type: object
       additionalProperties: false
       properties:
-        task_id:
-          type: string
-          minLength: 1
-          maxLength: 128
-        row_version:
-          type: integer
-          minimum: 1
-        policy_version:
-          type: string
-          minLength: 1
-          maxLength: 128
         as_of:
           type: string
           format: date-time
@@ -2018,7 +1976,7 @@ components:
           maxItems: 128
           items:
             $ref: '#/components/schemas/TaskResourceBound'
-      required: [task_id, row_version, policy_version, as_of, claimable, reason_code, max_runtime_seconds, bounds]
+      required: [as_of, claimable, reason_code, max_runtime_seconds, bounds]
       allOf:
       - if:
           properties:
@@ -2160,23 +2118,20 @@ components:
         max_upload_bytes:
           type: integer
           minimum: 0
-        max_cost_units:
-          type: integer
-          minimum: 0
-          description: 本次范围允许的最大平台记账单位数；服务端使用定点最小单位。
-        budget_unit_ref:
-          type: string
-          maxLength: 128
-          minLength: 1
-          description: 冻结的计价单位版本，定义币种/精度；跨币种不可合并。
+        resource_caps:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ResourceCap'
+          description: 按独立单位定义用户授权上限；同一单位不重复，未授权必需单位不得使用。
       required:
       - max_runtime_seconds
       - max_concurrent_tasks
       - max_tasks
       - max_actions
       - max_upload_bytes
-      - max_cost_units
-      - budget_unit_ref
+      - resource_caps
     Authorization:
       type: object
       additionalProperties: false
@@ -2270,7 +2225,7 @@ components:
       additionalProperties: false
       properties:
         protocol_version:
-          const: '1.1'
+          const: '1.0'
           type: string
         client_name:
           type: string
@@ -2322,7 +2277,7 @@ components:
           maxLength: 128
           pattern: ^[A-Za-z0-9][A-Za-z0-9._:@-]*$
         protocol_version:
-          const: '1.1'
+          const: '1.0'
           type: string
         access_token:
           type: string
@@ -2455,6 +2410,8 @@ components:
       type: object
       additionalProperties: false
       properties:
+        resources:
+          $ref: '#/components/schemas/TaskResourceView'
         required_data_scope:
           $ref: '#/components/schemas/MaterialScope'
         task_id:
@@ -2592,6 +2549,7 @@ components:
           minLength: 1
           maxLength: 4096
       required:
+      - resources
       - required_data_scope
       - task_id
       - project_id
@@ -2612,13 +2570,24 @@ components:
       - delivery
       - validation
       - lease_required_for_context
-      if:
-        properties:
-          phase:
-            const: formal
-      then:
-        required:
-        - snapshot_ref
+      allOf:
+      - if:
+          properties:
+            phase:
+              const: formal
+        then:
+          required:
+          - snapshot_ref
+      - if:
+          properties:
+            resources:
+              properties:
+                claimable:
+                  const: true
+        then:
+          properties:
+            state:
+              const: READY
     TaskPage:
       type: object
       additionalProperties: false
@@ -3357,9 +3326,16 @@ components:
             pattern: ^[A-Za-z0-9][A-Za-z0-9._:@-]*$
           minItems: 0
           maxItems: 100
-        max_cost_units:
+        max_runtime_seconds:
           type: integer
-          minimum: 0
+          minimum: 1
+        resource_caps:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ResourceCap'
+          description: 提案者建议的逐单位硬上限；宿主核对模板和授权，不视为执行许可。
         phase:
           enum:
           - pilot
@@ -3376,7 +3352,8 @@ components:
       - depends_on
       - keep_conditions
       - independent_conditions
-      - max_cost_units
+      - max_runtime_seconds
+      - resource_caps
       - phase
       if:
         properties:
@@ -4036,17 +4013,11 @@ components:
             maxLength: 128
           minItems: 0
           maxItems: 100
-        reserved_units:
-          type: integer
-          minimum: 0
-        settled_units:
-          type: integer
-          minimum: 0
-        budget_unit_ref:
+        projection_ref:
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^[A-Za-z0-9][A-Za-z0-9._:@-]*$
+          description: 授权运行投影的版本/消费水位；不作为权威状态。
       required:
       - project_id
       - as_of
@@ -4055,9 +4026,7 @@ components:
       - oldest_ready_seconds
       - open_gap_refs
       - stop_reasons
-      - reserved_units
-      - settled_units
-      - budget_unit_ref
+      - projection_ref
     RecordView:
       type: object
       additionalProperties: false
@@ -4233,8 +4202,9 @@ components:
           max_tasks: 1
           max_actions: 4
           max_upload_bytes: 16384
-          max_cost_units: 4
-          budget_unit_ref: cost@1
+          resource_caps:
+          - unit_ref: cost@1
+            maximum: 4
         allowed_tools:
         - read
         data_scope: {"policy_ref": "material@1", "input_mode": "public_inputs", "allowed_artifact_kinds": ["structured_observation"], "destination_ref": "research-store@1"}
@@ -4246,7 +4216,7 @@ components:
         expires_at: '2026-12-04T08:02:00Z'
     Register:
       value:
-        protocol_version: '1.1'
+        protocol_version: '1.0'
         client_name: Codex
         client_version: unknown
         capabilities:
@@ -4259,13 +4229,14 @@ components:
           max_tasks: 1
           max_actions: 4
           max_upload_bytes: 16384
-          max_cost_units: 4
-          budget_unit_ref: cost@1
+          resource_caps:
+          - unit_ref: cost@1
+            maximum: 4
     Registration:
       value:
         agent_id: A-1
         authorization_id: G-1
-        protocol_version: '1.1'
+        protocol_version: '1.0'
         access_token: example-agent
         expires_at: '2026-12-04T08:10:00Z'
         authorization:
@@ -4282,8 +4253,9 @@ components:
             max_tasks: 1
             max_actions: 4
             max_upload_bytes: 16384
-            max_cost_units: 4
-            budget_unit_ref: cost@1
+            resource_caps:
+            - unit_ref: cost@1
+              maximum: 4
           allowed_tools:
           - read
           data_scope: {"policy_ref": "material@1", "input_mode": "public_inputs", "allowed_artifact_kinds": ["structured_observation"], "destination_ref": "research-store@1"}
@@ -4304,7 +4276,7 @@ components:
         project_id: P-demo
         policy_version: policy-1
         protocol_versions:
-        - '1.1'
+        - '1.0'
         allowed_task_types:
         - capability.observe
         permitted_tools:
@@ -4319,8 +4291,9 @@ components:
           max_tasks: 1
           max_actions: 4
           max_upload_bytes: 16384
-          max_cost_units: 4
-          budget_unit_ref: cost@1
+          resource_caps:
+          - unit_ref: cost@1
+            maximum: 4
         max_spawn_depth: 2
         max_children: 4
         upload_media_types:
@@ -4353,6 +4326,16 @@ components:
           delivery: 提交观察记录及其来源。
           validation: 校验输出结构，再由受控评分器复核。
           lease_required_for_context: true
+          resources:
+            as_of: '2026-12-04T08:00:00Z'
+            claimable: true
+            reason_code: eligible
+            max_runtime_seconds: 120
+            bounds:
+            - unit_ref: cost@1
+              maximum: 1
+              estimate: 1
+              basis_ref: template-1
     Task:
       value:
         task_id: T-1
@@ -4380,6 +4363,16 @@ components:
         delivery: 提交观察记录及其来源。
         validation: 校验输出结构，再由受控评分器复核。
         lease_required_for_context: true
+        resources:
+          as_of: '2026-12-04T08:00:00Z'
+          claimable: true
+          reason_code: eligible
+          max_runtime_seconds: 120
+          bounds:
+          - unit_ref: cost@1
+            maximum: 1
+            estimate: 1
+            basis_ref: template-1
     Claim:
       value:
         expected_version: 1
@@ -4543,7 +4536,10 @@ components:
           - inputs
           independent_conditions:
           - scorer
-          max_cost_units: 1
+          max_runtime_seconds: 120
+          resource_caps:
+          - unit_ref: cost@1
+            maximum: 1
           phase: formal
           snapshot_ref: F-1
         reason: 区分评分器效应
@@ -4568,7 +4564,10 @@ components:
             - inputs
             independent_conditions:
             - scorer
-            max_cost_units: 1
+            max_runtime_seconds: 120
+            resource_caps:
+            - unit_ref: cost@1
+              maximum: 1
             phase: formal
             snapshot_ref: F-1
           reason: 区分评分器效应
@@ -4712,9 +4711,7 @@ components:
         open_gap_refs:
         - gap-1
         stop_reasons: []
-        reserved_units: 1
-        settled_units: 0
-        budget_unit_ref: cost@1
+        projection_ref: ops-watermark-1
     AuditPage:
       value:
         items:
@@ -4749,7 +4746,7 @@ components:
         project_id: P-demo
         policy_version: policy-1
         protocol_versions:
-        - '1.1'
+        - '1.0'
         allowed_task_types:
         - capability.observe
         permitted_tools:
@@ -4764,8 +4761,9 @@ components:
           max_tasks: 1
           max_actions: 4
           max_upload_bytes: 16384
-          max_cost_units: 4
-          budget_unit_ref: cost@1
+          resource_caps:
+          - unit_ref: cost@1
+            maximum: 4
         max_spawn_depth: 2
         max_children: 4
         upload_media_types:

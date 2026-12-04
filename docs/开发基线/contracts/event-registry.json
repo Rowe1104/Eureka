@@ -1,8 +1,6 @@
 {
-  "version": "1.1",
-  "legacy_read": "1.0",
-  "new_write": "1.1",
-  "envelope": "event-envelope-v1.1.schema.json",
+  "version": "1.0",
+  "envelope": "event-envelope.schema.json",
   "event_types": [
     "Goal.Created",
     "Hypothesis.Proposed",
@@ -225,9 +223,10 @@
     "projection rebuild disables side effects",
     "no global total order assumed; per aggregate version contiguous",
     "ResearchDecision.Committed and ResearchPermit.Issued do not wake Decision to prevent feedback loops",
-    "read v1.0 unchanged; do not rewrite historical event bytes or create duplicate events",
+    "unknown schema or event types are rejected or isolated; historical committed event bytes are never rewritten",
     "scans issue idempotent commands and never publish a transition event before the corresponding transaction commits",
     "Task.Submitted triggers validation; Task.Completed is terminal accepted, never a validation request",
     "worker follow-up schedules keyed by observed version; same cause cannot requeue itself indefinitely"
-  ]
+  ],
+  "schema_version": "1.0"
 }
