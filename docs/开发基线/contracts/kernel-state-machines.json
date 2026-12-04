@@ -1,0 +1,527 @@
+{
+  "version": "2.0-rc2",
+  "note": "Normative transitions for these four aggregates only. Same-state heartbeats, budget and other operations use command invariants in domain design. Event names describe corresponding domain change; one event per aggregate version. For Task.Created on READY or retry use lifecycle payload with previous/current state; preserve event compatibility via v1.1 payload version.",
+  "models": {
+    "Task": {
+      "initial": "CREATED",
+      "terminal": [
+        "ACCEPTED",
+        "REJECTED",
+        "FAILED",
+        "CANCELLED"
+      ],
+      "edges": [
+        {
+          "from": "CREATED",
+          "to": "READY",
+          "command": "activate_task",
+          "event": "Task.Created",
+          "guards": [
+            "dependencies_satisfied",
+            "frozen_if_formal"
+          ]
+        },
+        {
+          "from": "READY",
+          "to": "LEASED",
+          "command": "claim",
+          "event": "Task.Claimed",
+          "guards": [
+            "row_version",
+            "valid_permit",
+            "authorized",
+            "matched",
+            "reserve_all"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "RUNNING",
+          "command": "start_run",
+          "event": "Task.Claimed",
+          "guards": [
+            "live_lease",
+            "fence"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "SUBMITTED",
+          "command": "submit",
+          "event": "Artifact.Submitted",
+          "guards": [
+            "live_lease",
+            "artifact_verified",
+            "receipt_unique"
+          ]
+        },
+        {
+          "from": "RUNNING",
+          "to": "SUBMITTED",
+          "command": "submit",
+          "event": "Artifact.Submitted",
+          "guards": [
+            "live_lease",
+            "artifact_verified",
+            "receipt_unique"
+          ]
+        },
+        {
+          "from": "SUBMITTED",
+          "to": "VALIDATING",
+          "command": "begin_validation",
+          "event": "Artifact.Submitted",
+          "guards": [
+            "validation_job_current"
+          ]
+        },
+        {
+          "from": "VALIDATING",
+          "to": "ACCEPTED",
+          "command": "complete_validation",
+          "event": "Task.Completed",
+          "guards": [
+            "validation_job_current",
+            "protocol_passed"
+          ]
+        },
+        {
+          "from": "VALIDATING",
+          "to": "REJECTED",
+          "command": "reject_validation",
+          "event": "Artifact.Validated",
+          "guards": [
+            "validation_job_current",
+            "protocol_failed"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "RETRY",
+          "command": "release_retry",
+          "event": "Lease.Released",
+          "guards": [
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "retry_allowed"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "RETRY",
+          "command": "expire_retry",
+          "event": "Lease.Expired",
+          "guards": [
+            "db_clock_expired",
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "retry_allowed"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "FAILED",
+          "command": "fail_attempt",
+          "event": "Task.Failed",
+          "guards": [
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "terminal_failure"
+          ]
+        },
+        {
+          "from": "RUNNING",
+          "to": "RETRY",
+          "command": "release_retry",
+          "event": "Lease.Released",
+          "guards": [
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "retry_allowed"
+          ]
+        },
+        {
+          "from": "RUNNING",
+          "to": "RETRY",
+          "command": "expire_retry",
+          "event": "Lease.Expired",
+          "guards": [
+            "db_clock_expired",
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "retry_allowed"
+          ]
+        },
+        {
+          "from": "RUNNING",
+          "to": "FAILED",
+          "command": "fail_attempt",
+          "event": "Task.Failed",
+          "guards": [
+            "close_lease",
+            "settle_known",
+            "retain_unknown",
+            "terminal_failure"
+          ]
+        },
+        {
+          "from": "RETRY",
+          "to": "READY",
+          "command": "retry_ready",
+          "event": "Task.Created",
+          "guards": [
+            "backoff_due",
+            "authorized_project",
+            "retry_allowed"
+          ]
+        },
+        {
+          "from": "RETRY",
+          "to": "FAILED",
+          "command": "exhaust_retry",
+          "event": "Task.Failed",
+          "guards": [
+            "retry_exhausted"
+          ]
+        },
+        {
+          "from": "CREATED",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "READY",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "LEASED",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "RUNNING",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "SUBMITTED",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "VALIDATING",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        },
+        {
+          "from": "RETRY",
+          "to": "CANCELLED",
+          "command": "cancel_task",
+          "event": "Task.Failed",
+          "guards": [
+            "authorized_cancel",
+            "fence_any_live_lease",
+            "preserve_material",
+            "retain_unknown"
+          ]
+        }
+      ]
+    },
+    "ResearchPermit": {
+      "initial": "ISSUED",
+      "terminal": [
+        "CONSUMED",
+        "EXPIRED",
+        "SUPERSEDED",
+        "REVOKED"
+      ],
+      "edges": [
+        {
+          "from": "ISSUED",
+          "to": "CONSUMED",
+          "command": "claim",
+          "event": "ResearchPermit.Closed",
+          "guards": [
+            "valid_permit",
+            "reserve_all",
+            "same_tx_run"
+          ]
+        },
+        {
+          "from": "ISSUED",
+          "to": "EXPIRED",
+          "command": "expire_permit",
+          "event": "ResearchPermit.Closed",
+          "guards": [
+            "db_clock_expired"
+          ]
+        },
+        {
+          "from": "ISSUED",
+          "to": "SUPERSEDED",
+          "command": "replace_permit",
+          "event": "ResearchPermit.Closed",
+          "guards": [
+            "new_decision",
+            "same_tx_new_permit"
+          ]
+        },
+        {
+          "from": "ISSUED",
+          "to": "REVOKED",
+          "command": "revoke_permit",
+          "event": "ResearchPermit.Closed",
+          "guards": [
+            "policy_or_stop_changed"
+          ]
+        }
+      ]
+    },
+    "Method": {
+      "initial": "PROPOSED",
+      "terminal": [
+        "REJECTED",
+        "REVOKED"
+      ],
+      "edges": [
+        {
+          "from": "PROPOSED",
+          "to": "SANDBOX_READY",
+          "command": "admit_method_trial",
+          "event": "Method.ValidationRecorded",
+          "guards": [
+            "bounded_pilot",
+            "safe_manifest",
+            "authorized"
+          ]
+        },
+        {
+          "from": "PROPOSED",
+          "to": "REJECTED",
+          "command": "reject_method",
+          "event": "Method.ValidationRecorded",
+          "guards": [
+            "reason_recorded"
+          ]
+        },
+        {
+          "from": "SANDBOX_READY",
+          "to": "TESTED",
+          "command": "record_method_trial",
+          "event": "Method.ValidationRecorded",
+          "guards": [
+            "trial_complete",
+            "source_and_budget"
+          ]
+        },
+        {
+          "from": "SANDBOX_READY",
+          "to": "REJECTED",
+          "command": "reject_method",
+          "event": "Method.ValidationRecorded",
+          "guards": [
+            "reason_recorded"
+          ]
+        },
+        {
+          "from": "TESTED",
+          "to": "PILOT_APPROVED",
+          "command": "approve_method_pilot",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "test_passed",
+            "policy_approval"
+          ]
+        },
+        {
+          "from": "TESTED",
+          "to": "REJECTED",
+          "command": "reject_method",
+          "event": "Method.ValidationRecorded",
+          "guards": [
+            "reason_recorded"
+          ]
+        },
+        {
+          "from": "PILOT_APPROVED",
+          "to": "FORMAL_APPROVED",
+          "command": "approve_method_formal",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "independent_method_review",
+            "protocol_approval"
+          ]
+        },
+        {
+          "from": "PROPOSED",
+          "to": "REVOKED",
+          "command": "revoke_method",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "authorized_revocation",
+            "fence_new_work"
+          ]
+        },
+        {
+          "from": "SANDBOX_READY",
+          "to": "REVOKED",
+          "command": "revoke_method",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "authorized_revocation",
+            "fence_new_work"
+          ]
+        },
+        {
+          "from": "TESTED",
+          "to": "REVOKED",
+          "command": "revoke_method",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "authorized_revocation",
+            "fence_new_work"
+          ]
+        },
+        {
+          "from": "PILOT_APPROVED",
+          "to": "REVOKED",
+          "command": "revoke_method",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "authorized_revocation",
+            "fence_new_work"
+          ]
+        },
+        {
+          "from": "FORMAL_APPROVED",
+          "to": "REVOKED",
+          "command": "revoke_method",
+          "event": "Method.ActivationChanged",
+          "guards": [
+            "authorized_revocation",
+            "fence_new_work"
+          ]
+        }
+      ]
+    },
+    "Publication": {
+      "initial": "REVIEW_PENDING",
+      "terminal": [
+        "WITHDRAWN",
+        "SUPERSEDED",
+        "REJECTED"
+      ],
+      "edges": [
+        {
+          "from": "REVIEW_PENDING",
+          "to": "APPROVED",
+          "command": "approve_publication",
+          "event": "Publication.Reviewed",
+          "guards": [
+            "independent_reviewer",
+            "exact_evidence"
+          ]
+        },
+        {
+          "from": "REVIEW_PENDING",
+          "to": "REJECTED",
+          "command": "reject_publication",
+          "event": "Publication.Reviewed",
+          "guards": [
+            "review_reason"
+          ]
+        },
+        {
+          "from": "APPROVED",
+          "to": "PUBLISHED",
+          "command": "publish",
+          "event": "Evidence.Published",
+          "guards": [
+            "approved_version",
+            "current_visibility",
+            "no_revocation"
+          ]
+        },
+        {
+          "from": "APPROVED",
+          "to": "WITHDRAWN",
+          "command": "withdraw_publication",
+          "event": "Publication.Withdrawn",
+          "guards": [
+            "authorized",
+            "reason_recorded"
+          ]
+        },
+        {
+          "from": "PUBLISHED",
+          "to": "WITHDRAWN",
+          "command": "withdraw_publication",
+          "event": "Publication.Withdrawn",
+          "guards": [
+            "authorized",
+            "invalidate_projection"
+          ]
+        },
+        {
+          "from": "PUBLISHED",
+          "to": "SUPERSEDED",
+          "command": "publish_correction",
+          "event": "Evidence.Published",
+          "guards": [
+            "approved_replacement",
+            "explicit_old_version",
+            "invalidate_projection"
+          ]
+        }
+      ]
+    }
+  }
+}
