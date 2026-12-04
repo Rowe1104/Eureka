@@ -19,7 +19,27 @@ docker compose -p eureka-dev run --rm migrate alembic current --check-heads
 docker compose -p eureka-dev down
 ```
 
-`migrate` 在 PostgreSQL 接受连接后使用开发专用迁移身份执行 `alembic upgrade head`。启动 API 需要此命令成功完成。S0 的迁移历史为空，DEV-004 添加首个表结构。开发迁移身份使用数据库初始化角色，应用角色授权由 DEV-004 接入。
+`migrate` 在 PostgreSQL 接受连接后使用开发专用迁移身份执行 `alembic upgrade head`。启动 API 需要此命令成功完成。M001 创建权威表及该库专用的内核角色。开发迁移身份使用数据库初始化角色。
+
+## DEV-004 项目事务
+
+本切片覆盖 ADR-001/003/012、FR-02/10、INV-003/015/017/018、SEQ-12/13 和 TC-02/10/13/28/34/35 的项目事务部分。应用端口在 `eureka.dare.application`，PostgreSQL 适配器在 `eureka.dare.postgres`。只有私有组合根可以调用。调用方从已认证身份及其凭据产生 CommandContext。DBA 在受控环境配置具名主体及其项目创建或全局停机权限。迁移不预置身份、授权、登录凭据或对外路由。
+
+项目初始化登记首版政策、初始治理授权及审计。具备相应权限的治理主体可发放限定项目的授权、追加政策、暂停或恢复项目、撤权。授权记录区分主体、授权者、同意版次、范围、时限和模式。当前命令只发放认领上限为零的授权。非治理主体只可获项目读取范围。政策、协议、插件版本保留逻辑名、修订、批准主体及清单摘要、Schema 摘要、签名引用；本切片提供项目政策头及其 CAS。后续版本启用工作流分别由对应 DEV 接入。
+
+各事务在 READ COMMITTED 下按全局闸门、项目闸门、授权 ID 升序持锁，锁后以数据库时钟重验授权、权限和代次。写权限仅授予数据库专用的 NOLOGIN、NOBYPASSRLS 内核角色 `eureka_kernel_<数据库 OID>`，适配器在每笔事务内切换为此角色并绑定项目及主体。项目表启用 RLS，项目内引用使用复合外键。受信任的内核登录仅需此角色的 SET 权限；API、Web、Worker、插件及执行器均不持有该身份。隔离测试由专用迁移管理员连接并在命令入口切换角色。
+
+已提交的政策版本、审计、事件和拒绝事实对内核角色只追加。状态变更、审计、正式 1.0 事件及一条 `domain` Outbox 记录同提交。数据库视图 `event_envelope` 以调用者权限读取事件信封，同一行保存不可变载荷字节与 SHA-256。新的项目授权以 `Policy.Updated` 记录其访问政策；撤销使用 `Authorization.Revoked`。DEV-008 接入订阅扇出、Inbox、投递及回放。DEV-006/007/010 负责认领、执行授权及预算。
+
+拒绝命令使用 command_id 作固定事实 ID。第一笔事务持久化 deny_pending、即时作用域屏障及审计。独立账本端口在提交后追加并验证签名回执，第二笔事务核对事实、摘要和版本，更新代次或撤权版本并追加确认、审计与事件。失败保留屏障。受信恢复器可在进程重启后按项目及事实 ID 取回原事实，再以同一独立回执完成确认。全局 StopAll 还要求具名系统停机权限。当前没有生产独立账本适配器，生产灾备和含独立审批、风险检查的 ResumeAll 属 DEV-027；全局停机后保持关闭。实库测试中的独立回执使用合成值。
+
+隔离验证使用锁定的 PostgreSQL 16 容器。事务与迁移用例各自新建随机测试库，结束时回收该库和专属角色。持久性用例将未确认的拒绝事实写入测试栈，验证独立开发栈不可见，并在数据库容器重建后使用原凭据复核屏障。其余用例覆盖复合外键、RLS、追加写权限、旧凭据、重放、暂停与业务命令互斥和 Outbox 写失败整笔回滚。测试通过 `pg_blocking_pids` 确认阻塞关系。标准入口为 `bash tools/check_compose.sh`；已启动的隔离验证栈可定向运行以下命令。
+
+```bash
+docker compose --env-file .env.test.example -f compose.yaml -p eureka-test run --rm verify pytest -v tests/integration/test_authority.py
+```
+
+迁移演练包括空库升级、降至 base、再升级及已有权威数据时拒绝降级。M001 含任何主体或项目后，应用回退应保留数据库卷及迁移头，用后续向前迁移修复；恢复备份另走 DEV-027 验收。
 
 `down` 停止并移除该项目容器及网络，保留 PostgreSQL 和对象存储的命名卷。再次启动时使用同一项目名和配套环境。回退工程代码时先对对应项目执行 `down`，保留原卷及配置。
 
