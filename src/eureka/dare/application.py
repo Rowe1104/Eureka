@@ -12,6 +12,14 @@ from eureka.dare.domain.authority import (
     Rejected,
     VerifiedReceipt,
 )
+from eureka.dare.domain.workflow import Revision, WorkflowState
+
+
+class WorkflowTransactions(Protocol):
+    def revise(self, ctx: CommandContext, workflow: UUID, graph: Revision) -> UUID: ...
+    def control(self, ctx: CommandContext, workflow: UUID, target: WorkflowState) -> UUID: ...
+    def evaluate_task(self, ctx: CommandContext, workflow: UUID, task: UUID) -> UUID: ...
+    def cancel_task(self, ctx: CommandContext, workflow: UUID, task: UUID) -> UUID: ...
 
 
 class AuthorityTransactions(Protocol):

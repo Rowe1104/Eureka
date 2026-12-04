@@ -2,13 +2,10 @@
 
 import hashlib
 import json
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic
 from uuid import UUID, uuid4
 
 import psycopg
@@ -21,85 +18,25 @@ from sqlalchemy.exc import DBAPIError
 
 from eureka.dare.application import deny
 from eureka.dare.domain.authority import (
-    CommandContext,
     Consent,
     Denial,
     DenyFact,
-    Manifest,
     Rejected,
     Scope,
     VerifiedReceipt,
 )
 from eureka.dare.postgres import GLOBAL_GATE, PostgresAuthority
 
-
-@pytest.fixture
-def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
-    # Never exercise downgrade or fault injection on the caller's database.
-    name = "dev004_test_" + uuid4().hex
-    with psycopg.connect(postgres, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        (role,) = admin.execute(
-            "SELECT 'eureka_kernel_' || oid FROM pg_database WHERE datname=%s", (name,)
-        ).fetchall()[0]
-        preexisting_role = admin.execute(
-            "SELECT FROM pg_roles WHERE rolname=%s", (role,)
-        ).fetchone()
-        try:
-            assert preexisting_role is None
-            monkeypatch.setenv("POSTGRES_DB", name)
-            command.upgrade(Config("alembic.ini"), "head")
-            yield make_conninfo(postgres, dbname=name)
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
-            if preexisting_role is None:
-                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
-
-
-def manifest() -> Manifest:
-    return Manifest("a" * 64, "b" * 64, uuid4())
-
-
-def actor(database: str, *, governance: bool = False, ops: bool = False) -> UUID:
-    identity = uuid4()
-    with psycopg.connect(database) as db:
-        db.execute(
-            "INSERT INTO actor VALUES (%s,%s,%s,%s,%s)",
-            (identity, uuid4(), "governance" if governance else "participant", governance, ops),
-        )
-    return identity
-
-
-def new_context() -> CommandContext:
-    # Base credentials for a new private project; replacements below remain explicitly typed.
-    return CommandContext(uuid4(), uuid4(), uuid4(), 1, 0, 0, 0, uuid4(), uuid4())
-
-
-def next_command(ctx: CommandContext, expected: int) -> CommandContext:
-    return replace(ctx, command_id=uuid4(), correlation_id=uuid4(), expected_version=expected)
-
-
-def consent(ctx: CommandContext) -> Consent:
-    return Consent(
-        ctx.grant,
-        ctx.actor,
-        ctx.consent_version,
-        tuple(Scope),
-        datetime.now(UTC) + timedelta(days=2),
-    )
-
-
-@dataclass
-class Project:
-    authority: PostgresAuthority
-    ctx: CommandContext
-
-
-def create(database: str, *, ops: bool = False) -> Project:
-    ctx = replace(new_context(), actor=actor(database, governance=True, ops=ops))
-    authority = PostgresAuthority(database)
-    authority.create_project(ctx, manifest(), consent(ctx))
-    return Project(authority, ctx)
+from .authority_support import (
+    actor,
+    consent,
+    create,
+    inspect_as_kernel,
+    manifest,
+    new_context,
+    next_command,
+    wait_for_block,
+)
 
 
 def test_pending_survives_container_recreation(postgres: str, phase: str) -> None:
@@ -144,18 +81,6 @@ def counts(db: Connection, project: UUID) -> list[int]:
         ).fetchall()[0][0]
         for table in tables
     ]
-
-
-@contextmanager
-def inspect_as_kernel(database: str, project: UUID) -> Iterator[Connection]:
-    """Exercise the storage role directly, independently of application checks."""
-    with psycopg.connect(database) as db:
-        db.execute("""SELECT set_config('role','eureka_kernel_' || oid,true)
-                      FROM pg_database WHERE datname=current_database()""")
-        db.execute("SELECT set_config('eureka.project_id',%s,true)", (str(project),))
-        assert db.execute("""SELECT rolsuper,rolbypassrls,rolcanlogin FROM pg_roles
-                             WHERE rolname=current_user""").fetchone() == (False, False, False)
-        yield db
 
 
 def test_migration_round_trip_and_populated_guard(database: str) -> None:
@@ -364,19 +289,6 @@ def test_global_stop_has_system_scope_and_separate_authority(database: str) -> N
         ordinary.authority.current_policy(ordinary.ctx)
     with pytest.raises(Rejected, match="gate_closed"):
         ordinary.authority.current_policy(replace(ordinary.ctx, global_generation=1))
-
-
-def wait_for_block(db: Connection, application: str, blocker: int) -> int:
-    deadline = monotonic() + 4
-    while monotonic() < deadline:
-        row = db.execute(
-            """SELECT pid FROM pg_stat_activity WHERE application_name=%s
-                            AND %s=ANY(pg_blocking_pids(pid))""",
-            (application, blocker),
-        ).fetchone()
-        if row:
-            return int(row[0])
-    raise AssertionError(f"No blocked transaction observed for {application}")
 
 
 def test_business_then_pause_and_pause_then_business(database: str) -> None:
