@@ -8,7 +8,7 @@ Eureka 用确定性科研控制内核 DARE、统一执行器及 ARP 接入协议
 
 ## 本地开发
 
-使用仓库指定的 Python `.python-version`、Node.js `.node-version` 和随该版本 Node.js 提供的 npm。Python 环境由 uv 0.13.13 管理。可通过已有 Python 在本项目隔离安装 uv，例如 Windows PowerShell：
+使用仓库指定的 Python `.python-version`、Node.js `.node-version` 和随该版本 Node.js 提供的 npm。Python 环境由 uv 0.13.13 管理。Windows 可在 PowerShell 中通过已有 Python 在本项目隔离安装 uv。
 
 ```powershell
 py -m venv .local/bootstrap
