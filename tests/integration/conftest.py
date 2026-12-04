@@ -14,6 +14,7 @@ from psycopg.conninfo import make_conninfo
 from eureka.dare import postgres_execution
 from eureka.dare.domain.authority import CommandContext
 from eureka.dare.domain.execution import Attempt, Claim
+from eureka.dare.postgres_events import worker_role
 
 from .authority_support import create
 from .execution_support import stage_ready
@@ -52,8 +53,13 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
         preexisting_role = admin.execute(
             "SELECT FROM pg_roles WHERE rolname=%s", (role,)
         ).fetchone()
+        event_role = worker_role(name)
+        existing_event_role = admin.execute(
+            "SELECT FROM pg_roles WHERE rolname=%s", (event_role,)
+        ).fetchone()
         try:
             assert preexisting_role is None
+            assert existing_event_role is None
             monkeypatch.setenv("POSTGRES_DB", name)
             command.upgrade(Config("alembic.ini"), "head")
             yield make_conninfo(postgres, dbname=name)
@@ -61,6 +67,8 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
             if preexisting_role is None:
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+            if existing_event_role is None:
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(event_role)))
 
 
 @pytest.fixture

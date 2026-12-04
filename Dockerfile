@@ -17,6 +17,7 @@ WORKDIR /app
 COPY --from=runtime-dependencies /app/.venv ./.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
+COPY tools/enable_dev_worker.py ./tools/enable_dev_worker.py
 USER 65532:65532
 
 FROM build AS verify

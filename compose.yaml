@@ -41,10 +41,11 @@ services:
 
   migrate:
     <<: *python
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-ec", "alembic upgrade head && python tools/enable_dev_worker.py"]
     environment:
       <<: *postgres-environment
       POSTGRES_HOST: postgres
+      EVENT_WORKER_PASSWORD: ${EVENT_WORKER_PASSWORD:?set the local worker password}
     networks: [database]
     depends_on:
       postgres:
@@ -68,7 +69,14 @@ services:
   worker:
     <<: *python
     command: ["python", "-m", "eureka.worker"]
-    network_mode: none
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      EVENT_WORKER_PASSWORD: ${EVENT_WORKER_PASSWORD:?set the local worker password}
 
   web:
     image: ${COMPOSE_PROJECT_NAME}-web:dev
