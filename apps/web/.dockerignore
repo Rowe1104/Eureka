@@ -1,0 +1,8 @@
+*
+!app/
+!app/**
+!package.json
+!package-lock.json
+!tsconfig.json
+!.npmrc
+!.tooling.env

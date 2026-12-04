@@ -36,7 +36,9 @@ npm run dev
 
 Web 在 `http://127.0.0.1:3000/` 显示开发入口。用 `npm run build` 构建，随后运行 `npm test` 验证构建产物可启动、首页和 404 路径。
 
-Python 检查从仓库根目录运行 `uv run --locked ruff format --check .`、`uv run --locked ruff check .`、`uv run --locked mypy` 和 `uv run --locked pytest`。Web 另有 `npm run format:check`、`npm run lint`、`npm run typecheck`。
+Python 检查从仓库根目录运行 `uv run --locked ruff format --check .`、`uv run --locked ruff check .`、`uv run --locked --group integration mypy` 和 `uv run --locked pytest`。Web 另有 `npm run format:check`、`npm run lint`、`npm run typecheck`。
+
+完整开发环境、数据库迁移及隔离测试见 [S0 开发环境](docs/development.md)。
 
 | 入口 | 内容 |
 | --- | --- |
