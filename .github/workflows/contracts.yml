@@ -2,11 +2,15 @@ name: Contract validation
 on:
   push:
     paths:
+      - 'README.md'
+      - 'AGENTS.md'
       - 'docs/**'
       - 'tools/**'
       - '.github/workflows/contracts.yml'
   pull_request:
     paths:
+      - 'README.md'
+      - 'AGENTS.md'
       - 'docs/**'
       - 'tools/**'
       - '.github/workflows/contracts.yml'
