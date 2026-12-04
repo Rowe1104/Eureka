@@ -4,18 +4,10 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 
-test("built Web entry serves the home page and returns 404 for unknown routes", async (t) => {
+async function checkWebEntry(t, mode) {
   const server = spawn(
     process.execPath,
-    [
-      "--env-file=.tooling.env",
-      "node_modules/next/dist/bin/next",
-      "start",
-      "--hostname",
-      "127.0.0.1",
-      "--port",
-      "0",
-    ],
+    ["scripts/next.mjs", mode, "--hostname", "127.0.0.1", "--port", "0"],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
   const exited = once(server, "exit");
@@ -45,11 +37,19 @@ test("built Web entry serves the home page and returns 404 for unknown routes", 
       timer.unref();
     }),
   ]);
-  const home = await fetch(origin, { signal: AbortSignal.timeout(5000) });
+  const home = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<h1>Eureka<\/h1>/);
   const missing = await fetch(`${origin}/missing`, {
     signal: AbortSignal.timeout(5000),
   });
   assert.equal(missing.status, 404);
+}
+
+test("built Web entry serves the home page and returns 404 for unknown routes", async (t) => {
+  await checkWebEntry(t, "start");
+});
+
+test("development Web entry starts its server and serves the same routes", async (t) => {
+  await checkWebEntry(t, "dev");
 });

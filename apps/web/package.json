@@ -8,9 +8,9 @@
     "npm": "11.21.3"
   },
   "scripts": {
-    "dev": "node --env-file=.tooling.env node_modules/next/dist/bin/next dev --hostname 127.0.0.1",
-    "build": "node --env-file=.tooling.env node_modules/next/dist/bin/next build",
-    "start": "node --env-file=.tooling.env node_modules/next/dist/bin/next start --hostname 127.0.0.1",
+    "dev": "node scripts/next.mjs dev --hostname 127.0.0.1",
+    "build": "node scripts/next.mjs build",
+    "start": "node scripts/next.mjs start --hostname 127.0.0.1",
     "format:check": "prettier --check .",
     "lint": "eslint . --max-warnings=0",
     "typecheck": "tsc --noEmit",

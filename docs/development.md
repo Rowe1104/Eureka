@@ -40,7 +40,7 @@ bash tools/check_compose.sh
 | 检查 | 必须通过的验证 |
 | --- | --- |
 | `S0 Python` | 锁定安装、Ruff 格式与 lint、mypy strict、单元测试、DARE 静态导入边界、wheel 和源码包构建 |
-| `S0 Web` | npm 锁定安装、Prettier、ESLint、TypeScript strict、生产构建、运行构建产物验证 HTTP 首页与 404 |
+| `S0 Web` | npm 锁定安装、Prettier、ESLint、TypeScript strict、生产构建、开发与生产模式的 HTTP 首页及 404 |
 | `S0 Compose` | 1.0 正式契约、隔离容器启动、Alembic、真实 PostgreSQL 与 S3、认证拒绝、持久化、回环暴露与 Worker 停止 |
 
 三个检查在每个 PR 上运行，任一步失败会使对应检查失败。既有 Contract validation 工作流继续独立检查设计与契约变更。后续新增单元或架构测试加入现有目录，PostgreSQL/S3 集成测试放入 `tests/integration` 并随 Compose 运行。仿真、浏览器交互和后续故障注入套件由对应 DEV 在落地首个真实测试时接入 CI，并声明数据、隔离和运行依赖。
