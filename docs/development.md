@@ -35,6 +35,8 @@ bash tools/check_compose.sh
 
 应用依赖由 `uv.lock` 和 `apps/web/package-lock.json` 锁定。容器基础镜像按版本和摘要锁定。开发镜像及软件安装需要访问各自公开包源和镜像仓库。
 
+Web 关闭 Next.js 自动写入 Agent 说明和升级指导的功能。仓库的 Agent 开发约束由根目录规范维护。
+
 ## PR 检查与人工审阅
 
 | 检查 | 必须通过的验证 |

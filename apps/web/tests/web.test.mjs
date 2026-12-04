@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { URL } from "node:url";
 
 async function checkWebEntry(t, mode) {
   const server = spawn(
@@ -51,5 +53,11 @@ test("built Web entry serves the home page and returns 404 for unknown routes", 
 });
 
 test("development Web entry starts its server and serves the same routes", async (t) => {
+  const agentRules = new URL("../AGENTS.md", import.meta.url);
+  const before = statSync(agentRules, { throwIfNoEntry: false })?.mtimeMs;
   await checkWebEntry(t, "dev");
+  assert.equal(
+    statSync(agentRules, { throwIfNoEntry: false })?.mtimeMs,
+    before,
+  );
 });
