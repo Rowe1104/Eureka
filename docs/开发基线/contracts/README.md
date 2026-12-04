@@ -1,18 +1,17 @@
-# 机器可读接口契约
+# Eureka 正式开发机器契约
 
-| 文件 | 用途 | 公开版本 |
+系统设计版本为 Eureka 2.0；以下是首个正式开发协议版本。未发布草案无需兼容，Git 保存历史。字段与结构以本目录机器文件为唯一权威。
+
+| 文件 | 用途 | 版本 |
 | --- | --- | --- |
-| [openapi.yaml](openapi.yaml) | ARP/研究接口 OpenAPI 3.1 | 1.3.0（ARP 1.1；兼容新增只读路由） |
-| [event-envelope.schema.json](event-envelope.schema.json) | DARE 领域事件信封 | 1.0 |
-| [evp-plugin.schema.json](evp-plugin.schema.json) | EVP 插件清单与调用 | 1.0 |
+| [openapi.yaml](openapi.yaml) | 公共 ARP/研究接口（OpenAPI 3.1） | 1.0.0 / ARP 1.0 |
+| [event-envelope.schema.json](event-envelope.schema.json) | 唯一 DARE 事件信封 | 1.0 |
+| [event-registry.json](event-registry.json) | 事件类型、订阅与扫描 | 1.0 |
+| [kernel-state-machines.json](kernel-state-machines.json) | 核心聚合状态及守卫 | 1.0 |
+| [evp-plugin.schema.json](evp-plugin.schema.json) | EVP 插件清单及调用 | 1.0 |
 | [research-profiles.schema.json](research-profiles.schema.json) | 观察包与确认计划 | 1.0 |
+| [method-strategy.schema.json](method-strategy.schema.json) | 内部方法及策略生命周期 | 1.0 |
 
-本次从既有 Markdown 的首个对应代码围栏原样提取，未更改协议字段。Markdown 原路径保留说明和链接。三个 JSON Schema 已通过基本 JSON 语法解析；OpenAPI YAML 完整解析、Schema 元验证、引用、正负例和兼容性尚未执行。见 [开发准入 C-01～08](../12-Codex开发准入与交接.md)。正式实现前将上述检查加入 CI，禁止维护两份独立权威定义。
+任务列表/详情包含 Task.resources；资源授权和提案使用逐单位 ResourceCap，预算按独立账户分页查询，operations 为运行投影。事件只使用一种信封，不实现旧草案转换、双写或兼容路由。未知版本、字段、非法状态按规则拒绝或隔离；将来实际发布后才按 ADR 决定兼容策略。真实科研方法、冻结、数据、证据及历史事件仍须保留版本。
 
-## RC2 内核契约
-- [事件信封 1.1](event-envelope-v1.1.schema.json) 与 [事件注册表](event-registry.json)：新写/旧读及扫描规则。
-- [状态机](kernel-state-machines.json)：Task、ResearchPermit、Method、Publication 的命令与守卫。
-- [方法及策略内部 Schema](method-strategy.schema.json)：候选、版本、验证、审批与策略试验记录，不是新公网接口。
-- [检查入口](../../../tools/check_contracts.py)：完整 YAML/OpenAPI/JSON Schema 及引用/示例、注册表、状态机检查。使用 [依赖清单](../../../tools/requirements-contracts.txt)；实际运行日志以 CI 或本地命令为准。
-
-本轮状态机已包含 Task、ResearchPermit、Method、Publication、Session、Action 六个聚合；事件注册表不重复使用旧创建/提交事件表达其他状态。运行检查：在有 Git 历史的仓库根目录，安装 tools/requirements-contracts.txt 后执行 `python tools/check_contracts.py`；兼容性基线锁定到 RC1 提取后的 commit 9096b6f25cf5e743c8a450d83bfc1f27f68e3bc7。CI 检查并非真实运行验收。
+检查：在仓库根目录安装 `tools/requirements-contracts.txt` 后执行 `python tools/check_contracts.py`。不再依赖 Git 历史草案做结构兼容比较。实际 CI 日志仅证明静态契约；运行、安全及科学验收另行执行。

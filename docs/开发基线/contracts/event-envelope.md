@@ -1,11 +1,5 @@
-# DARE 领域事件信封 Schema
+# DARE 事件信封
 
-| 编号 | 状态 | 版本 |
-| --- | --- | --- |
-| ARP-E01 | 开发评审稿 · 设计提议 | 1.0 |
+**版本：1.0，唯一正式首版。** [机器 Schema](event-envelope.schema.json) 定义字段、枚举、必填及示例；[事件注册表](event-registry.json) 定义消费和扫描；[内核规范](../13-DARE内核运行与事务规范.md) 定义事务、幂等、版本与回放。不实现设计草案的旧信封读写或转换。
 
-内核与订阅者以 event_id 去重。payload_ref 只指向该项目内不可变的已登记事件载荷，载荷读取另行鉴权。此信封不作为公网事件订阅授权。 调用语义见[系统接口设计](../04-系统接口设计.md)。完整 JSON Schema 见以下独立文件。
-
-**机器可读权威文件：** [event-envelope.schema.json](event-envelope.schema.json)。
-
-2.0-RC2 新写事件使用 [event-envelope-v1.1.schema.json](event-envelope-v1.1.schema.json)，历史 1.0 原样读取与保留；[event-registry.json](event-registry.json) 定义触发及订阅。迁移不改历史事件、不得双写副作用。
+每聚合版本一个规范事件；状态、事件和 Outbox 同事务提交。重复、乱序、缺前序、未知版本分别走消费去重、补读、受控重放或隔离。真实已提交事件不得覆写。
