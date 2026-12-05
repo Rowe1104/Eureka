@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,12 +13,14 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from psycopg.conninfo import make_conninfo
+from psycopg.types.json import Jsonb
 from sqlalchemy.exc import DBAPIError
 
 from eureka.arp_evidence import OfflineEvidence
 from eureka.arp_offline import create_offline_apps
 from eureka.dare.arp import Call, OfflineARP, PreparedObjects
-from eureka.dare.arp_access import Enrollment, Fields, digest
+from eureka.dare.arp_access import Enrollment, Fields, digest, issue_token
 from eureka.dare.domain.authority import CommandContext, Consent, Rejected, Scope, VerifiedReceipt
 from eureka.dare.domain.claims import (
     AnalysisMode,
@@ -35,9 +38,9 @@ from eureka.dare.postgres_strategies import PostgresStrategies
 from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
 
-from .authority_support import actor, next_command
+from .authority_support import actor, next_command, wait_for_block
 from .test_arp import CONTRACT, OBJECTS, ORIGIN, OfflineLedger
-from .test_claims import check_arp
+from .test_claims import _build_env, check_arp
 from .test_confirmation import run_confirmation
 from .test_decisions import trial
 from .test_research import probe, template
@@ -420,3 +423,82 @@ def test_private_method_and_strategy_commands(database: str) -> None:
         assert db.execute(
             "SELECT state FROM method_history WHERE version_id=%s ORDER BY ordinal", (version,)
         ).fetchall() == [("PROPOSED",), ("SANDBOX_READY",), ("REVOKED",)]
+
+
+def test_waiting_participant_cannot_read_retracted_source(database: str) -> None:
+    env = _build_env(database)
+    owner = env.case.ctx
+    project = owner.project
+    source = env.claims.record_knowledge(
+        next_command(env.staff_ctx, 0),
+        KnowledgeSpec(env.lead_residual, "calibration", "private simulation", (env.case.source,)),
+    )
+    derived = env.claims.record_knowledge(
+        next_command(env.staff_ctx, 0),
+        KnowledgeSpec(
+            env.lead_residual, "dependent result", "private simulation", (source.revision_ref,)
+        ),
+    )
+    agent, grant_id = uuid4(), uuid4()
+    expiry = datetime.now(UTC) + timedelta(hours=1)
+    member = Enrollment(
+        owner, digest("owner"), agent, env.case.policy, {}, (), "s", "d", uuid4(), {}, ()
+    )
+    with psycopg.connect(database) as db:
+        db.execute("INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (agent, uuid4()))
+        db.execute(
+            "INSERT INTO agent VALUES (%s,%s,'offline','1','{}','{}','offline')",
+            (agent, owner.actor),
+        )
+        db.execute(
+            """INSERT INTO arp_consent(project_id,id,owner_id,agent_id,signed,policy_id,global_generation,project_generation)
+            VALUES (%s,%s,%s,%s,%s,%s,0,0)""",
+            (
+                project,
+                grant_id,
+                owner.actor,
+                agent,
+                Jsonb(dict(scopes=["research:read"], expires_at=expiry.isoformat())),
+                env.case.policy,
+            ),
+        )
+        token = issue_token(db, project, grant_id, "agent", expiry)
+    env.claims.issue_grant(
+        next_command(owner, 0),
+        Consent(grant_id, agent, 1, (Scope.READ, Scope.RESEARCH_READ), expiry),
+    )
+    reader = ResearchReads(
+        make_conninfo(database, application_name="awaiting_source"),
+        project,
+        uuid4().hex,
+        (),
+        member=member,
+    )
+    writer = PostgresClaims(make_conninfo(database, application_name="retract_source"))
+
+    def visible() -> set[str]:
+        return {
+            row["version_ref"]
+            for row in reader.query("timeline", project, token, limit=100)["items"]
+        }
+
+    impacted = {str(source.revision_ref), str(derived.revision_ref)}
+    assert impacted <= visible()
+    with (
+        ThreadPoolExecutor(2) as workers,
+        psycopg.connect(database) as lock,
+        psycopg.connect(database, autocommit=True) as monitor,
+    ):
+        with lock.transaction():
+            lock.execute("LOCK TABLE knowledge_retraction IN SHARE MODE")
+            retract = workers.submit(
+                writer.retract_knowledge,
+                next_command(env.staff_ctx, 0),
+                source.revision_ref,
+                "bad calibration",
+            )
+            writer_pid = wait_for_block(monitor, "retract_source", lock.info.backend_pid)
+            read = workers.submit(visible)
+            wait_for_block(monitor, "awaiting_source", writer_pid)
+        retract.result()
+        assert impacted.isdisjoint(read.result())

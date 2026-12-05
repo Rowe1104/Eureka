@@ -272,8 +272,6 @@ class PostgresPublications(PostgresAuthority):
                     (ctx.project, review, review, judgment, replaces, ctx.actor, reason),
                 )
                 if replaces:
-                    # Invalidate DEV-024 repeatable-read snapshots waiting on the project gate.
-                    db.execute("UPDATE project SET state=state WHERE id=%s", (ctx.project,))
                     if db.execute(
                         "SELECT 1 FROM publication_blocked WHERE project_id=%s AND id=%s",
                         (ctx.project, judgment),
@@ -354,7 +352,6 @@ class PostgresPublications(PostgresAuthority):
             ).fetchone()
             if not state or state[0] != ctx.expected_version:
                 raise Rejected("version_conflict")
-            db.execute("UPDATE project SET state=state WHERE id=%s", (ctx.project,))
             at = _clock(db)
             version = state[0] + 1
             sha = _digest(

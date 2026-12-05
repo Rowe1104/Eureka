@@ -62,6 +62,23 @@ def upgrade() -> None:
         );
         CREATE INDEX publication_review_subject ON publication_review(project_id,judgment_id);
 
+        -- Readers may already have a repeatable-read snapshot while waiting for the
+        -- project lock. Updating its tuple forces them to retry with a fresh snapshot.
+        CREATE FUNCTION invalidate_publication_snapshot() RETURNS trigger
+          LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+          BEGIN
+            UPDATE public.project SET state=state WHERE id=NEW.project_id;
+            RETURN NEW;
+          END $$;
+        CREATE TRIGGER invalidate_knowledge_snapshot AFTER INSERT ON knowledge_retraction
+          FOR EACH ROW EXECUTE FUNCTION invalidate_publication_snapshot();
+        CREATE TRIGGER invalidate_protocol_snapshot AFTER INSERT ON confirmation_withdrawal
+          FOR EACH ROW EXECUTE FUNCTION invalidate_publication_snapshot();
+        CREATE TRIGGER invalidate_withdrawal_snapshot AFTER INSERT ON publication_withdrawal
+          FOR EACH ROW EXECUTE FUNCTION invalidate_publication_snapshot();
+        CREATE TRIGGER invalidate_correction_snapshot AFTER INSERT ON publication_release
+          FOR EACH ROW WHEN (NEW.replaces IS NOT NULL) EXECUTE FUNCTION invalidate_publication_snapshot();
+
         CREATE VIEW publication_blocked WITH (security_invoker=true) AS
         WITH RECURSIVE sources(project_id,consumer,source) AS (
           SELECT project_id,from_version_id,to_version_id FROM provenance_edge
@@ -110,6 +127,8 @@ def downgrade() -> None:
     for table in TABLES:
         op.execute(f"""DO $$ BEGIN IF EXISTS(SELECT FROM {table}) THEN
           RAISE EXCEPTION 'Refusing to remove governance history'; END IF; END $$""")
+    op.execute("DROP TRIGGER invalidate_knowledge_snapshot ON knowledge_retraction")
+    op.execute("DROP TRIGGER invalidate_protocol_snapshot ON confirmation_withdrawal")
     op.execute("DROP VIEW publication_blocked")
     op.execute("""DO $$ DECLARE previous text; description text; BEGIN
       SELECT obj_description('publication_review'::regclass,'pg_class') INTO STRICT previous;
@@ -120,3 +139,4 @@ def downgrade() -> None:
       EXECUTE format('COMMENT ON CONSTRAINT domain_event_event_type_check ON domain_event IS %L',description);
       END $$""")
     op.execute(f"DROP TABLE {','.join(reversed(TABLES))}")
+    op.execute("DROP FUNCTION invalidate_publication_snapshot()")
