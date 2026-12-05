@@ -163,6 +163,12 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     )
     await case.call("operator", "entry", 400, project_id=str(uuid4()))
     with psycopg.connect(database) as db:
+        assert db.execute(
+            "UPDATE arp_token SET expires_at = clock_timestamp() WHERE kind = 'agent'"
+        ).rowcount == 1
+    await case.call("participant", "entry", 401)
+    await case.call("participant", "timeline", 401)
+    with psycopg.connect(database) as db:
         db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (case.refs["grant"],))
     await case.call("operator", "entry", 403)
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
@@ -240,6 +246,8 @@ def governance_case(database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPat
 @pytest.mark.anyio
 async def test_governance_workspace(governance_case: WebCase) -> None:
     case = governance_case
+    assert (await case.call("reviewer", "entry"))["can_review"] is True
+    assert (await case.call("approver", "entry"))["can_publish"] is True
     ref = case.refs["judgment"]
     preview = await case.call("reviewer", "preview", ref=ref)
     assert "synthetic restricted reason" not in str(preview)

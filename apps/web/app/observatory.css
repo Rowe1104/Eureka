@@ -80,11 +80,6 @@
 .reading .row h2 {
   font-size: 22px;
 }
-.mode-1,
-.mode-2 {
-  min-height: 130px;
-  place-items: start;
-}
 @media (max-width: 799px) {
   .hero {
     grid-template-columns: 1fr;

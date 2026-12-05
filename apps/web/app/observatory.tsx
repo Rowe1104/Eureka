@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { sections, useEssence, type Section } from "./essence";
 import "./observatory.css";
 
@@ -226,9 +226,9 @@ export function Home() {
             {t("An open research initiative", "开放科研计划")}
           </p>
           <h2>
-            {t("Intelligence,", "智能，")}
+            {t("Intelligence is", "智能，")}
             <br />
-            {t("under exploration.", "正在探索。")}
+            {t("an open question.", "仍是一个开放命题。")}
           </h2>
           <p className="lede">
             {t(
@@ -275,8 +275,7 @@ export function Home() {
   );
 }
 export function PublicPage({ id }: { id: Section }) {
-  const { t } = useEssence(),
-    [mode, setMode] = useState(0);
+  const { t } = useEssence();
   const page = copy[id];
   return (
     <article className="wrap public-page">
@@ -286,29 +285,12 @@ export function PublicPage({ id }: { id: Section }) {
       <h1>{t(page[0], page[1])}</h1>
       <p className="lede">{t(page[2], page[3])}</p>
       {id === "explore" ? (
-        <>
-          <div className="switcher">
-            {[
-              ["Graph", "图谱"],
-              ["Timeline", "时间线"],
-              ["Equivalent table", "等价表"],
-            ].map(([en, zh], i) => (
-              <button
-                key={en}
-                aria-pressed={mode === i}
-                onClick={() => setMode(i)}
-              >
-                {t(en, zh)}
-              </button>
-            ))}
-          </div>
-          <section
-            className={"public-empty mode-" + mode}
-            aria-label={t("Published records", "公开记录")}
-          >
-            <Empty />
-          </section>
-        </>
+        <section
+          className="public-empty"
+          aria-label={t("Published records", "公开记录")}
+        >
+          <Empty />
+        </section>
       ) : id === "discoveries" || id === "research" ? (
         <div className="rule">
           <Empty />

@@ -97,7 +97,12 @@ export default function Governance({
     }));
     try {
       const r = await request(mode, args);
-      if (mode === "preview" && typeof r.public_projection_ref !== "string")
+      const receipt = {
+        preview: "public_projection_ref",
+        review: "review_ref",
+        publish: "publication_ref",
+      }[mode];
+      if (typeof r[receipt] !== "string" || !r[receipt])
         throw new WorkspaceError("INVALID_RESPONSE");
       setDraft((old) => ({
         ...old,
