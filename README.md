@@ -56,7 +56,7 @@ Python 检查从仓库根目录运行 `uv run --locked ruff format --check .`、
 静态契约验证：`python -m pip install -r tools/requirements-contracts.txt`，然后 `python tools/check_contracts.py`；以实际 CI 日志为准。
 
 ## 开发交接
-负责人自行组织具体开发，Codex 按单项授权任务执行；ChatGPT 负责顶层设计和计划。首版 Codex 接入、本地 Docker、后续自有模型 API、初期封闭研发。实际调用预算默认 0。
+负责人自行组织具体开发，Codex 按单项授权任务执行；ChatGPT 负责顶层设计和计划。首版通过 ARP 1.0 接入兼容 Agent、本地 Docker、后续自有模型 API、初期封闭研发。实际调用预算默认 0。
 
 - [开发任务计划（DEV-000～031）](docs/开发基线/15-开发任务计划.md)
 - [研发与 Agent 开发规范](docs/开发基线/16-研发与Agent开发规范.md)
