@@ -42,6 +42,24 @@ async function checkWebEntry(t, mode) {
   const home = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<h1>Eureka<\/h1>/);
+  for (const route of [
+    "explore",
+    "discoveries",
+    "research",
+    "methods",
+    "network",
+    "participate",
+    "about",
+    "studio",
+  ]) {
+    const page = await fetch(`${origin}/${route}`);
+    assert.equal(page.status, 200, route);
+    const html = await page.text();
+    assert.match(html, /id="main-content"/);
+    assert.equal(/type="password"/.test(html), route === "studio", route);
+    if (["explore", "discoveries", "research"].includes(route))
+      assert.match(html, /Public research data is not connected/);
+  }
   for (const [source, credential, status] of [
     [origin.replace("http:", "https:"), "Bearer test-only", 403],
     [origin, "", 401],

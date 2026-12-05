@@ -126,6 +126,8 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     case = research_case
     await case.call("unknown", "entry", 401)
     assert (await case.call("operator", "entry"))["identity"] == "operator"
+    assert (await case.call("participant", "entry"))["can_review"] is False
+    assert (await case.call("operator", "entry"))["can_publish"] is False
     participant_page = await case.call("participant", "timeline")
     operations_page = await case.call("operator", "timeline")
     assert case.refs["restricted"] not in str(participant_page)

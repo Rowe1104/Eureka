@@ -1,1 +1,1 @@
-export {default} from "../workbench";
+export { default } from "../workbench";

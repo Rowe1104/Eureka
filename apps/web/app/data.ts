@@ -1,4 +1,4 @@
-import {WorkspaceError} from "./messages";
+import { WorkspaceError } from "./messages";
 export const screens = {
   timeline: "科研时间线",
   evidence: "主张与证据",
@@ -18,11 +18,12 @@ export async function query(
   access: string,
   view: string,
   input: Row = {},
-  signal?:AbortSignal,
+  signal?: AbortSignal,
 ): Promise<Row> {
   const res = await fetch("/workspace", {
     method: "POST",
-    cache: "no-store", signal,
+    cache: "no-store",
+    signal,
     headers: {
       "Content-Type": "application/json",
       Authorization: "Bearer " + access,
@@ -33,7 +34,10 @@ export async function query(
   if (!isRow(value)) throw new WorkspaceError("INVALID_RESPONSE");
   if (!res.ok) {
     const code = String(value.code ?? res.status);
-    throw new WorkspaceError(code, typeof value.correlation_id==="string"?value.correlation_id:"");
+    throw new WorkspaceError(
+      code,
+      typeof value.correlation_id === "string" ? value.correlation_id : "",
+    );
   }
   return value;
 }
