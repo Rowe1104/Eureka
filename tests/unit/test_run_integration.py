@@ -1,0 +1,432 @@
+"""Unit and negative-case tests for the parallel integration test runner."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNNER_PATH = REPO_ROOT / "tools" / "run_integration.py"
+
+
+def _load_runner() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("eureka_run_integration", RUNNER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_synthetic_conftest(root: Path) -> None:
+    (root / "conftest.py").write_text(
+        """
+import pytest
+
+
+@pytest.fixture
+def postgres() -> str:
+    return "stack-postgres"
+
+
+@pytest.fixture
+def phase() -> str:
+    return "empty"
+
+
+@pytest.fixture
+def connection(postgres: str) -> str:
+    return postgres
+
+
+@pytest.fixture
+def s3() -> str:
+    return "stack-s3"
+
+
+@pytest.fixture
+def empty_database(postgres: str) -> str:
+    return f"isolated-from-{postgres}"
+
+
+@pytest.fixture
+def database(empty_database: str, request: pytest.FixtureRequest) -> str:
+    return f"{empty_database}:{getattr(request, 'param', 'head')}"
+
+
+@pytest.fixture
+def helper_using_postgres(postgres: str) -> str:
+    return f"shared-{postgres}"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+
+def _collect_partition_via_subprocess(target: Path) -> dict[str, list[str]]:
+    code = (
+        "import importlib.util, json, sys; "
+        f"spec = importlib.util.spec_from_file_location('runner', {str(RUNNER_PATH)!r}); "
+        "assert spec and spec.loader; "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules[spec.name] = mod; "
+        "spec.loader.exec_module(mod); "
+        "part = mod.collect_partition([sys.argv[1]]); "
+        "print(json.dumps({'serial': list(part.serial), 'isolated': list(part.isolated)}))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(target)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    data: dict[str, list[str]] = json.loads(lines[-1])
+    return data
+
+
+def test_build_shards_preserves_every_node_without_duplication() -> None:
+    runner = _load_runner()
+    nodes = [f"test_a.py::test_{index}" for index in range(13)]
+    shards = runner.build_shards(nodes, 4)
+    assert len(shards) == 4
+    flattened = [node for shard in shards for node in shard]
+    assert len(flattened) == len(nodes)
+    assert set(flattened) == set(nodes)
+    assert runner.build_shards(nodes[:2], 6) == [("test_a.py::test_0",), ("test_a.py::test_1",)]
+    assert runner.build_shards([], 4) == []
+
+
+def test_resolve_workers_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = _load_runner()
+    with pytest.raises(ValueError, match="workers must be >= 1"):
+        runner.resolve_workers(0)
+    with pytest.raises(ValueError, match="workers must be >= 1"):
+        runner.resolve_workers(-2)
+
+    monkeypatch.setenv("EUREKA_INTEGRATION_WORKERS", "not-a-number")
+    with pytest.raises(ValueError, match="Invalid EUREKA_INTEGRATION_WORKERS"):
+        runner.resolve_workers(None)
+
+    monkeypatch.setenv("EUREKA_INTEGRATION_WORKERS", "0")
+    with pytest.raises(ValueError, match="EUREKA_INTEGRATION_WORKERS must be >= 1"):
+        runner.resolve_workers(None)
+
+    monkeypatch.setenv("EUREKA_INTEGRATION_WORKERS", "3")
+    assert runner.resolve_workers(None) == 3
+    assert runner.resolve_workers(5) == 5
+
+
+def test_parse_junit_counts_handles_missing_corrupt_and_valid_reports(tmp_path: Path) -> None:
+    runner = _load_runner()
+    assert runner.parse_junit_counts(tmp_path / "missing.xml") is None
+
+    corrupt = tmp_path / "corrupt.xml"
+    corrupt.write_text("<testsuite", encoding="utf-8")
+    assert runner.parse_junit_counts(corrupt) is None
+
+    empty = tmp_path / "empty.xml"
+    empty.write_text("<testsuites></testsuites>", encoding="utf-8")
+    assert runner.parse_junit_counts(empty) is None
+
+    valid = tmp_path / "valid.xml"
+    valid.write_text(
+        '<testsuites><testsuite tests="5" failures="1" errors="0" skipped="1"/></testsuites>',
+        encoding="utf-8",
+    )
+    counts = runner.parse_junit_counts(valid)
+    assert counts is not None
+    assert (counts.tests, counts.failures, counts.errors, counts.skipped) == (5, 1, 0, 1)
+
+
+def test_partition_is_fail_closed_for_stack_and_shared_fixtures(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    (tmp_path / "test_sample.py").write_text(
+        """
+import pytest
+
+
+def test_iso_db(database: str) -> None:
+    assert database.startswith("isolated-")
+
+
+def test_iso_empty(empty_database: str) -> None:
+    assert empty_database.startswith("isolated-")
+
+
+@pytest.mark.parametrize("database", ["head"], indirect=True)
+def test_iso_indirect(database: str) -> None:
+    assert database.endswith(":head")
+
+
+def test_stack_phase(postgres: str, phase: str) -> None:
+    assert postgres and phase
+
+
+def test_stack_postgres_only(postgres: str) -> None:
+    assert postgres
+
+
+def test_stack_connection(connection: str) -> None:
+    assert connection
+
+
+def test_stack_s3(s3: str) -> None:
+    assert s3
+
+
+def test_no_db() -> None:
+    assert True
+
+
+def test_mixed_db_and_postgres(database: str, postgres: str) -> None:
+    assert database and postgres
+
+
+def test_mixed_db_and_phase(database: str, phase: str) -> None:
+    assert database and phase
+
+
+def test_mixed_db_and_helper_pg(database: str, helper_using_postgres: str) -> None:
+    assert database and helper_using_postgres
+""".lstrip(),
+        encoding="utf-8",
+    )
+    partition = _collect_partition_via_subprocess(tmp_path)
+    isolated_names = {node.split("::")[-1] for node in partition["isolated"]}
+    serial_names = {node.split("::")[-1] for node in partition["serial"]}
+
+    assert isolated_names == {"test_iso_db", "test_iso_empty", "test_iso_indirect[head]"}
+    assert serial_names == {
+        "test_stack_phase",
+        "test_stack_postgres_only",
+        "test_stack_connection",
+        "test_stack_s3",
+        "test_no_db",
+        "test_mixed_db_and_postgres",
+        "test_mixed_db_and_phase",
+        "test_mixed_db_and_helper_pg",
+    }
+
+
+def test_real_integration_partition_isolates_all_stack_and_phase_tests() -> None:
+    partition = _collect_partition_via_subprocess(REPO_ROOT / "tests" / "integration")
+    serial = set(partition["serial"])
+    isolated = set(partition["isolated"])
+    assert serial.isdisjoint(isolated)
+    assert len(serial) + len(isolated) >= 191
+
+    required_serial = {
+        "tests/integration/test_authority.py::test_pending_survives_container_recreation",
+        "tests/integration/test_budget.py::test_unknown_across_database_restart",
+        "tests/integration/test_compose.py::test_postgres_persistence",
+        "tests/integration/test_compose.py::test_postgres_rejects_wrong_password",
+        "tests/integration/test_compose.py::test_object_persistence",
+        "tests/integration/test_compose.py::test_s3_rejects_unsigned_bucket_listing",
+        "tests/integration/test_compose.py::test_http_services_serve_existing_routes",
+        "tests/integration/test_events.py::test_rebuild_survives_database_restart",
+        "tests/integration/test_lease_recovery.py::test_recover_lease_after_database_restart",
+    }
+    assert required_serial.issubset(serial)
+
+
+def test_parallel_run_executes_every_collected_node(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    (tmp_path / "test_suite.py").write_text(
+        f"""
+from pathlib import Path
+
+MARKERS = Path({str(markers)!r})
+
+
+def test_serial_one(postgres: str) -> None:
+    (MARKERS / "serial_one").write_text(postgres, encoding="utf-8")
+
+
+def test_serial_two(phase: str) -> None:
+    (MARKERS / "serial_two").write_text(phase, encoding="utf-8")
+
+
+def test_iso_1(database: str) -> None:
+    (MARKERS / "iso_1").write_text(database, encoding="utf-8")
+
+
+def test_iso_2(database: str) -> None:
+    (MARKERS / "iso_2").write_text(database, encoding="utf-8")
+
+
+def test_iso_3(database: str) -> None:
+    (MARKERS / "iso_3").write_text(database, encoding="utf-8")
+
+
+def test_iso_4(database: str) -> None:
+    (MARKERS / "iso_4").write_text(database, encoding="utf-8")
+
+
+def test_iso_5(database: str) -> None:
+    (MARKERS / "iso_5").write_text(database, encoding="utf-8")
+
+
+def test_iso_6(database: str) -> None:
+    (MARKERS / "iso_6").write_text(database, encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--workers", "3", str(tmp_path)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout
+    assert "8/8 executed (2 serial, 6 isolated across 3 worker(s)), 8 passed" in completed.stdout
+    executed = {path.name for path in markers.iterdir()}
+    assert executed == {
+        "serial_one",
+        "serial_two",
+        "iso_1",
+        "iso_2",
+        "iso_3",
+        "iso_4",
+        "iso_5",
+        "iso_6",
+    }
+
+
+def test_serial_failure_is_detected_and_aborts_shards(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    marker = tmp_path / "shard_ran"
+    (tmp_path / "test_serial_fail.py").write_text(
+        f"""
+from pathlib import Path
+
+
+def test_serial_boom(postgres: str) -> None:
+    raise AssertionError("SENTINEL_SERIAL_FAILURE")
+
+
+def test_isolated_never_runs(database: str) -> None:
+    Path({str(marker)!r}).write_text(database, encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--workers", "2", str(tmp_path)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "SENTINEL_SERIAL_FAILURE" in completed.stdout
+    assert not marker.exists()
+
+
+def test_parallel_shard_failure_is_detected(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    (tmp_path / "test_shard_fail.py").write_text(
+        """
+def test_serial_ok(postgres: str) -> None:
+    assert postgres
+
+
+def test_iso_ok_1(database: str) -> None:
+    assert database
+
+
+def test_iso_ok_2(database: str) -> None:
+    assert database
+
+
+def test_iso_ok_3(database: str) -> None:
+    assert database
+
+
+def test_iso_boom(database: str) -> None:
+    raise AssertionError("SENTINEL_SHARD_FAILURE")
+
+
+def test_iso_ok_4(database: str) -> None:
+    assert database
+
+
+def test_iso_ok_5(database: str) -> None:
+    assert database
+""".lstrip(),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--workers", "3", str(tmp_path)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "SENTINEL_SHARD_FAILURE" in completed.stdout
+    assert "7/7 executed" in completed.stdout
+    assert "1 failed" in completed.stdout
+
+
+def test_collection_error_fails_closed(tmp_path: Path) -> None:
+    (tmp_path / "test_broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--workers", "2", str(tmp_path)],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "pytest collection failed" in completed.stdout
+
+
+def test_execution_count_mismatch_fails_closed(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    (tmp_path / "test_mismatch.py").write_text(
+        """
+def test_iso_one(database: str) -> None:
+    assert database
+
+
+def test_iso_two(database: str) -> None:
+    assert database
+""".lstrip(),
+        encoding="utf-8",
+    )
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('runner', {str(RUNNER_PATH)!r}); "
+        "assert spec and spec.loader; "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules[spec.name] = mod; "
+        "spec.loader.exec_module(mod); "
+        "raise SystemExit("
+        "mod.run_suite([sys.argv[1]], workers=1, extra_args=['-k', 'test_iso_one']))"
+    )
+    env = {**os.environ, "EUREKA_SMOKE_PHASE": "empty"}
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "executed 1 != assigned 2" in completed.stdout

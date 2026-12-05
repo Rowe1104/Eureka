@@ -1,7 +1,10 @@
+import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import datetime
 from os import environ
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -23,6 +26,24 @@ from eureka.recovery import scanner_role
 
 from .authority_support import create
 from .execution_support import offer, plan, profile, stage_ready
+
+_CREATE_DATABASE_LOCK = 7_024_391_001
+
+
+def _provision_locked(admin: S3Client) -> None:
+    if sys.platform == "win32":
+        provision(admin)
+        return
+    import fcntl
+    import os
+
+    lock_path = Path(tempfile.gettempdir()) / f"eureka-s3-provision-{os.getuid()}.lock"
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            provision(admin)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 @pytest.fixture
@@ -51,7 +72,11 @@ def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[s
     # Never exercise downgrade or fault injection on the caller's database.
     name = "eureka_test_" + uuid4().hex
     with psycopg.connect(postgres, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        admin.execute("SELECT pg_advisory_lock(%s)", (_CREATE_DATABASE_LOCK,))
+        try:
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        finally:
+            admin.execute("SELECT pg_advisory_unlock(%s)", (_CREATE_DATABASE_LOCK,))
         (role,) = admin.execute(
             "SELECT 'eureka_kernel_' || oid FROM pg_database WHERE datname=%s", (name,)
         ).fetchall()[0]
@@ -117,7 +142,7 @@ def synthetic_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(postgres_execution, "_admit_attempt", admit)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def objects() -> Iterator[tuple[S3Client, S3Client]]:
     url = environ["S3_ENDPOINT"]
     with (
@@ -132,5 +157,5 @@ def objects() -> Iterator[tuple[S3Client, S3Client]]:
             )
         ) as proxy,
     ):
-        provision(admin)
+        _provision_locked(admin)
         yield admin, proxy
