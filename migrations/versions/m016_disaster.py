@@ -37,6 +37,10 @@ def upgrade() -> None:
           IF TG_TABLE_NAME='project' THEN
             IF EXISTS(SELECT FROM public.absent_denial WHERE project_id=NEW.id AND missing_project) THEN
               RAISE EXCEPTION USING ERRCODE='ER027',MESSAGE='recovered denial'; END IF;
+          ELSIF TG_TABLE_NAME='evidence_judgment' THEN
+            IF EXISTS(SELECT FROM public.absent_denial WHERE project_id=NEW.project_id AND
+              kind='withdraw_publication' AND original #>> '{withdrawn_review,judgment_id}'=NEW.id::text) THEN
+              RAISE EXCEPTION USING ERRCODE='ER027',MESSAGE='recovered denial'; END IF;
           ELSIF EXISTS(SELECT FROM public.absent_denial WHERE project_id=NEW.project_id AND target=NEW.id AND kind=TG_ARGV[0]) THEN
               RAISE EXCEPTION USING ERRCODE='ER027',MESSAGE='recovered denial';
           END IF; RETURN NEW;
@@ -46,6 +50,8 @@ def upgrade() -> None:
           EXECUTE FUNCTION guard_absent_subject('revoke');
         CREATE TRIGGER guard_absent_subject BEFORE INSERT ON publication_review FOR EACH ROW
           EXECUTE FUNCTION guard_absent_subject('withdraw_publication');
+        CREATE TRIGGER guard_absent_subject BEFORE INSERT ON evidence_judgment FOR EACH ROW
+          EXECUTE FUNCTION guard_absent_subject();
         CREATE TRIGGER guard_absent_subject BEFORE INSERT ON project FOR EACH ROW
           EXECUTE FUNCTION guard_absent_subject();
         CREATE TABLE restored_object (
@@ -96,5 +102,5 @@ def downgrade() -> None:
         DROP FUNCTION finish_disaster_window();
         DROP VIEW recovery_risk;
         DROP TRIGGER guard_absent_subject ON project; DROP TRIGGER guard_absent_subject ON grant_record;
-        DROP TRIGGER guard_absent_subject ON publication_review; DROP FUNCTION guard_absent_subject();
+        DROP TRIGGER guard_absent_subject ON evidence_judgment; DROP TRIGGER guard_absent_subject ON publication_review; DROP FUNCTION guard_absent_subject();
         DROP TABLE absent_denial,restored_object,resume_approval,recovery_control""")

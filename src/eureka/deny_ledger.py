@@ -154,6 +154,15 @@ class IndependentLedger:
                     (fact.project, fact.id),
                 )
             )
+            if publication:
+                (review,) = _one(
+                    source.execute(
+                        """SELECT to_jsonb(r) FROM publication_review r
+                    WHERE project_id=%s AND id=%s""",
+                        (fact.project, fact.target),
+                    )
+                )
+                record["withdrawn_review"] = review
             if record["sha256" if publication else "fact_sha256"] != fact.sha256:
                 raise Rejected("deny_receipt_mismatch")
         with psycopg.connect(self.vault, connect_timeout=5) as db:

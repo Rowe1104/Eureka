@@ -24,6 +24,7 @@ from eureka.dare.application import deny
 from eureka.dare.arp import Call
 from eureka.dare.domain.authority import CommandContext, Consent, Denial, Rejected, Scope
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
+from eureka.dare.domain.workflow import Revision, WorkflowState
 from eureka.dare.global_operations import GlobalOperations
 from eureka.dare.postgres import GLOBAL_GATE
 from eureka.dare.postgres_budget import PostgresBudget
@@ -31,6 +32,7 @@ from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_events import EventWorker, worker_role
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_publications import PostgresPublications
+from eureka.dare.postgres_workflow import PostgresWorkflow
 from eureka.deny_ledger import IndependentLedger, provision_ledger
 from eureka.disaster_recovery import recover, retire
 from eureka.governance import Governance
@@ -97,7 +99,7 @@ def destination(admin: str) -> Iterator[str]:
                 db.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
-def publication_review(source: str) -> tuple[CommandContext, CommandContext, UUID, Call]:
+def prepare_judgment(source: str) -> tuple[CommandContext, CommandContext, CommandContext, UUID]:
     with psycopg.connect(source) as db:
         project, author, primary = db.execute(
             "SELECT project_id,actor_id,grant_id FROM audit WHERE operation='create_project'"
@@ -137,6 +139,10 @@ def publication_review(source: str) -> tuple[CommandContext, CommandContext, UUI
         (),
     )
     judgment = PostgresClaims(source).append_judgment(next_command(ctx, 0), spec).judgment_ref
+    return ctx, reviewer, publisher, judgment
+
+
+def review_publication(source: str, reviewer: CommandContext, judgment: UUID) -> tuple[UUID, Call]:
     service = PostgresPublications(source)
     projection = service.preview(reviewer, judgment)["public_projection_ref"]
     review = service.record_review(
@@ -156,7 +162,7 @@ def publication_review(source: str) -> tuple[CommandContext, CommandContext, UUI
         ),
         {},
     )
-    return ctx, publisher, UUID(review["review_ref"]), call
+    return UUID(review["review_ref"]), call
 
 
 def publish(source: str, publisher: CommandContext, ref: UUID, call: Call) -> None:
@@ -186,9 +192,9 @@ def reopen(
     return ops.resume_all(apply, approval, ledger)
 
 
-@pytest.mark.parametrize("late_publication", [False, True])
+@pytest.mark.parametrize("snapshot_stage", ["published", "reviewed", "judged"])
 def test_old_pair_keeps_denials(
-    late_publication: bool,
+    snapshot_stage: str,
     database: str,
     objects: tuple[S3Client, S3Client],
     tmp_path: Path,
@@ -207,8 +213,12 @@ def test_old_pair_keeps_denials(
         return version, hashlib.sha256(data).hexdigest(), len(data)
 
     run_confirmation(database, "reclaim", monkeypatch, material_object=seed)
-    ctx, publisher, ref, call = publication_review(database)
-    if not late_publication:
+    ctx, publication_reviewer, publisher, judgment = prepare_judgment(database)
+    assert PostgresClaims(database).get_record(ctx, judgment, role="agent")
+    ref = uuid4()
+    if snapshot_stage != "judged":
+        ref, call = review_publication(database, publication_reviewer, judgment)
+    if snapshot_stage == "published":
         publish(database, publisher, ref, call)
     work, claim = stage_ready(database, create(database).ctx)
     with psycopg.connect(database) as db:
@@ -221,6 +231,8 @@ def test_old_pair_keeps_denials(
     victim = grant(database, ctx, Scope.RESEARCH_READ)
     operator = create(database, ops=True).ctx
     reviewer = replace(operator, actor=actor(database, governance=True, ops=True), grant=uuid4())
+    fenced_workflow = uuid4()
+    PostgresWorkflow(database).revise(next_command(operator, 0), fenced_workflow, Revision("root"))
     ops = GlobalOperations(database)
     review_grant = consent(reviewer)
     ops.issue_grant(
@@ -270,7 +282,11 @@ def test_old_pair_keeps_denials(
         with pytest.raises(psycopg.OperationalError):
             reopen(database, operator, reviewer, 1, bad)
         resume_event = reopen(database, operator, reviewer, 1, ledger)
-        if late_publication:
+        if snapshot_stage == "judged":
+            ref, call = review_publication(
+                database, replace(publication_reviewer, global_generation=2), judgment
+            )
+        if snapshot_stage != "published":
             publish(database, replace(publisher, global_generation=2), ref, call)
         current = replace(ctx, global_generation=2)
         assert ops.current_policy(replace(victim, global_generation=2))
@@ -284,6 +300,12 @@ def test_old_pair_keeps_denials(
             next_command(replace(publisher, global_generation=2), 2), ref, "withdrawn", ledger
         )
         active_work = replace(work, global_generation=2)
+        pause_workflow = replace(
+            next_command(replace(operator, global_generation=2), 1), causation_id=resume_event
+        )
+        workflow_event = PostgresWorkflow(database).control(
+            pause_workflow, fenced_workflow, WorkflowState.PAUSED
+        )
         deny(ops, ledger, next_command(active_work, 0), Denial.PAUSE, work.project)
         ops.resume_project(next_command(replace(active_work, project_generation=1), 1))
         late_operator = replace(operator, grant=uuid4(), global_generation=2)
@@ -292,7 +314,7 @@ def test_old_pair_keeps_denials(
             next_command(replace(operator, global_generation=2), 0),
             replace(late_auth, expires_at=late_auth.expires_at - timedelta(days=1)),
         )
-        ops.stop_all(replace(next_command(late_operator, 2), causation_id=resume_event), ledger)
+        ops.stop_all(replace(next_command(late_operator, 2), causation_id=workflow_event), ledger)
         drain(EventWorker(database))
         with psycopg.connect(database) as db:
             victim_event = db.execute(
@@ -369,6 +391,12 @@ def test_old_pair_keeps_denials(
             GlobalOperations(target).current_policy(current)
         fresh = replace(ctx, global_generation=generation + 1)
         assert GlobalOperations(target).current_policy(fresh)
+        with pytest.raises(Rejected, match="not_found"):
+            PostgresClaims(target).get_record(fresh, judgment, role="agent")
+        with pytest.raises(Rejected, match="not_found"):
+            review_publication(
+                target, replace(publication_reviewer, global_generation=generation + 1), judgment
+            )
         with pytest.raises(Rejected, match="forbidden"):
             GlobalOperations(target).current_policy(
                 replace(victim, global_generation=generation + 1)
@@ -399,7 +427,7 @@ def test_old_pair_keeps_denials(
             ).fetchone() == ("restored",)
             assert db.execute(
                 "SELECT encrypted FROM arp_receipt"
-            ).fetchall() == original_receipt and (late_publication or original_receipt)
+            ).fetchall() == original_receipt and (snapshot_stage != "published" or original_receipt)
             epoch = db.execute("SELECT epoch FROM recovery_control").fetchall()[0][0]
             assert db.execute("SELECT target FROM absent_denial").fetchall() == [(later.id,)]
         with pytest.raises(Rejected, match="recovered_denial"):
@@ -421,6 +449,19 @@ def test_old_pair_keeps_denials(
         with pytest.raises(Rejected, match="gate_closed"):
             GlobalOperations(target).current_policy(restored_work)
         GlobalOperations(target).resume_project(next_command(restored_work, 2))
+        assert (
+            PostgresWorkflow(target).control(
+                replace(pause_workflow, global_generation=generation + 1),
+                fenced_workflow,
+                WorkflowState.PAUSED,
+            )
+            == workflow_event
+        )
+        PostgresWorkflow(target).control(
+            next_command(replace(operator, global_generation=generation + 1), 2),
+            fenced_workflow,
+            WorkflowState.ACTIVE,
+        )
         with pytest.raises(Rejected, match="forbidden"):
             GlobalOperations(target).current_policy(
                 replace(late_operator, global_generation=generation + 1)
@@ -463,3 +504,34 @@ def test_paused_operator_project_can_reopen_global_gate(database: str) -> None:
         reopen(database, paused, replace(peer, project_generation=1), 1, ledger)
         with pytest.raises(Rejected, match="gate_closed"):
             ops.current_policy(replace(paused, global_generation=2))
+
+
+def test_unreconciled_causal_graph_stays_closed(
+    database: str, objects: tuple[S3Client, S3Client], tmp_path: Path
+) -> None:
+    operator = create(database, ops=True).ctx
+    reviewer = replace(operator, actor=actor(database, governance=True, ops=True), grant=uuid4())
+    ops = GlobalOperations(database)
+    auth = consent(reviewer)
+    ops.issue_grant(
+        next_command(operator, 0), replace(auth, expires_at=auth.expires_at - timedelta(days=1))
+    )
+    admin, reader = objects
+    with vault(database) as ledger, destination(database) as target:
+        ops.stop_all(next_command(operator, 0), ledger)
+        pair = Pair(tmp_path, uuid4(), Fernet.generate_key())
+        pair.backup(database, admin, ledger)
+        reopen(database, operator, reviewer, 1, ledger)
+        current = replace(operator, global_generation=2)
+        revision = PostgresWorkflow(database).revise(
+            next_command(current, 0), uuid4(), Revision("new graph")
+        )
+        ops.stop_all(replace(next_command(current, 2), causation_id=revision), ledger)
+        incident = retire(database, ledger)
+        with pytest.raises(Rejected, match="causal_state_requires_reconciliation"):
+            recover(pair, target, admin, ledger, incident, material_reader=reader)
+        with psycopg.connect(target) as db, psycopg.connect(ledger.vault) as journal:
+            assert db.execute(
+                "SELECT phase,state FROM recovery_control,global_gate"
+            ).fetchone() == ("loading", "stopped")
+            assert journal.execute("SELECT count(*) FROM deny_vault.activation").fetchone() == (0,)

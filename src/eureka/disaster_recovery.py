@@ -14,6 +14,7 @@ from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import Denial, Rejected
+from eureka.dare.domain.workflow import WorkflowState, check_control
 from eureka.dare.postgres import _bytes, _one
 from eureka.dare.postgres_events import _validate
 from eureka.deny_ledger import Entry, IndependentLedger, reconcile_inventory
@@ -60,7 +61,8 @@ _CONTROL_TABLES = {
     "resume_approval": "true",
     "deny_confirmation": "true",
     "publication_confirmation": "true",
-    "audit": "operation IN ('deny_pending','deny_confirmed','resume_all','resume_project')",
+    "audit": "operation IN ('deny_pending','deny_confirmed','resume_all','resume_project') "
+    + f"OR event_id IN ({_CONTROL_EVENTS})",
     "outbox": f"destination='domain' AND event_id IN ({_CONTROL_EVENTS})",
 }
 
@@ -77,9 +79,11 @@ def control_history(db: Connection) -> dict[str, list[dict[str, object]]]:
 
 def control_identities(db: Connection) -> dict[str, list[dict[str, object]]]:
     """Capture foreign-key provenance for control commands issued after the backup."""
-    grant_ids = """SELECT grant_id FROM deny_pending UNION SELECT grant_id FROM publication_withdrawal
+    grant_ids = f"""SELECT grant_id FROM deny_pending UNION SELECT grant_id FROM publication_withdrawal
+        UNION SELECT r.review_grant FROM publication_review r JOIN publication_withdrawal w
+            ON (w.project_id,w.review_id)=(r.project_id,r.id)
         UNION SELECT grant_id FROM resume_approval UNION SELECT grant_id FROM audit
-        WHERE operation IN ('deny_pending','deny_confirmed','resume_all','resume_project')"""
+        WHERE {_CONTROL_TABLES["audit"]}"""
     grants = sql.SQL("SELECT * FROM grant_record WHERE id IN ({})").format(sql.SQL(grant_ids))
     agents = sql.SQL("SELECT * FROM agent WHERE id IN (SELECT agent_id FROM grants)")
     actors = sql.SQL("""SELECT * FROM actor WHERE id IN (SELECT actor_id FROM grants UNION
@@ -123,7 +127,46 @@ def restore_control_identities(db: Connection, records: object, at: str) -> None
         )
 
 
-def import_controls(db: Connection, records: object, *, events: bool) -> None:
+def reconcile_causal_state(
+    db: Connection, events: list[dict[str, object]], denials: tuple[Entry, ...]
+) -> None:
+    """Import only events whose resulting authoritative state can also be reconciled."""
+    new = db.execute(
+        """SELECT e.project_id,e.aggregate_type,e.aggregate_id,e.aggregate_version,
+                convert_from(e.payload_bytes,'UTF8')::jsonb
+            FROM jsonb_populate_recordset(NULL::domain_event,%s) e
+            WHERE NOT EXISTS(SELECT FROM domain_event old WHERE old.id=e.id)
+            ORDER BY e.project_id,e.aggregate_type,e.aggregate_id,e.aggregate_version""",
+        (Jsonb(events),),
+    )
+    protected = {
+        (e.project, "authorization" if e.kind == Denial.REVOKE else "publication", e.target)
+        for e in denials
+        if e.kind in (Denial.REVOKE, Denial.WITHDRAW_PUBLICATION)
+    }
+    for project, aggregate, entity, version, payload in new.fetchall():
+        if aggregate in ("global_gate", "project") or (project, aggregate, entity) in protected:
+            # These control streams are reconciled by the denial ledger and authenticated seal.
+            continue
+        if aggregate != "workflow" or set(payload) != {"state", "revision"}:
+            raise Rejected("causal_state_requires_reconciliation")
+        head = db.execute(
+            """SELECT state FROM workflow WHERE project_id=%s AND id=%s
+            AND row_version=%s AND head_revision=%s FOR UPDATE""",
+            (project, entity, version - 1, payload["revision"]),
+        ).fetchone()
+        if head is None:
+            raise Rejected("causal_state_requires_reconciliation")
+        check_control(WorkflowState(head[0]), WorkflowState(payload["state"]))
+        db.execute(
+            "UPDATE workflow SET state=%s,row_version=%s WHERE project_id=%s AND id=%s",
+            (payload["state"], version, project, entity),
+        )
+
+
+def import_controls(
+    db: Connection, records: object, *, events: bool, denials: tuple[Entry, ...] = ()
+) -> None:
     if not isinstance(records, dict) or records.keys() != _CONTROL_TABLES.keys():
         raise Rejected("incident_mismatch")
     absent = {str(row[0]) for row in db.execute("SELECT id FROM absent_denial")}
@@ -139,6 +182,8 @@ def import_controls(db: Connection, records: object, *, events: bool) -> None:
             and row.get("deny_id") not in absent
             and (table != "publication_confirmation" or row["id"] not in absent)
         ]
+        if table == "domain_event":
+            reconcile_causal_state(db, rows, denials)
         if table == "outbox":
             rows = [
                 dict(
@@ -215,10 +260,48 @@ def retire(source: str, ledger: IndependentLedger) -> UUID:
     return UUID(str(incident))
 
 
+def restore_withdrawn_review(db: Connection, entry: Entry) -> None:
+    review = entry.record.get("withdrawn_review")
+    if not isinstance(review, dict) or (review["project_id"], review["id"]) != (
+        str(entry.project),
+        str(entry.target),
+    ):
+        raise Rejected("withdrawal_subject_mismatch")
+    if (
+        db.execute(
+            "SELECT FROM evidence_judgment WHERE project_id=%s AND id=%s",
+            (entry.project, review["judgment_id"]),
+        ).fetchone()
+        is None
+    ):
+        return
+    created = db.execute(
+        """INSERT INTO publication_review OVERRIDING SYSTEM VALUE
+        SELECT * FROM jsonb_populate_record(NULL::publication_review,%s)
+        ON CONFLICT(project_id,id) DO NOTHING RETURNING seq""",
+        (Jsonb(review),),
+    ).fetchone()
+    if created:
+        db.execute(
+            """SELECT setval(pg_get_serial_sequence('publication_review','seq'),
+            greatest(%s,pg_sequence_last_value(pg_get_serial_sequence('publication_review','seq')::regclass)))""",
+            (created[0],),
+        )
+    if (
+        db.execute(
+            "SELECT FROM publication_review r WHERE to_jsonb(r)=%s", (Jsonb(review),)
+        ).fetchone()
+        is None
+    ):
+        raise Rejected("withdrawal_subject_mismatch")
+
+
 def reapply(db: Connection, entry: Entry) -> None:
     missing_project = (
         db.execute("SELECT id FROM project WHERE id=%s", (entry.project,)).fetchone() is None
     )
+    if entry.kind == Denial.WITHDRAW_PUBLICATION and not missing_project:
+        restore_withdrawn_review(db, entry)
     missing_target = False
     if entry.kind in (Denial.REVOKE, Denial.WITHDRAW_PUBLICATION):
         relation = sql.Identifier(
@@ -359,7 +442,6 @@ def recover(
             raise Rejected("ledger_balance_mismatch")
     mappings = restore_objects(pair, objects, refs)
     verify_object_access(objects, material_reader, refs, mappings)
-    new_keys = ledger.activate_target(incident, epoch, history.tip)
     with psycopg.connect(target) as db:
         _one(db.execute("SELECT FROM global_gate WHERE state='stopped' FOR UPDATE"))
         _one(
@@ -369,7 +451,7 @@ def recover(
             )
         )
         restore_control_identities(db, seal["identities"], str(seal["at"]))
-        import_controls(db, seal["controls"], events=True)
+        import_controls(db, seal["controls"], events=True, denials=history.entries)
         for entry in history.entries[count:]:
             reapply(db, entry)
         import_controls(db, seal["controls"], events=False)
@@ -397,6 +479,8 @@ def recover(
         )
         generation = int(str(seal["generation"])) + 1
         db.execute("UPDATE global_gate SET state='stopped',generation=%s", (generation,))
+        rebuild(db, epoch)
+        new_keys = ledger.activate_target(incident, epoch, history.tip)
         for purpose, secret in asdict(new_keys).items():
             fingerprint = hashlib.sha256(secret.encode()).hexdigest()
             db.execute(
@@ -406,7 +490,6 @@ def recover(
                     sql.Literal(fingerprint),
                 )
             )
-        rebuild(db, epoch)
         (at,) = _one(db.execute("SELECT clock_timestamp()"))
         cut = datetime.fromisoformat(str(seal["at"]))
         report = dict(
