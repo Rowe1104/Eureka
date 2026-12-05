@@ -1,1 +1,1 @@
-export { default } from "./workbench";
+export {Home as default} from "./observatory";
