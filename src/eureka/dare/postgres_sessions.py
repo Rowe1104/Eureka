@@ -118,6 +118,8 @@ class PostgresSessions(PostgresAuthority):
         attempt: Attempt,
         world_ref: str,
         checkpoint: UUID | None = None,
+        *,
+        current_task_version: bool = False,
     ) -> SessionGrant:
         request = _request(
             ctx, "create_session", [workflow, task, asdict(attempt), world_ref, checkpoint]
@@ -136,6 +138,16 @@ class PostgresSessions(PostgresAuthority):
                 if s.state not in ("open", "suspended"):
                     raise Rejected("stale_session")
                 return SessionGrant(s.id, s.run_id, s.world_id, s.expires_at, self._token(ctx, s))
+            # ARP carries a Run binding rather than a task row version. Resolve the
+            # current version under the project fence, after matching any original receipt.
+            if current_task_version:
+                (version,) = _one(
+                    db.execute(
+                        "SELECT row_version FROM task WHERE project_id=%s AND workflow_id=%s AND id=%s",
+                        (ctx.project, workflow, task),
+                    )
+                )
+                ctx = replace(ctx, expected_version=version)
             live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
             limits = db.execute(
                 """SELECT p.action_limit,p.attempt_limit FROM session_plan p JOIN execution_plan x

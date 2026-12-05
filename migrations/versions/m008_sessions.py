@@ -154,4 +154,10 @@ def downgrade() -> None:
         DROP TABLE session_checkpoint_grant,world_dispute,world_report_checked,world_report,action_dispatch,controlled_world,
                    experiment_action,experiment_session,session_plan;
     """)
-    events(PREVIOUS)
+    # A deployed ARP sibling can already have ordinary Task.Started history.
+    has_arp = (
+        op.get_bind()
+        .exec_driver_sql("SELECT to_regclass('public.arp_attempt') IS NOT NULL")
+        .scalar_one()
+    )
+    events(PREVIOUS + (",'Task.Started'" if has_arp else ""))

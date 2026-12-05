@@ -85,8 +85,8 @@ def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[s
 
 
 @pytest.fixture
-def database(empty_database: str) -> str:
-    command.upgrade(Config("alembic.ini"), "head")
+def database(empty_database: str, request: pytest.FixtureRequest) -> str:
+    command.upgrade(Config("alembic.ini"), getattr(request, "param", "head"))
     return empty_database
 
 

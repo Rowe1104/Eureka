@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -65,9 +65,10 @@ def trial(
     lanes: bool = False,
     ttl: int = 60,
     multiple_windows: bool = False,
+    public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
     units_for_step: tuple[str, str] = ("actions", "seconds"),
 ) -> Trial:
-    c = setup_case(database, limit=10)
+    c = setup_case(database, limit=10, public_object=public_object)
     svc = PostgresResearch(database)
     units = uuid4()
     names = [f"p{i + 1}" for i in range(len(costs))]
