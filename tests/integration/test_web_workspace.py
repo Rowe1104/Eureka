@@ -163,9 +163,12 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     )
     await case.call("operator", "entry", 400, project_id=str(uuid4()))
     with psycopg.connect(database) as db:
-        assert db.execute(
-            "UPDATE arp_token SET expires_at = clock_timestamp() WHERE kind = 'agent'"
-        ).rowcount == 1
+        assert (
+            db.execute(
+                "UPDATE arp_token SET expires_at = clock_timestamp() WHERE kind = 'agent'"
+            ).rowcount
+            == 1
+        )
     await case.call("participant", "entry", 401)
     await case.call("participant", "timeline", 401)
     with psycopg.connect(database) as db:
