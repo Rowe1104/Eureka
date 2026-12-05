@@ -1,0 +1,129 @@
+"""Opt-in private browser presentation adapter over enrolled ARP and staff services."""
+
+from dataclasses import dataclass
+from typing import Literal
+from uuid import UUID
+
+import psycopg
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from eureka.arp_evidence import OfflineEvidence
+from eureka.arp_offline import bounded, decode, error, header
+from eureka.dare.arp import Call, OfflineARP
+from eureka.dare.arp_access import Fields, digest
+from eureka.dare.domain.authority import Rejected
+from eureka.governance import Governance
+from eureka.research_reads import ResearchReads
+
+
+@dataclass(frozen=True)
+class BrowserIdentity:
+    """The deployment pairs a separate, random browser access code with one existing bearer."""
+
+    name: str
+    access_digest: bytes
+    bearer: str
+
+
+class Screen(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    view: Literal[
+        "entry",
+        "timeline",
+        "coverage",
+        "evidence",
+        "operations",
+        "diagnostics",
+        "budget",
+        "tasks",
+        "task",
+        "record",
+        "preview",
+        "review",
+        "publish",
+    ]
+    cursor: str = Field(default="", max_length=512)
+    ref: UUID | None = None
+    projection: str = Field(default="", max_length=128, pattern=r"^([a-f0-9]{64})?$")
+    review: UUID | None = None
+    decision: Literal["approve", "reject"] | None = None
+    reason: str = Field(default="", max_length=4096)
+    key: UUID | None = None
+
+
+def create_workspace(
+    reads: ResearchReads,
+    arp: OfflineARP,
+    evidence: OfflineEvidence,
+    governance: Governance,
+    identities: tuple[BrowserIdentity, ...],
+) -> FastAPI:
+    project = reads.project
+    roster = {identity.access_digest: identity for identity in identities}
+    bearers = {digest(identity.bearer) for identity in identities}
+    if (
+        project != arp.member.owner.project
+        or project != governance.project
+        or project != evidence.project
+        or len(roster) != len(identities)
+        or bearers.intersection(roster)
+    ):
+        raise ValueError("A workspace requires one project and distinct browser credentials")
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    def render(screen: Screen, identity: BrowserIdentity) -> Fields:
+        view, token = screen.view, identity.bearer
+        if view == "entry":
+            return dict(identity=identity.name, project_id=str(project))
+        if view in ("timeline", "evidence", "coverage", "diagnostics"):
+            return reads.query(view, project, token, cursor=screen.cursor)
+        query = {"cursor": screen.cursor} if screen.cursor else {}
+        if view in ("operations", "budget"):
+            op = "getProjectOperations" if view == "operations" else "getProjectBudgetAccounts"
+            return reads.dispatch(Call(op, str(project), "", token, "", {}, query))
+        if view == "tasks":
+            return arp.dispatch(Call("listTasks", "", "", token, "", {}, query), "")
+        if screen.ref is None:
+            raise Rejected("bad_request")
+        ref = str(screen.ref)
+        if view == "task":
+            return arp.dispatch(Call("getTask", ref, "", token, "", {}, {}), "")
+        if view == "record":
+            return evidence.dispatch(Call("getAuthorizedRecord", ref, "", token, "", {}, {}))
+        body: Fields = {"judgment_ref": ref}
+        if view == "preview":
+            return governance.dispatch(Call("previewPublication", "", "", token, "", body, {}))
+        if not screen.key or not screen.reason.strip() or not screen.projection:
+            raise Rejected("bad_request")
+        body.update(public_projection_ref=screen.projection, reason=screen.reason)
+        if view == "review" and screen.decision:
+            op = "recordPublicationReview"
+            body["decision"] = screen.decision
+        elif view == "publish" and screen.review:
+            op = "publishReviewedJudgment"
+            body["independent_review_ref"] = str(screen.review)
+        else:
+            raise Rejected("bad_request")
+        return governance.dispatch(Call(op, "", str(screen.key), token, "", body, {}))
+
+    @app.post("/workspace")
+    async def workspace(request: Request) -> JSONResponse:
+        try:
+            scheme, _, code = header(request, "authorization").partition(" ")
+            identity = roster.get(digest(code))
+            if scheme != "Bearer" or not code or len(code) > 2048 or identity is None:
+                raise Rejected("invalid_credential")
+            screen = Screen.model_validate(decode(await bounded(request, 16384)))
+            result = await run_in_threadpool(render, screen, identity)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except ValidationError:
+            return error(Rejected("bad_request"))
+        except Rejected as exc:
+            return error(exc)
+        except (psycopg.OperationalError, OSError):
+            return error(Rejected("unavailable"))
+
+    return app
