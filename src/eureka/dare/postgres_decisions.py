@@ -26,6 +26,10 @@ from eureka.dare.postgres_research import _sources
 from eureka.dare.postgres_workflow import _append_graph, _lock_head
 
 
+class _InputsChanged(Exception):
+    """Roll back all decision writes and read a fresh pool."""
+
+
 def _ready_version(
     db: Connection, ctx: CommandContext, policy: UUID, task: UUID, reason: str
 ) -> int:
@@ -285,11 +289,24 @@ def _commit(db: Connection, ctx: CommandContext, policy: UUID, pool: Pool, choic
     )
     guard = read_pool(db, ctx, policy).snapshot
     if any(
-        (after["blocked"], after["facts"]["executors"])
-        != (before["blocked"], before["facts"]["executors"])
+        (after["blocked"], after["facts"]["executors"], after["facts"]["accounts"])
+        != (before["blocked"], before["facts"]["executors"], before["facts"]["accounts"])
         for before, after in zip(snapshot["candidates"], guard["candidates"], strict=True)
     ):
-        raise Rejected("decision_inputs_changed")
+        raise _InputsChanged
+    if permit is not None:
+        sealed = db.execute(
+            """SELECT a.id::text,a.window_ref::text,b.maximum FROM research_permit p JOIN cost_bound b
+               ON (b.project_id,b.cap_id)=(p.project_id,p.cost_cap_ref) JOIN budget_account a
+               ON (a.project_id,a.id)=(b.project_id,b.account_id)
+               WHERE p.project_id=%s AND p.id=%s ORDER BY a.id""",
+            (ctx.project, permit),
+        ).fetchall()
+        accounts = next(
+            c["facts"]["accounts"] for c in guard["candidates"] if c["intent"] == winner
+        )
+        if sealed != [(a["id"], a["window"], a["maximum"]) for a in accounts]:
+            raise _InputsChanged
     db.execute(
         "INSERT INTO decision_round VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
         (
@@ -307,6 +324,20 @@ def _commit(db: Connection, ctx: CommandContext, policy: UUID, pool: Pool, choic
         ),
     )
     return event
+
+
+def _current_round(
+    db: Connection, project: UUID, version: int, digest: str
+) -> tuple[Any, ...] | None:
+    return db.execute(
+        """SELECT r.event_id FROM decision_round r LEFT JOIN research_permit p
+        ON (p.project_id,p.id)=(r.project_id,r.permit_id)
+        WHERE r.project_id=%s AND r.version=%s AND r.guard_digest=%s
+        AND (p.id IS NULL OR (p.state='ISSUED' AND p.expires_at>clock_timestamp()))
+        AND NOT EXISTS(SELECT FROM research_permit old WHERE old.project_id=r.project_id
+          AND old.state='ISSUED' AND old.expires_at<=clock_timestamp())""",
+        (project, version, digest),
+    ).fetchone()
 
 
 def claim_cursor(
@@ -398,6 +429,28 @@ class PostgresDecisions(PostgresAuthority):
             _audit(db, ctx, "decision_observation", request, "registered", event)
             return event
 
+    def run_pending(self, ctx: CommandContext) -> UUID | None:
+        """Consume one durable job or reconcile clock-dependent changes on a private scan."""
+        with self._authorized(ctx, Scope.ADMIN) as (db, project, _grant):
+            if not db.execute(
+                """SELECT 1 FROM decision_policy WHERE project_id=%s AND policy_id=%s""",
+                (ctx.project, project.policy_id),
+            ).fetchone():
+                return None
+            job = db.execute(
+                """SELECT f.event_id FROM event_followup f JOIN domain_event e
+                   ON (e.project_id,e.id)=(f.project_id,f.event_id)
+                   LEFT JOIN decision_wakeup w ON (w.project_id,w.source_id)=(f.project_id,f.event_id)
+                   WHERE f.project_id=%s AND f.consumer='Decision' AND w.source_id IS NULL
+                   ORDER BY e.occurred_at,e.id LIMIT 1""",
+                (ctx.project,),
+            ).fetchone()
+            if not job:
+                pool = read_pool(db, ctx, project.policy_id)
+                if _current_round(db, ctx.project, pool.version, _digest(pool.snapshot)):
+                    return None
+        return self.decide(ctx, job[0] if job else None)
+
     @_retry_contention
     def decide(self, ctx: CommandContext, source_event: UUID | None = None) -> UUID:
         """Handle a committed Decision follow-up, or recheck the database clock on a scan."""
@@ -439,27 +492,23 @@ class PostgresDecisions(PostgresAuthority):
                 assert pool is not None and choice is not None
                 current = read_pool(db, ctx, project.policy_id)
                 digest = _digest(current.snapshot)
-                latest = db.execute(
-                    """SELECT r.event_id FROM decision_round r LEFT JOIN research_permit p
-                    ON (p.project_id,p.id)=(r.project_id,r.permit_id)
-                    WHERE r.project_id=%s AND r.version=%s AND r.guard_digest=%s
-                    AND (p.id IS NULL OR (p.state='ISSUED' AND p.expires_at>clock_timestamp()))
-                    AND NOT EXISTS(SELECT FROM research_permit old WHERE old.project_id=r.project_id
-                      AND old.state='ISSUED' AND old.expires_at<=clock_timestamp())""",
-                    (ctx.project, current.version, digest),
-                ).fetchone()
+                latest = _current_round(db, ctx.project, current.version, digest)
                 if latest:
                     event = cast(UUID, latest[0])
                 elif current.version != pool.version or current.snapshot != pool.snapshot:
                     continue
                 else:
-                    event = _commit(
-                        db,
-                        replace(ctx, causation_id=source_event or ctx.causation_id),
-                        project.policy_id,
-                        current,
-                        choice,
-                    )
+                    try:
+                        with db.transaction():
+                            event = _commit(
+                                db,
+                                replace(ctx, causation_id=source_event or ctx.causation_id),
+                                project.policy_id,
+                                current,
+                                choice,
+                            )
+                    except _InputsChanged:
+                        continue
                 if source_event:
                     db.execute(
                         "INSERT INTO decision_wakeup VALUES (%s,%s,%s)",

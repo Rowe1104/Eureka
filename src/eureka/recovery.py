@@ -14,6 +14,7 @@ import psycopg
 from psycopg.conninfo import make_conninfo
 
 from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.postgres_decisions import PostgresDecisions
 from eureka.dare.postgres_recovery import PostgresLeaseRecovery
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,20 @@ def _scan_project(
         )
 
 
+def _decision_scan(
+    db: psycopg.Connection, service: PostgresDecisions, ctx: CommandContext, token: UUID
+) -> None:
+    # The scanner login can read the binding. Hold it through the kernel command
+    # so a concurrent unbind/rebind fences the next scan at the transaction boundary.
+    with db.transaction():
+        if db.execute(
+            """SELECT 1 FROM recovery_binding WHERE project_id=%s AND progress_token=%s
+               AND retry_at IS NULL FOR SHARE""",
+            (ctx.project, token),
+        ).fetchone():
+            service.run_pending(ctx)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     stopped = Event()
@@ -96,10 +111,13 @@ def main() -> None:
         options="-c lock_timeout=5s -c statement_timeout=10s",
     )
     service = PostgresLeaseRecovery(conninfo)
+    decisions = PostgresDecisions(conninfo)
+    decision_wait: dict[UUID, float] = {}
     last: UUID | None = None
     metadata_wait: dict[UUID, float] = {}
     logger.info("recovery_started")
     while not stopped.is_set():
+        decision_wait = {key: due for key, due in decision_wait.items() if due > monotonic()}
         metadata_wait = {key: due for key, due in metadata_wait.items() if due > monotonic()}
         try:
             with psycopg.connect(conninfo, autocommit=True) as db:
@@ -139,6 +157,19 @@ def main() -> None:
                             project,
                             error.sqlstate,
                         )
+                    if project not in decision_wait:
+                        try:
+                            _decision_scan(db, decisions, ctx, token)
+                        except (psycopg.DatabaseError, Rejected) as error:
+                            reason = (
+                                error.sqlstate
+                                if isinstance(error, psycopg.DatabaseError)
+                                else str(error)
+                            )
+                            logger.warning(
+                                "decision_project_wait project=%s reason=%s", project, reason
+                            )
+                            decision_wait[project] = monotonic() + 5
             last = rows[-1][0] if len(rows) == 32 else None
         except psycopg.OperationalError as error:
             logger.warning("recovery_database_unavailable sqlstate=%s", error.sqlstate)

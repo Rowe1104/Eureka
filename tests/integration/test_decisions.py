@@ -1,9 +1,15 @@
 """TC-23/24 use the private application commands all the way from proposal to reservation."""
 
+import subprocess
+import sys
+from collections.abc import Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from multiprocessing import get_context
+from os import environ
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import psycopg
@@ -20,7 +26,7 @@ from eureka.dare.domain.authority import CommandContext, Consent, MaterialConsen
 from eureka.dare.domain.execution import Claim
 from eureka.dare.domain.research import Step, TaskOrigin
 from eureka.dare.postgres_decisions import PostgresDecisions
-from eureka.dare.postgres_events import EventWorker
+from eureka.dare.postgres_events import EventWorker, worker_role
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_research import PostgresResearch
 
@@ -58,6 +64,7 @@ def trial(
     budget: int = 6,
     lanes: bool = False,
     ttl: int = 60,
+    multiple_windows: bool = False,
 ) -> Trial:
     c = setup_case(database, limit=10)
     svc = PostgresResearch(database)
@@ -111,6 +118,16 @@ def trial(
         db.execute(
             "UPDATE executor_profile SET conditions=%s",
             (Jsonb({"input": "fixed", "grader": "fresh"}),),
+        )
+    if multiple_windows:
+        cell = c.goal.coverage[0]
+        c.goal = replace(
+            c.goal,
+            coverage=(
+                cell,
+                replace(cell, window="second"),
+                replace(cell, window="remeasure", subject_version=None),
+            ),
         )
     created = svc.create_goal(next_command(c.ctx, 0), c.goal)
     ctx = next_command(c.ctx, 1)
@@ -637,3 +654,227 @@ def test_existing_compiled_intent_from_merged_parent(empty_database: str) -> Non
     assert [(i["intent_ref"], i["reason_code"]) for i in detail] == [
         (str(original.steps[0][1]), "missing_input")
     ]
+
+
+def test_window_rollover_during_issue(database: str) -> None:
+    t = trial(database, (1,))
+    svc, exe = PostgresDecisions(database), PostgresExecution(database)
+    with psycopg.connect(database, autocommit=True) as db:
+        account, window = uuid4(), uuid4()
+        db.execute("""CREATE SEQUENCE crossed;
+            CREATE FUNCTION cross_window() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE deadline timestamptz;
+            BEGIN
+                SELECT a.ends_at INTO deadline FROM cost_bound b JOIN budget_account a
+                  ON (a.project_id,a.id)=(b.project_id,b.account_id)
+                  WHERE b.cap_id=NEW.cost_cap_ref AND a.unit_ref='actions' AND isfinite(a.ends_at);
+                IF FOUND THEN PERFORM nextval('crossed'); PERFORM pg_sleep_until(deadline); END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER cross_window BEFORE INSERT ON research_permit
+            FOR EACH ROW EXECUTE FUNCTION cross_window()""")
+        # Sequence use survives rollback and proves the old sealed cap reached INSERT.
+        db.execute("GRANT USAGE ON SEQUENCE crossed TO PUBLIC")
+        db.execute(
+            "UPDATE budget_account SET ends_at=clock_timestamp()+interval '2 seconds' WHERE id=%s",
+            (t.units,),
+        )
+        db.execute(
+            """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,
+                   window_ref,starts_at,ends_at,limit_units)
+                   SELECT project_id,%s,kind,scope_ref,unit_ref,precision_digits,%s,ends_at,'infinity',6
+                   FROM budget_account WHERE id=%s""",
+            (account, window, t.units),
+        )
+        event = svc.decide(next_command(t.ctx, 0))
+        assert db.execute("SELECT is_called FROM crossed").fetchone() == (True,)
+        assert svc.decide(next_command(t.ctx, 0)) == event
+        assert db.execute("SELECT count(*) FROM decision_round").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM decision_cap").fetchone() == (1,)
+        assert db.execute("""SELECT a.id,a.window_ref,b.maximum FROM research_permit p JOIN cost_bound b
+                    ON p.cost_cap_ref=b.cap_id JOIN budget_account a ON a.id=b.account_id
+                    WHERE a.unit_ref='actions'""").fetchone() == (account, window, 1)
+        assert holdings(db, t) == (0, 0, 0, 0, 0, 1)
+        cmd, claim = discover(exe, t.ctx)
+        receipt = exe.claim(cmd, claim)
+        assert exe.claim(cmd, claim) == receipt
+        assert db.execute("SELECT held FROM budget_account WHERE id=%s", (account,)).fetchone() == (
+            1,
+        )
+        assert db.execute(
+            "SELECT count(*) FROM reservation WHERE account_id=%s", (t.units,)
+        ).fetchone() == (0,)
+        assert holdings(db, t) == (0, 4, 1, 1, 1, 0)
+
+
+def test_config_windows_and_unknown_remeasurement(database: str) -> None:
+    t = trial(database, (1,), budget=16, multiple_windows=True)
+    svc, exe, research = (
+        PostgresDecisions(database),
+        PostgresExecution(database),
+        PostgresResearch(database),
+    )
+    svc.record_observation(
+        next_command(t.ctx, 0),
+        t.ids["p1"],
+        t.research.source,
+        (),
+        "unknown",
+        "unknown",
+        duplicate=True,
+    )
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute(
+            """INSERT INTO decision_template SELECT project_id,%s,challenge,outcome_actions,
+                   conditions,capabilities,controlled_only,material_policy,destination,schema_id,domain_ref
+                   FROM decision_template""",
+            (t.research.template,),
+        )
+        observed = None
+        for cell, lane, gap in zip(
+            t.research.goal.coverage,
+            ("new_direction", "followup", "followup"),
+            (2, 2, 0),
+            strict=True,
+        ):
+            version = db.execute("SELECT head_revision FROM workflow").fetchall()[0][0]
+            due = research.mark_window_due(
+                next_command(t.ctx, version),
+                t.research.goal.id,
+                cell.subject_config,
+                cell.window,
+                t.created,
+            )
+            event = svc.decide(next_command(t.ctx, 0))
+            decision, snapshot = db.execute(
+                "SELECT id,snapshot FROM decision_round WHERE event_id=%s", (event,)
+            ).fetchall()[0]
+            row = next(
+                c
+                for c in snapshot["candidates"]
+                if c["facts"]["package"]["window_event"] == str(due)
+            )
+            intent = row["intent"]
+            frozen = row["facts"]["cell"]
+            assert (row["lane"], frozen["configuration"], frozen["version"], frozen["window"]) == (
+                lane,
+                cell.subject_config,
+                cell.subject_version,
+                cell.window,
+            )
+            result = svc.replay(t.ctx, decision)
+            assert result["intents"][intent]["score_parts"]["G"] == gap
+            if cell.window == "first":
+                assert result["winner"] == intent
+                exe.claim(*discover(exe, t.ctx))
+                observed = svc.record_observation(
+                    next_command(t.ctx, 0),
+                    UUID(intent),
+                    t.research.source,
+                    (),
+                    "unknown",
+                    "unknown",
+                )
+            elif cell.window == "second":
+                assert frozen["covered_by"] == str(observed)
+            else:
+                assert row["facts"]["package"]["reason"] == "version_unknown_remeasure"
+
+
+def test_empty_pool_keeps_source_watermarks(database: str) -> None:
+    t = trial(database, ())
+    research, svc = PostgresResearch(database), PostgresDecisions(database)
+    first = svc.decide(next_command(t.ctx, 0))
+    cmd = next_command(t.ctx, 1)
+    decided = research.record_proposal(
+        cmd,
+        t.research.goal.id,
+        replace(
+            probe(t.research),
+            question="New observation without a requested task",
+            requested_tasks=(),
+        ),
+    )
+    proposal = research.proposal_receipt(cmd, decided).proposal
+    drain(EventWorker(database))
+    second = svc.decide(next_command(t.ctx, 0), decided)
+    assert first != second
+    assert svc.decide(next_command(t.ctx, 0), decided) == second
+    with psycopg.connect(database) as db:
+        rows = db.execute("SELECT id,snapshot FROM decision_round ORDER BY version").fetchall()
+        assert len(rows) == 2
+        assert rows[0][1]["watermarks"] and rows[0][1]["watermarks"] != rows[1][1]["watermarks"]
+        assert any(key == str(proposal) for _, key, _ in rows[1][1]["watermarks"])
+        for ref, snapshot in rows:
+            assert snapshot["candidates"] == [] and snapshot["cursor"] == 0
+            assert svc.replay(t.ctx, ref)["winner"] is None
+        assert holdings(db, t) == (0, 0, 0, 0, 0, 0)
+        assert db.execute(
+            "SELECT event_id FROM decision_wakeup WHERE source_id=%s", (decided,)
+        ).fetchone() == (second,)
+
+
+@contextmanager
+def running(module: str, env: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
+    with subprocess.Popen([sys.executable, "-m", module], env=env) as proc:
+        try:
+            yield proc
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+def await_row(db: Connection, query: str, proc: subprocess.Popen[bytes]) -> tuple[object, ...]:
+    deadline = monotonic() + 30
+    while monotonic() < deadline:
+        assert proc.poll() is None
+        if row := db.execute(query).fetchone():
+            return row
+        sleep(0.1)
+    pytest.fail(query)
+
+
+def test_bound_services_consume_and_resume_expired_permit(database: str) -> None:
+    env = {**environ, "EVENT_WORKER_PASSWORD": uuid4().hex, "RECOVERY_PASSWORD": uuid4().hex}
+    subprocess.run([sys.executable, "tools/enable_dev_worker.py"], env=env, check=True, timeout=15)
+    t = trial(database, (1,), ttl=12)
+    drained = """SELECT 1 WHERE NOT EXISTS (SELECT FROM outbox WHERE delivered_at IS NULL)
+                 AND NOT EXISTS (SELECT FROM event_followup f WHERE f.consumer='Decision'
+                 AND NOT EXISTS(SELECT FROM decision_wakeup w WHERE
+                 w.project_id=f.project_id AND w.source_id=f.event_id))"""
+    with psycopg.connect(database, autocommit=True) as db, running("eureka.worker", env) as worker:
+        await_row(db, "SELECT event_id FROM event_followup WHERE consumer='Decision'", worker)
+        assert db.execute(
+            "SELECT has_table_privilege(%s,'research_permit','INSERT')",
+            (worker_role(db.info.dbname),),
+        ).fetchone() == (False,)
+        assert holdings(db, t) == (0, 0, 0, 0, 0, 0)
+        db.execute(
+            """INSERT INTO recovery_binding(project_id,actor_id,grant_id,consent_version,
+                   global_generation,project_generation) VALUES (%s,%s,%s,%s,%s,%s)""",
+            (
+                t.ctx.project,
+                t.ctx.actor,
+                t.ctx.grant,
+                t.ctx.consent_version,
+                t.ctx.global_generation,
+                t.ctx.project_generation,
+            ),
+        )
+        with running("eureka.recovery", env) as first:
+            (permit,) = await_row(db, "SELECT id FROM research_permit WHERE state='ISSUED'", first)
+            assert discover(PostgresExecution(database), t.ctx)[1].permit == permit
+            await_row(db, drained, first)
+            assert db.execute("SELECT count(*) FROM decision_wakeup").fetchall()[0][0] >= 1
+        db.execute("SELECT pg_sleep_until(expires_at) FROM research_permit WHERE id=%s", (permit,))
+        assert db.execute(
+            "SELECT state FROM research_permit WHERE id=%s", (permit,)
+        ).fetchone() == ("ISSUED",)
+        with running("eureka.recovery", env) as restarted:
+            assert await_row(
+                db, "SELECT id FROM research_permit WHERE state='EXPIRED'", restarted
+            ) == (permit,)
+            await_row(db, drained, restarted)
+            assert holdings(db, t) == (0, 0, 0, 0, 0, 0)
+            assert db.execute("SELECT count(*) FROM research_permit").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM decision_round").fetchone() == (2,)

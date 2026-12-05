@@ -173,6 +173,30 @@ def _executors(
     return eligible, None if eligible else reason
 
 
+def _window_facts(db: Connection, project: UUID) -> dict[str, dict[str, Any]]:
+    # Only emitted windows have entered the pool. Freeze the registered cell, the
+    # earliest known window and any observed intent for this exact configuration.
+    rows = db.execute(
+        """WITH cells AS (
+           SELECT d.event_id,p.goal_id,p.subject_config,p.subject_version,p.window_key,p.source_id,
+                  i.id,i.recorded_at,obs.event_id AS observation
+           FROM due_window d JOIN planned_window p USING(project_id,goal_id,subject_config,window_key)
+           JOIN research_intent i ON i.project_id=d.project_id AND i.goal_id=d.goal_id
+                AND i.package->>'window_event'=d.event_id::text
+           LEFT JOIN LATERAL (SELECT o.event_id FROM decision_observation o
+                WHERE o.project_id=i.project_id AND o.intent_id=i.id ORDER BY o.revision DESC LIMIT 1) obs ON true
+           WHERE d.project_id=%s)
+           SELECT event_id, jsonb_build_object('goal',goal_id,'configuration',subject_config,
+               'version',subject_version,'window',window_key,'source',source_id,'observation',observation,
+               'first_event',first_value(event_id) OVER cfg,
+               'covered_by',first_value(observation) OVER
+                 (PARTITION BY goal_id,subject_config,subject_version ORDER BY (observation IS NULL),recorded_at,id))
+           FROM cells WINDOW cfg AS (PARTITION BY goal_id,subject_config,subject_version ORDER BY recorded_at,id)""",
+        (project,),
+    )
+    return {str(event): facts for event, facts in rows}
+
+
 def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
     strategy = db.execute(
         """SELECT id,rotation,primary_unit,low_max,middle_max,ttl_seconds,cooldown_seconds
@@ -211,6 +235,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
         WHERE i.project_id=%s ORDER BY i.id""",
         (cooldown, cooldown, ctx.project),
     ).fetchall()
+    windows = _window_facts(db, ctx.project)
     states = {str(row[0]): row[10] for row in rows}
     candidates: list[Candidate] = []
     for (
@@ -255,6 +280,21 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
                 if all((g["grant"], g["consent"], g["attestation"]) in previous for g in grants):
                     blocked = "expired"
         actions = (binding or {}).get("outcome_actions", {})
+        cell = windows.get(pkg["window_event"])
+        gap = obs.get("gap", "unknown")
+        new_direction = gap == "coverage"
+        if pkg["window_event"]:
+            known = bool(cell and cell["version"] and pkg["reason"] == "uncovered_window")
+            new_direction = bool(
+                known
+                and cell
+                and cell["first_event"] == pkg["window_event"]
+                and not cell["covered_by"]
+            )
+            if not known:
+                gap = "unknown"
+            elif not obs:
+                gap = "coverage"
         candidates.append(
             Candidate(
                 intent=str(intent),
@@ -262,10 +302,10 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
                 lane="challenge"
                 if binding and binding["challenge"]
                 else "new_direction"
-                if pkg["window_event"] or obs.get("gap") == "coverage"
+                if new_direction
                 else "followup",
                 actions=sorted({actions[p] for p in obs.get("predicates", []) if p in actions}),
-                gap=obs.get("gap", "coverage" if pkg["window_event"] else "unknown"),
+                gap=gap,
                 urgency=obs.get("urgency", "unknown"),
                 cost=caps.get(unit),
                 blocked=blocked,
@@ -275,6 +315,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
                     template=binding,
                     observation=obs,
                     cooldown=cooling,
+                    cell=cell,
                     accounts=accounts,
                     executors=grants,
                     status=status,
@@ -304,7 +345,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
             low_max=low,
             middle_max=middle,
             cursor=cursor,
-            watermarks=[[kind, str(key), ver] for kind, key, ver in marks] if candidates else [],
+            watermarks=[[kind, str(key), ver] for kind, key, ver in marks],
             candidates=candidates,
         ),
         version,

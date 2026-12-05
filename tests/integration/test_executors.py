@@ -19,7 +19,7 @@ from eureka.executors import stage_result
 from eureka.material_buckets import MATERIALS, QUARANTINE
 
 from .authority_support import actor, inspect_as_kernel, next_command, wait_for_block
-from .execution_support import offer, plan, profile, stage_ready, state
+from .execution_support import offer, plan, profile, refresh_permit, stage_ready, state
 from .test_events import assert_closed_run_delivery
 from .test_materials import add_input
 
@@ -71,6 +71,7 @@ def test_executor_lifecycle(
                 (ctx.grant,),
             )
             offer(db, ctx, claim)
+            claim = refresh_permit(db, owner, claim)
         assert service.get_task(owner, claim.task).resources.reason_code == "capability_unmet"
         with psycopg.connect(database, autocommit=True) as db:
             db.execute("UPDATE executor_profile SET online=false WHERE grant_id=%s", (ctx.grant,))

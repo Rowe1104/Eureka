@@ -1,5 +1,6 @@
 """Isolated, admin-owned inputs for the private claim transaction."""
 
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import psycopg
@@ -107,6 +108,27 @@ def stage_decision(
         ),
     )
     return decision
+
+
+def refresh_permit(db: Connection, ctx: CommandContext, old: Claim) -> Claim:
+    """Re-select after a real event changes the S1 component fixture's source watermark."""
+    claim = replace(old, permit=uuid4())
+    with db.transaction():
+        intent, cap, version = db.execute(
+            """UPDATE research_permit SET state='SUPERSEDED',version=version+1
+               WHERE project_id=%s AND id=%s AND state='ISSUED'
+               RETURNING intent_ref,cost_cap_ref,task_version""",
+            (ctx.project, old.permit),
+        ).fetchall()[0]
+        decision = stage_decision(db, ctx, claim, intent, cap)
+        db.execute(
+            """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
+               global_generation,project_generation,policy_id,task_version,version,expires_at,state)
+               SELECT project_id,%s,task_id,%s,intent_ref,cost_cap_ref,global_generation,project_generation,
+               policy_id,%s,1,expires_at,'ISSUED' FROM research_permit WHERE project_id=%s AND id=%s""",
+            (claim.permit, decision, version, ctx.project, old.permit),
+        )
+    return claim
 
 
 def issue(
