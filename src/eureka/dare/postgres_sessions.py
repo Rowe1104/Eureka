@@ -77,7 +77,7 @@ class PostgresSessions(PostgresAuthority):
     """Host with an injected private signing key shared only between trusted host instances."""
 
     def __init__(self, conninfo: str, signing_key: bytes) -> None:
-        super().__init__(conninfo)
+        super().__init__(conninfo, runtime_key=("sessions", signing_key))
         if len(signing_key) < 32:
             raise ValueError("session signing key must contain at least 32 bytes")
         self._key = signing_key
