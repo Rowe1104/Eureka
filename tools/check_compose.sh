@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY COMPOSE_PROFILES
+unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "eureka-s0-test-$suffix")
 dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "eureka-s0-dev-$suffix")

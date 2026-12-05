@@ -29,7 +29,10 @@ services:
 
   objects:
     image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
-    command: ["mini", "-dir=/data", "-webdav=false", "-admin.ui=false", "-master.telemetry=false"]
+    command: ["mini", "-dir=/data", "-s3.config=/run/s3-identities.json", "-webdav=false", "-admin.ui=false", "-master.telemetry=false"]
+    configs:
+      - source: s3-identities
+        target: /run/s3-identities.json
     environment: *s3-environment
     volumes: [objects:/data]
     networks: [storage]
@@ -38,6 +41,17 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  material-buckets:
+    <<: *python
+    command: ["python", "-m", "eureka.material_buckets"]
+    networks: [storage]
+    environment:
+      <<: *s3-environment
+      S3_ENDPOINT: http://objects:8333
+    depends_on:
+      objects:
+        condition: service_healthy
 
   migrate:
     <<: *python
@@ -58,8 +72,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-      objects:
-        condition: service_healthy
+      material-buckets:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
       interval: 2s
@@ -101,6 +115,8 @@ services:
       POSTGRES_HOST: postgres
       S3_ENDPOINT: http://objects:8333
       AWS_EC2_METADATA_DISABLED: "true"
+      MATERIAL_ACCESS_KEY: ${MATERIAL_ACCESS_KEY:?set the private material proxy identity}
+      MATERIAL_SECRET_KEY: ${MATERIAL_SECRET_KEY:?set the private material proxy credential}
     command: ["pytest", "-p", "no:cacheprovider", "-v", "tests/integration"]
 
 networks:
@@ -113,3 +129,11 @@ networks:
 volumes:
   postgres:
   objects:
+
+configs:
+  s3-identities:
+    content: |
+      {"identities":[
+        {"name":"bootstrap","credentials":[{"accessKey":"${S3_ACCESS_KEY}","secretKey":"${S3_SECRET_KEY}"}],"actions":["Admin","Read","Write","List","Tagging"]},
+        {"name":"material-proxy","credentials":[{"accessKey":"${MATERIAL_ACCESS_KEY:?set the private material proxy identity}","secretKey":"${MATERIAL_SECRET_KEY:?set the private material proxy credential}"}],"actions":["Read:eureka-quarantine","Write:eureka-quarantine","Read:eureka-materials","Write:eureka-materials"]}
+      ]}
