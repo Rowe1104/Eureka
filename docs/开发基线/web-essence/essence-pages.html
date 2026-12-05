@@ -20,20 +20,22 @@ const section=(title,body)=>'<section><h2>'+title+'</h2><p>'+body+'</p></section
 const dataLabel=()=>t("DEMO · synthetic sample · not a scientific result","演示 · 虚构示例 · 非科学结果");
 const demo=()=>'<div class="meta"><span>'+dataLabel()+'</span><span>'+t("Illustrative snapshot: demo-01","示例快照：demo-01")+'</span></div>';
 const info=(title,body)=>'<aside class="detail"><h3>'+title+'</h3><p class="muted">'+body+'</p></aside>';
-const navs=["discoveries","research","methods","network","about","participate"];
-const studioNav=["overview","timeline","evidence","coverage","tasks","operations","diagnostics","budget","governance","knowledge","decisions","projects","studioMethods","participation","settings"];
+const navs=["discoveries","research","network","about"];
+const studioGroups=[["overview","timeline","evidence","coverage"],["tasks","participation"],["operations","diagnostics","budget"],["governance"],["projects","knowledge","decisions","studioMethods","settings"]];
+const studioLabels=[["Research","科研"],["Tasks","任务"],["Operations","运行"],["Governance","治理"],["Extensions","扩展预览"]];
+function studioMenu(id){const current=Math.max(0,studioGroups.findIndex(g=>g.includes(id)));return '<nav class="subnav" aria-label="'+t("Studio sections","科研空间分区")+'">'+studioGroups.map((g,i)=>'<a href="#'+g[0]+'"'+(i===current?' aria-current="page"':'')+'>'+studioLabels[i][lang==="en"?0:1]+'</a>').join("")+'</nav><nav class="tabs" aria-label="'+t("Current section views","当前分区视图")+'">'+studioGroups[current].map(n=>'<a class="tab" href="#'+n+'"'+(n===id?' aria-current="page"':'')+'>'+P[n][lang]+'</a>').join("")+'</nav>'}
 function navLink(id,current){return '<a href="#'+id+'"'+(id===current?' aria-current="page"':'')+'>'+P[id][lang]+'</a>'}
 function render(){
  let id=location.hash.slice(1);if(!Object.hasOwn(P,id))id="discoveries";const p=P[id];document.documentElement.lang=lang==="en"?"en":"zh-CN";document.documentElement.dataset.theme=theme;
  el("skip").textContent=t("Skip to content","跳转主内容");
- el("header").innerHTML='<a class="brand" href="essence-observatory.html" aria-label="Eureka home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M6 12h12M12 6v12"/></svg>EUREKA</a><nav aria-label="'+t("Main navigation","主导航")+'"><a href="essence-observatory.html#explore">'+t("Explore","探索")+'</a>'+navs.map(n=>navLink(n,id)).join("")+'</nav><div class="controls"><button id="language" aria-label="'+t("Switch to Chinese","切换英文")+'">'+t("中文","EN")+'</button><button id="theme" aria-label="'+t("Switch theme","切换主题")+'">'+(theme==="dark"?t("Light","浅色"):t("Dark","深色"))+'</button><a class="tab" href="#entry">Studio</a></div>';
+ el("header").innerHTML='<a class="brand" href="essence-observatory.html" aria-label="Eureka home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M6 12h12M12 6v12"/></svg>EUREKA</a><nav aria-label="'+t("Main navigation","主导航")+'"><a href="essence-observatory.html#explore">'+t("Explore","探索")+'</a>'+navs.map(n=>navLink(n,id)).join("")+'</nav><div class="controls"><button id="language" aria-label="'+t("Switch to Chinese","切换英文")+'">'+t("中文","EN")+'</button><button id="theme" aria-label="'+t("Switch theme","切换主题")+'">'+(theme==="dark"?t("Light","浅色"):t("Dark","深色"))+'</button><a class="tab" href="#participate">'+t("Participate","参与")+'</a><a class="tab" href="#entry">Studio</a></div>';
  el("notice").innerHTML='<span>'+t("DESIGN PREVIEW — all records are fictional. No backend or real credentials.","设计预览 — 全部记录为虚构；不连接后端、不接受真实凭据。")+'</span><a class="link" href="essence-observatory.html">'+t("Original Home / Explore","原版首页 / 探索")+'</a>';
  el("main").className="wrap"+(p.studio?" studio":"");
- el("main").innerHTML=(p.studio?'<div class="eyebrow">'+t("Studio / fictional project / authorized layout only","Studio / 虚构项目 / 仅授权界面布局")+'</div><nav class="subnav" aria-label="'+t("Studio views","科研空间视图")+'">'+studioNav.map(n=>navLink(n,id)).join("")+'</nav>':'<div class="eyebrow">'+t("Intelligence Observatory","智能探索观测站")+'</div>')+'<h1>'+p[lang]+'</h1><p class="lede">'+p.subtitle[lang==="en"?0:1]+'</p>'+content(id,p.kind);
+ el("main").innerHTML=(p.studio?'<div class="eyebrow">'+t("Studio / fictional project / authorized layout only","Studio / 虚构项目 / 仅授权界面布局")+'</div>'+studioMenu(id):'<div class="eyebrow">'+t("Intelligence Observatory","智能探索观测站")+'</div>')+'<h1>'+p[lang]+'</h1><p class="lede">'+p.subtitle[lang==="en"?0:1]+'</p>'+content(id,p.kind);
  el("footer").innerHTML='<span>EUREKA · Essence / '+t("Design reference","设计参考")+'</span><span>'+link("about")+' · '+link("methods")+' · '+link("entry",t("Private Studio","私有科研空间"))+' · <a href="essence-observatory.html">'+t("Home & Explore","首页与探索")+'</a></span>';
- el("language").onclick=()=>{lang=lang==="en"?"zh":"en";render()};el("theme").onclick=()=>{theme=theme==="dark"?"light":"dark";render()};
- document.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>{step=Number(b.dataset.step);render()});
- document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>{view=b.dataset.view;render()});
+ el("skip").onclick=e=>{e.preventDefault();el("main").focus()};el("language").onclick=()=>{lang=lang==="en"?"zh":"en";render();el("language").focus()};el("theme").onclick=()=>{theme=theme==="dark"?"light":"dark";render();el("theme").focus()};
+ document.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>{step=Number(b.dataset.step);render();document.querySelector("[data-step=\""+step+"\"]")?.focus()});
+ document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>{view=b.dataset.view;render();document.querySelector("[data-view=\""+view+"\"]")?.focus()});
 }
 function content(id,kind){
  const sample=t("Illustrative record","虚构示例记录"),state=t("Uncertain · sample","不确定 · 示例"),version="demo:judgment@2";
