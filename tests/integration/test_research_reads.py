@@ -28,7 +28,7 @@ from .test_arp import CONTRACT, OBJECTS, ORIGIN, Participant, check
 from .test_arp import anyio_backend as anyio_backend
 from .test_arp import participant as participant
 from .test_claims import _build_env, _seed_artifact
-from .test_events import drain
+from .test_events import drain, projection
 
 
 def credential(
@@ -68,6 +68,35 @@ def test_timeline_graph_coverage_invalidation(database: str) -> None:
     assert [(r["window_key"], r["task_family"]) for r in rows if r["status"] == "open"] == [
         ("first", "observe")
     ]
+    with psycopg.connect(database) as db:
+        db.execute(
+            """INSERT INTO decision_template VALUES (%s,%s,false,'{}','{}',ARRAY['observe'],
+            false,'material@1','store@1',%s,NULL)""",
+            (project, env.case.template, env.case.policy),
+        )
+        intent = db.execute(
+            "SELECT id FROM research_intent WHERE project_id=%s AND package->>'window_event' IS NOT NULL",
+            (project,),
+        ).fetchall()[0][0]
+    decisions = PostgresDecisions(database)
+    for revision, duplicate in enumerate((False, False, True)):
+        decisions.record_observation(
+            next_command(env.case.ctx, revision),
+            intent,
+            env.source_new,
+            (),
+            "coverage",
+            "unknown",
+            duplicate=duplicate,
+        )
+        cell = next(
+            r
+            for r in reads.query("coverage", project, token)["items"]
+            if r["window_key"] == "first"
+        )
+        assert (cell["observations"], cell["status"]) == (
+            (0, "open") if duplicate else (1, "observed")
+        )
     item = env.claims.record_knowledge(
         next_command(ctx, 0),
         KnowledgeSpec(env.lead_residual, "residual signal", "pilot", (env.source_new,)),
@@ -106,6 +135,16 @@ def test_timeline_graph_coverage_invalidation(database: str) -> None:
     )
     history = reads.query("timeline", project, token, limit=100)
     fact = next(r for r in history["items"] if r["version_ref"] == str(judgment.judgment_ref))
+    revision = next(
+        r
+        for r in history["items"]
+        if r["entity_ref"] == str(env.lead_residual) and r["version"] == "2"
+    )
+    assert (revision["effective_denominator"], revision["planned_denominator"]) == (0, 2)
+    assert (revision["analysis_ref"], revision["snapshot_ref"]) == (
+        str(analysis),
+        str(env.snapshot_ref),
+    )
     assert (
         fact["assessment"],
         fact["effective_denominator"],
@@ -148,12 +187,13 @@ def test_timeline_graph_coverage_invalidation(database: str) -> None:
 async def test_operations_budget_snapshots(database: str, participant: Participant) -> None:
     p = participant
     ctx = p.trial.ctx
-    token, other, reader = (uuid4().hex for _ in range(3))
+    token, other, reader, project_budget = (uuid4().hex for _ in range(4))
     budget_scope = uuid4()
     creds = (
         credential(ctx, token, (Scope.OPERATIONS_READ,), frozenset({budget_scope})),
         credential(ctx, other, (Scope.OPERATIONS_READ,), frozenset()),
         credential(ctx, reader, (Scope.RESEARCH_READ,)),
+        credential(ctx, project_budget, (Scope.OPERATIONS_READ,), frozenset({ctx.project})),
     )
     key = uuid4().hex
     p.host.member = replace(
@@ -195,6 +235,10 @@ async def test_operations_budget_snapshots(database: str, participant: Participa
         first = check(await get(budget), 200, "BudgetAccountPage")
         assert len(first["accounts"]) == 20 and first["next_cursor"]
         assert check(await get(budget, other), 200, "BudgetAccountPage")["accounts"] == []
+        project_accounts = check(await get(budget, project_budget), 200, "BudgetAccountPage")[
+            "accounts"
+        ]
+        assert {a["unit_ref"] for a in project_accounts} == {"actions", "seconds", "slot"}
         assert (
             check(await get(budget, other, first["next_cursor"]), 400, "Error")["code"]
             == "BAD_REQUEST"
@@ -238,6 +282,16 @@ async def test_operations_budget_snapshots(database: str, participant: Participa
         )
         fresh = check(await get(budget), 200, "BudgetAccountPage")
         assert all(a["spent"] == 8 for a in fresh["accounts"])
+        # A change in account scope invalidates a saved authorization partition before slicing it.
+        with psycopg.connect(database) as db:
+            moved = UUID(accounts[-1]["account_ref"])
+            db.execute("UPDATE budget_account SET scope_ref=%s WHERE id=%s", (uuid4(), moved))
+        assert (
+            check(await get(budget, cursor=fresh["next_cursor"]), 400, "Error")["code"]
+            == "BAD_REQUEST"
+        )
+        with psycopg.connect(database) as db:
+            db.execute("UPDATE budget_account SET scope_ref=%s WHERE id=%s", (budget_scope, moved))
         with psycopg.connect(database) as db:
             db.execute(
                 "UPDATE budget_read_snapshot SET expires_at=clock_timestamp() WHERE id=%s",
@@ -268,6 +322,44 @@ async def test_operations_budget_snapshots(database: str, participant: Participa
         after = check(await get(ops), 200, "OperationsView")
         consumed, total = after["projection_ref"].removeprefix("task-events:").split("/")
         assert int(consumed) == int(total) > 0 and after["ready_count"] == before["ready_count"]
+        namespace = uuid4()
+        worker.rebuild(ctx.project, namespace)
+        drain(worker)
+        with psycopg.connect(database) as db:
+            assert projection(db, ctx.project, "projection:" + namespace.hex) == projection(
+                db, ctx.project, "domain"
+            )
+        assert (
+            check(await get(ops), 200, "OperationsView")["projection_ref"]
+            == after["projection_ref"]
+        )
+        offered = check(await get("/v1/tasks", agent), 200, "TaskPage")["items"][0]
+        lease = check(
+            await p.post(
+                f"/v1/tasks/{offered['task_id']}/claim",
+                agent,
+                {
+                    "expected_version": offered["row_version"],
+                    "policy_version": offered["policy_version"],
+                },
+            ),
+            201,
+            "Lease",
+        )
+        run_rows = [
+            r["detail"]
+            for r in reads.query("diagnostics", ctx.project, project_budget, limit=100)["items"]
+            if r["kind"] == "run_account" and r["ref"] == lease["binding"]["run_id"]
+        ]
+        assert {r["unit_ref"] for r in run_rows} == {"actions", "seconds", "slot"}
+        assert all(
+            r["reserved"] == r["held"] > 0 and r["spent"] == r["unknown_held"] == 0
+            for r in run_rows
+        )
+        assert all(
+            r["kind"] != "run_account"
+            for r in reads.query("diagnostics", ctx.project, token, limit=100)["items"]
+        )
         with psycopg.connect(database) as db:
             db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (ctx.grant,))
         assert (

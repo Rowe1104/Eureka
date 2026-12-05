@@ -146,6 +146,13 @@ class ResearchReads(OfflineEvidence):
                           WHERE n>%s AND n<=%s ORDER BY n)
                 FROM budget_read_snapshot WHERE project_id=%s AND id=%s AND actor_id=%s
                     AND grant_id=%s AND partition=%s AND expires_at>clock_timestamp()
+                    AND NOT EXISTS (
+                        SELECT FROM jsonb_array_elements(accounts) saved
+                        WHERE NOT EXISTS (SELECT FROM budget_account a
+                            WHERE a.project_id=budget_read_snapshot.project_id
+                              AND a.id=(saved->>'account_ref')::uuid
+                              AND a.scope_ref=(saved->>'scope_ref')::uuid)
+                    )
                 """,
                 (start, start + _BUDGET_PAGE, ctx.project, sid, ctx.actor, ctx.grant, partition),
             ).fetchone()
@@ -164,7 +171,7 @@ class ResearchReads(OfflineEvidence):
                 WITH authorized AS (
                     SELECT id::text AS account_ref,unit_ref,window_ref::text,scope_ref::text,
                            limit_units AS "limit",spent,held,unknown_held
-                    FROM budget_account WHERE project_id=%(project)s AND kind='resource'
+                    FROM budget_account WHERE project_id=%(project)s
                       AND (%(scopes)s::uuid[] IS NULL OR scope_ref=ANY(%(scopes)s::uuid[]))
                 ), ordered AS (
                     SELECT account_ref,to_jsonb(a) AS item FROM authorized a

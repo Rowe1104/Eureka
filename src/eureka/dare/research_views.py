@@ -33,6 +33,7 @@ SELECT e.id::text AS version_ref,e.entity_id::text AS entity_ref,e.kind,e.versio
     coalesce(j.alternative,cr.alternative) AS alternative,j.assessment,j.disposition,j.reason,j.next_question,
     j.independent_units,j.unit_definition_ref,j.cost_units,j.missing_conditions,
     h.first_seen_at,rt.retracted_at,rt.reason AS retraction_reason,
+    analysis.id::text AS analysis_ref,snap.id::text AS snapshot_ref,
     f.protocol_id::text AS protocol_ref,f.archive #>> '{bindings,subject}' AS configuration_ref,
     f.archive #>> '{bindings,scorer}' AS scorer_ref,f.package->>'window_event' AS window_ref,
     f.archive #>> '{bindings,conditions}' AS conditions_ref,
@@ -44,7 +45,8 @@ LEFT JOIN claim_revision cr ON (cr.project_id,cr.version_ref)=(e.project_id,e.id
 LEFT JOIN claim_head h ON (h.project_id,h.id)=(cr.project_id,cr.lead_id)
 LEFT JOIN evidence_judgment j ON (j.project_id,j.id)=(e.project_id,e.id)
 LEFT JOIN knowledge_retraction rt ON (rt.project_id,rt.revision_id)=(e.project_id,e.id)
-LEFT JOIN visible analysis ON analysis.id=coalesce(j.analysis_ref,e.id) AND analysis.kind='analysis'
+LEFT JOIN visible analysis ON analysis.id=coalesce(j.analysis_ref,cr.analysis_id,e.id)
+    AND analysis.kind='analysis'
 LEFT JOIN visible snap ON snap.kind='snapshot' AND snap.id::text=coalesce(
     j.snapshot_ref::text,analysis.metadata->>'snapshot_id',e.id::text)
 LEFT JOIN frozen_snapshot f ON (f.project_id,f.id)=(snap.project_id,snap.id)
@@ -84,9 +86,12 @@ _CELLS = """
         (p.project_id,p.goal_id,p.subject_config,p.window_key)
     LEFT JOIN research_intent i ON (i.project_id,i.goal_id)=(p.project_id,p.goal_id)
         AND i.package->>'window_event'=d.event_id::text
-    LEFT JOIN (SELECT o.* FROM decision_observation o JOIN visible ev
-        ON (ev.project_id,ev.id)=(o.project_id,o.source_id) WHERE NOT o.duplicate) obs
-        ON (obs.project_id,obs.intent_id)=(i.project_id,i.id)
+    LEFT JOIN LATERAL (
+        SELECT o.event_id,o.duplicate FROM decision_observation o JOIN visible ev
+            ON (ev.project_id,ev.id)=(o.project_id,o.source_id)
+        WHERE (o.project_id,o.intent_id)=(i.project_id,i.id)
+        ORDER BY o.revision DESC LIMIT 1
+    ) obs ON NOT obs.duplicate
     GROUP BY p.project_id,p.goal_id,p.subject_config,p.subject_version,p.window_key,p.due_at,
              p.source_id,pack.baseline_type,d.event_id
 )
@@ -162,7 +167,7 @@ FROM tasks t JOIN run r ON r.project_id=%(project)s AND r.task_id=t.id
 JOIN lease l ON (l.project_id,l.id)=(r.project_id,r.lease_id)
 JOIN reservation s ON (s.project_id,s.run_id)=(r.project_id,r.id)
 JOIN budget_account a ON (a.project_id,a.id)=(s.project_id,s.account_id)
-WHERE a.kind='resource' AND (%(scopes)s::uuid[] IS NULL OR a.scope_ref=ANY(%(scopes)s::uuid[]))
+WHERE (%(scopes)s::uuid[] IS NULL OR a.scope_ref=ANY(%(scopes)s::uuid[]))
 ORDER BY recorded_at,kind,ref,detail
 """
 
