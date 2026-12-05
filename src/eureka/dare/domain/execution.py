@@ -51,6 +51,7 @@ class TaskOffer:
     policy_version: UUID
     row_version: int
     resources: TaskResources
+    claim: Claim | None = None
 
 
 @dataclass(frozen=True)

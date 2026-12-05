@@ -30,7 +30,7 @@ from eureka.dare.postgres_execution import PostgresExecution
 from eureka.material_buckets import HIDDEN, MATERIALS, QUARANTINE
 
 from .authority_support import create, inspect_as_kernel, next_command
-from .execution_support import COST, stage_ready, state
+from .execution_support import COST, refresh_permit, stage_ready, state
 
 OBSERVATION = b'{"count":2}'
 
@@ -170,7 +170,6 @@ def test_context_submit_retry_and_source(
 
     # A new consent selects the output. Provenance may disclose only endpoints
     # present in this subsequent Run's own immutable input manifest.
-    reader, follow = stage_ready(database, ctx)
     consent = Consent(uuid4(), ctx.actor, 1, (Scope.READ,), datetime.now(UTC) + timedelta(hours=1))
     service.issue_grant(
         next_command(ctx, 0),
@@ -184,6 +183,7 @@ def test_context_submit_retry_and_source(
             (ticket, source),
         ),
     )
+    reader, follow = stage_ready(database, ctx)
     with psycopg.connect(database) as db:
         db.execute(
             "UPDATE task_material SET input_mode='selected_inputs' WHERE task_id=%s", (follow.task,)
@@ -296,6 +296,7 @@ def test_content_scope_selected_input_and_expiry(
             "UPDATE grant_record SET scopes=array_append(scopes,'tasks:work'),claim_limit=1 WHERE id=%s",
             (consent.id,),
         )
+        claim = refresh_permit(db, ctx, claim)
         ctx = replace(next_command(ctx, 2), grant=consent.id)
         args = (claim.workflow, claim.task, service.claim(ctx, claim).attempt)
         work = next_command(ctx, 3)

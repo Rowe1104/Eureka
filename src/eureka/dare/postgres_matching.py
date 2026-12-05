@@ -36,10 +36,35 @@ def conditions_match(
     )
 
 
+def capable(
+    kind: str,
+    controlled_only: bool,
+    required: list[str],
+    permitted: list[str],
+    verified: list[str],
+    authorized: list[str],
+    keep: dict[str, str],
+    independent: dict[str, str],
+    actual: dict[str, str],
+) -> bool:
+    capabilities = set(required)
+    if controlled_only:
+        if kind != "controlled_program":
+            return False
+        capabilities.add("isolated_validation")
+    if kind == "project_model_offline":
+        capabilities.add("project_model_offline")
+    return (
+        capabilities <= set(verified) & set(authorized) & set(permitted)
+        and conditions_match(keep, actual, independent=False)
+        and conditions_match(independent, actual, independent=True)
+    )
+
+
 def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) -> Match | None:
     row = db.execute(
         """SELECT t.row_version,t.policy_id,t.state,t.formal,t.workflow_id,t.revision,w.state,
-                  p.cap_id,p.template_ref,p.template_seconds,p.intent_seconds,
+                  coalesce(r.cost_cap_ref,p.cap_id),p.template_ref,p.template_seconds,p.intent_seconds,
                   p.required,p.permitted,p.controlled_only,p.keep_conditions,p.independent_conditions,
                   e.kind,e.attestation,e.online,e.verified,e.authorized,e.conditions,e.max_seconds,
                   r.id,g.claim_limit>(SELECT count(*) FROM lease WHERE project_id=g.project_id AND grant_id=g.id)
@@ -49,8 +74,10 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
            JOIN task t ON (t.project_id,t.id)=(p.project_id,p.task_id)
            JOIN workflow w ON (w.project_id,w.id)=(t.project_id,t.workflow_id)
            JOIN cost_cap c ON (c.project_id,c.id,c.task_id,c.policy_id)=(t.project_id,p.cap_id,t.id,t.policy_id)
-           LEFT JOIN research_permit r ON (r.project_id,r.task_id,r.intent_ref,r.cost_cap_ref)=
-               (p.project_id,p.task_id,p.intent_ref,p.cap_id) AND r.state='ISSUED'
+           LEFT JOIN research_permit r ON (r.project_id,r.task_id,r.intent_ref)=
+               (p.project_id,p.task_id,p.intent_ref) AND r.state='ISSUED'
+               AND (r.cost_cap_ref=p.cap_id OR EXISTS(SELECT FROM decision_cap dc WHERE
+                   (dc.project_id,dc.task_id,dc.cap_id)=(p.project_id,p.task_id,r.cost_cap_ref)))
                AND r.policy_id=t.policy_id AND r.task_version=t.row_version AND r.expires_at>clock_timestamp()
                AND r.global_generation=%s AND r.project_generation=%s
            WHERE (o.project_id,o.grant_id,o.consent_version,o.task_id)=(%s,%s,%s,%s)""",
@@ -92,11 +119,12 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
         permit,
         grant_has_capacity,
     ) = row
-    # Match only named units. A second account for the same unit cannot silently
-    # double the charge. Preserve a missing maximum in the contract's nullable field.
+    # A project and family may each cap the same unit at the same Run maximum.
+    # Duplicate accounts in one scope or contradictory maxima remain unknown.
     rows = db.execute(
         """WITH sealed AS (
-               SELECT a.unit_ref,count(*) AS n,max(b.maximum) AS amount FROM cost_bound b
+               SELECT a.unit_ref,CASE WHEN count(*)=count(DISTINCT a.scope_ref)
+                   AND min(b.maximum)=max(b.maximum) THEN 1 ELSE 0 END AS n,max(b.maximum) AS amount FROM cost_bound b
                JOIN budget_account a ON (a.project_id,a.id)=(b.project_id,b.account_id)
                WHERE b.project_id=%s AND b.cap_id=%s GROUP BY a.unit_ref
            ), template AS (SELECT * FROM plan_bound WHERE project_id=%s AND task_id=%s)
@@ -135,17 +163,16 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
             != "dependencies_satisfied"
         ):
             reason = "not_ready"
-        elif not (
-            online
-            and (not controlled_only or kind == "controlled_program")
-            and (
-                set(required)
-                | ({"isolated_validation"} if controlled_only else set())
-                | ({"project_model_offline"} if kind == "project_model_offline" else set())
-            )
-            <= set(verified) & set(authorized) & set(permitted)
-            and conditions_match(keep, conditions, independent=False)
-            and conditions_match(independent, conditions, independent=True)
+        elif not online or not capable(
+            kind,
+            controlled_only,
+            required,
+            permitted,
+            verified,
+            authorized,
+            keep,
+            independent,
+            conditions,
         ):
             reason = "capability_unmet"
         elif permit is None:
@@ -167,7 +194,8 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
                     case _:
                         raise
     view = TaskResources(_clock(db), reason == "eligible", reason, runtime, tuple(bounds))
-    return Match(TaskOffer(task, task_policy, version, view), kind, attestation, permit)
+    claim = Claim(workflow, task, task_policy, permit, 1) if view.claimable and permit else None
+    return Match(TaskOffer(task, task_policy, version, view, claim), kind, attestation, permit)
 
 
 def admit_attempt(
