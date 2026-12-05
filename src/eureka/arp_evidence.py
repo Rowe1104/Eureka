@@ -34,6 +34,7 @@ from eureka.dare.postgres import (
     _global,
     _grants,
     _project,
+    _retry_contention,
 )
 from eureka.dare.postgres_claims import PostgresClaims
 
@@ -104,9 +105,9 @@ class OfflineEvidence(PostgresAuthority):
         material = digest(call.bearer)
         cmd_id = uuid5(self.project, call.key) if call.key else uuid4()
         now = _clock(db)
-        gate, project = _global(db), _project(db, self.project)
 
         if cred := self._staff.get(material):
+            gate, project = _global(db), _project(db, self.project)
             if cred.expires_at <= now:
                 raise Rejected("invalid_credential")
             ctx = replace(cred.ctx, command_id=cmd_id, correlation_id=uuid4())
@@ -118,10 +119,13 @@ class OfflineEvidence(PostgresAuthority):
             except Rejected:
                 raise Rejected("revoked") from None
             _authorize(db, ctx, grant, Scope.READ)
+            if gate.state != "open" or project.state != "open":
+                raise Rejected("gate_closed")
             effective_scopes = cred.scopes & frozenset(grant.scopes)
             return "staff", ctx, effective_scopes, min(cred.expires_at, grant.expires_at), None
 
         if self._sessions is not None and (delegation := self._sessions._executors.get(material)):
+            gate, project = _global(db), _project(db, self.project)
             if delegation.expires_at <= now:
                 raise Rejected("invalid_credential")
             ctx = replace(delegation.ctx, command_id=cmd_id, correlation_id=uuid4())
@@ -133,6 +137,8 @@ class OfflineEvidence(PostgresAuthority):
             except Rejected:
                 raise Rejected("revoked") from None
             _authorize(db, ctx, grant, Scope.READ)
+            if gate.state != "open" or project.state != "open":
+                raise Rejected("gate_closed")
             if Scope.SESSIONS_MANAGE not in grant.scopes:
                 raise Rejected("scope_denied")
             live_run = db.execute(
@@ -170,22 +176,36 @@ class OfflineEvidence(PostgresAuthority):
             )
 
         if self._member is not None:
+            # Avoid acquiring FOR SHARE before arp_access.authenticate() acquires FOR UPDATE.
             who = authenticate(db, self._member, call.bearer, cmd_id)
             if who.kind != "agent":
                 raise Rejected("scope_denied")
+            gate = _global(db)
+            proj_row = db.execute(
+                "SELECT state FROM project WHERE id=%s", (self.project,)
+            ).fetchone()
+            if gate.state != "open" or proj_row is None or proj_row[0] != "open":
+                raise Rejected("gate_closed")
             scopes = frozenset(who.consent.get("scopes", ()))
             return "agent", who.ctx, scopes, who.expires, None
 
         raise Rejected("invalid_credential")
 
-    def dispatch(self, call: Call) -> Fields:
+    @_retry_contention
+    def _preflight(
+        self, call: Call
+    ) -> tuple[
+        Literal["staff", "agent", "executor"],
+        CommandContext,
+        frozenset[str],
+        datetime,
+        RunDelegation | None,
+        Fields | None,
+        bytes | None,
+    ]:
         op = call.op
         with self._transaction(self.project, None) as db:
             role, ctx, scopes, expires, delegation = self._authenticate(db, call)
-            gate, project = _global(db), _project(db, self.project)
-            if gate.state != "open" or project.state != "open":
-                raise Rejected("gate_closed")
-
             if op == "appendJudgment":
                 if role != "staff" or Scope.JUDGMENT_APPEND not in scopes:
                     raise Rejected("scope_denied")
@@ -199,17 +219,26 @@ class OfflineEvidence(PostgresAuthority):
                 )
                 prior = original(db, ctx, ctx.actor, call.key, fingerprint, self._key)
                 if prior is not None:
-                    return prior
-            elif op in ("listJudgments", "queryKnowledge"):
+                    return role, ctx, scopes, expires, delegation, prior, fingerprint
+                return role, ctx, scopes, expires, delegation, None, fingerprint
+            if op in ("listJudgments", "queryKnowledge"):
                 if role not in ("staff", "agent") or Scope.RESEARCH_READ not in scopes:
                     raise Rejected("scope_denied")
-            elif op == "getAuthorizedRecord":
+                return role, ctx, scopes, expires, delegation, None, None
+            if op == "getAuthorizedRecord":
                 if role == "staff" and Scope.RESEARCH_READ not in scopes:
                     raise Rejected("scope_denied")
-            else:
-                raise Rejected("not_found")
+                return role, ctx, scopes, expires, delegation, None, None
+            raise Rejected("not_found")
+
+    def dispatch(self, call: Call) -> Fields:
+        op = call.op
+        role, ctx, scopes, expires, delegation, prior, fingerprint = self._preflight(call)
+        if prior is not None:
+            return prior
 
         if op == "appendJudgment":
+            assert fingerprint is not None
             body = call.body
             prev_raw = body.get("previous_judgment_ref")
             spec = JudgmentSpec(

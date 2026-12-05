@@ -187,9 +187,15 @@ def test_judgment_scientific_rules() -> None:
     )
     base.validate({"mode": "formal", "verdict": "support", "new_units": 2, "included": 2})
 
-    # Recompute cannot inflate independent_units or claim preregistered.
+    # Recompute, post_hoc, exploratory, or untyped analyses cannot claim preregistered.
     with pytest.raises(Rejected, match="invalid_analysis_mode"):
         base.validate({"mode": "recompute", "verdict": "support", "new_units": 0})
+    with pytest.raises(Rejected, match="invalid_analysis_mode"):
+        base.validate({"mode": "exploratory", "verdict": "support", "new_units": 2, "included": 2})
+    with pytest.raises(Rejected, match="invalid_analysis_mode"):
+        base.validate({"mode": "post_hoc", "verdict": "support", "new_units": 2, "included": 2})
+    with pytest.raises(Rejected, match="invalid_analysis_mode"):
+        base.validate({})
     recompute_post_hoc = JudgmentSpec(
         **{
             **base.__dict__,

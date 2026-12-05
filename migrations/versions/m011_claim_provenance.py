@@ -38,6 +38,7 @@ TABLES = (
 )
 
 TRIGGERS = (
+    ("sync_material_schema", "material_schema"),
     ("sync_artifact_version", "artifact_version"),
     ("sync_source_edge", "source_edge"),
     ("sync_frozen_snapshot", "frozen_snapshot"),
@@ -350,6 +351,27 @@ def upgrade() -> None:
     # Backfill existing deployed histories without mutating any prior table rows.
     op.execute("""
         INSERT INTO entity_version(
+            project_id, id, kind, entity_id, version, sha256, visibility,
+            summary, metadata, recorded_at
+        )
+        SELECT ms.project_id, ms.id, 'schema', ms.id, '1',
+               encode(
+                   public.digest(
+                       convert_to(
+                           jsonb_build_object('kind', ms.kind, 'fields', ms.fields)::text, 'UTF8'
+                       ),
+                       'sha256'
+                   ),
+                   'hex'
+               ),
+               'public',
+               left(jsonb_build_object('kind', ms.kind, 'fields', ms.fields)::text, 4096),
+               jsonb_build_object('schema_kind', ms.kind, 'fields', ms.fields),
+               clock_timestamp()
+        FROM material_schema ms
+        ON CONFLICT DO NOTHING;
+
+        INSERT INTO entity_version(
             project_id, id, kind, entity_id, version, sha256, visibility, producer_run_id, summary
         )
         SELECT a.project_id, a.id, 'artifact', a.id, a.object_version, a.sha256,
@@ -603,6 +625,25 @@ def upgrade() -> None:
 
     # Live sync triggers so DEV-009/012/015/021 writes stay version-registered in the same transaction.
     op.execute("""
+        CREATE FUNCTION register_material_schema_entity_version() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            payload jsonb;
+        BEGIN
+            payload := jsonb_build_object('kind', NEW.kind, 'fields', NEW.fields);
+            INSERT INTO entity_version(
+                project_id, id, kind, entity_id, version, sha256, visibility,
+                summary, metadata, recorded_at
+            ) VALUES (
+                NEW.project_id, NEW.id, 'schema', NEW.id, '1',
+                encode(public.digest(convert_to(payload::text, 'UTF8'), 'sha256'), 'hex'),
+                'public',
+                left(payload::text, 4096),
+                jsonb_build_object('schema_kind', NEW.kind, 'fields', NEW.fields),
+                clock_timestamp()
+            ) ON CONFLICT DO NOTHING;
+            RETURN NEW;
+        END $$;
+
         CREATE FUNCTION register_artifact_entity_version() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             INSERT INTO entity_version(
@@ -904,6 +945,8 @@ def upgrade() -> None:
             RETURN NEW;
         END $$;
 
+        CREATE TRIGGER sync_material_schema AFTER INSERT ON material_schema
+            FOR EACH ROW EXECUTE FUNCTION register_material_schema_entity_version();
         CREATE TRIGGER sync_artifact_version AFTER INSERT ON artifact_version
             FOR EACH ROW EXECUTE FUNCTION register_artifact_entity_version();
         CREATE TRIGGER sync_source_edge AFTER INSERT ON source_edge
@@ -967,7 +1010,8 @@ def downgrade() -> None:
                OR EXISTS(
                    SELECT FROM entity_version ev
                    WHERE NOT (
-                       (ev.kind='artifact' AND EXISTS(SELECT 1 FROM artifact_version a WHERE (a.project_id,a.id)=(ev.project_id,ev.id)))
+                       (ev.kind='schema' AND EXISTS(SELECT 1 FROM material_schema ms WHERE (ms.project_id,ms.id)=(ev.project_id,ev.id)))
+                       OR (ev.kind='artifact' AND EXISTS(SELECT 1 FROM artifact_version a WHERE (a.project_id,a.id)=(ev.project_id,ev.id)))
                        OR (ev.kind='snapshot' AND EXISTS(SELECT 1 FROM frozen_snapshot s WHERE (s.project_id,s.id)=(ev.project_id,ev.id)))
                        OR (ev.kind='analysis' AND EXISTS(SELECT 1 FROM confirmation_analysis a WHERE (a.project_id,a.id)=(ev.project_id,ev.id)))
                        OR (ev.kind='proposal' AND EXISTS(SELECT 1 FROM research_proposal p WHERE (p.project_id,p.id)=(ev.project_id,ev.id)))
@@ -995,6 +1039,7 @@ def downgrade() -> None:
         DROP FUNCTION register_snapshot_entity_version();
         DROP FUNCTION register_source_edge_provenance();
         DROP FUNCTION register_artifact_entity_version();
+        DROP FUNCTION register_material_schema_entity_version();
         ALTER TABLE claim_head DROP CONSTRAINT claim_head_latest_judgment_fkey;
     """)
     op.execute(f"DROP TABLE {', '.join(reversed(TABLES))}")

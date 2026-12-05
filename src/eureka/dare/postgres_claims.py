@@ -294,14 +294,26 @@ class PostgresClaims(PostgresAuthority):
             head = _lock_head(db, ctx.project, workflow)
             if head is None or head.state != WorkflowState.ACTIVE:
                 raise Rejected("workflow_inactive")
-            state, version = _one(
+            state, version, generation = _one(
                 db.execute(
-                    "SELECT state,row_version FROM task WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE",
+                    """SELECT state,row_version,generation FROM task
+                    WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE""",
                     (ctx.project, workflow, task),
                 )
             )
             if version != ctx.expected_version:
                 raise Rejected("version_conflict")
+            submitted_run = db.execute(
+                """SELECT r.id FROM run r
+                JOIN receipt c ON (c.project_id,c.run_id)=(r.project_id,r.id)
+                JOIN domain_event e ON (e.project_id,e.id)=(c.project_id,c.event_id)
+                WHERE r.project_id=%s AND r.task_id=%s AND r.attempt_no=%s
+                  AND e.event_type='Task.Submitted' AND e.aggregate_id=%s
+                LIMIT 1""",
+                (ctx.project, task, generation, task),
+            ).fetchone()
+            if submitted_run is None:
+                raise Rejected("stale_attempt")
             rule = task_transition(TaskState(state), "begin_validation", {"validation_job_current"})
             db.execute(
                 "UPDATE task SET state=%s,row_version=row_version+1 WHERE project_id=%s AND id=%s",
@@ -346,20 +358,27 @@ class PostgresClaims(PostgresAuthority):
             head = _lock_head(db, ctx.project, workflow)
             if head is None or head.state != WorkflowState.ACTIVE:
                 raise Rejected("workflow_inactive")
-            state, version = _one(
+            state, version, generation = _one(
                 db.execute(
-                    "SELECT state,row_version FROM task WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE",
+                    """SELECT state,row_version,generation FROM task
+                    WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE""",
                     (ctx.project, workflow, task),
                 )
             )
             if version != ctx.expected_version:
                 raise Rejected("version_conflict")
-            _one(
-                db.execute(
-                    "SELECT id FROM run WHERE project_id=%s AND task_id=%s AND id=%s",
-                    (ctx.project, task, run_id),
-                )
-            )
+            current_run = db.execute(
+                """SELECT r.id FROM run r
+                JOIN receipt c ON (c.project_id,c.run_id)=(r.project_id,r.id)
+                JOIN domain_event e ON (e.project_id,e.id)=(c.project_id,c.event_id)
+                WHERE r.project_id=%s AND r.task_id=%s AND r.id=%s
+                  AND r.attempt_no=%s
+                  AND e.event_type='Task.Submitted' AND e.aggregate_id=%s
+                LIMIT 1""",
+                (ctx.project, task, run_id, generation, task),
+            ).fetchone()
+            if current_run is None:
+                raise Rejected("stale_attempt")
             if artifacts:
                 found_artifacts = {
                     row[0]
@@ -745,9 +764,9 @@ class PostgresClaims(PostgresAuthority):
             )
             if int(row_version) != ctx.expected_version:
                 raise Rejected("version_conflict")
-            prev_version_ref, prev_reopen_conds, prev_sources = _one(
+            prev_version_ref, prev_reopen_conds, prev_sources, prev_rev_vis = _one(
                 db.execute(
-                    """SELECT version_ref,reopen_conditions,source_refs FROM claim_revision
+                    """SELECT version_ref,reopen_conditions,source_refs,visibility FROM claim_revision
                     WHERE project_id=%s AND lead_id=%s AND rev=%s""",
                     (ctx.project, lead_id, current_rev),
                 )
@@ -864,6 +883,7 @@ class PostgresClaims(PostgresAuthority):
                 WHERE project_id=%s AND id=%s""",
                 (new_rev, str(next_state), ctx.project, lead_id),
             )
+            prev_edge_vis = _edge_visibility(str(spec.visibility), prev_rev_vis)
             _insert_edge(
                 db,
                 ctx.project,
@@ -872,7 +892,7 @@ class PostgresClaims(PostgresAuthority):
                 prev_version_ref,
                 event,
                 ctx.actor,
-                str(spec.visibility),
+                prev_edge_vis,
             )
             if reopen_target_ver is not None:
                 _insert_edge(
@@ -883,7 +903,7 @@ class PostgresClaims(PostgresAuthority):
                     reopen_target_ver,
                     event,
                     ctx.actor,
-                    str(spec.visibility),
+                    prev_edge_vis,
                 )
             for sref in spec.source_refs:
                 _insert_edge(
@@ -1210,12 +1230,31 @@ class PostgresClaims(PostgresAuthority):
             grant,
         ):
             sorted_parents = sorted(spec.parents, key=lambda p: p.lead_id)
+            norm_prediction = (
+                " ".join(spec.new_prediction.split()) if spec.new_prediction is not None else None
+            )
+            semantic_digest = _digest(
+                [
+                    spec.goal_id,
+                    spec.family_ref,
+                    spec.analysis_id,
+                    [(str(p.lead_id), p.expected_rev) for p in sorted_parents],
+                    norm_prediction,
+                    " ".join(spec.statement.split()),
+                    " ".join(spec.scope.split()),
+                    " ".join(spec.discriminator.split()),
+                    sorted(str(s) for s in spec.source_refs),
+                    sorted(str(c) for c in spec.counter_evidence_refs),
+                    spec.rule_version,
+                    str(spec.visibility),
+                ]
+            )
             dedup_key = _digest(
                 [
                     "synthesize",
                     spec.analysis_id,
                     [(str(p.lead_id), p.expected_rev) for p in sorted_parents],
-                    spec.new_prediction is not None,
+                    norm_prediction,
                     spec.rule_version,
                 ]
             )
@@ -1232,10 +1271,17 @@ class PostgresClaims(PostgresAuthority):
                 (ctx.project, dedup_key),
             ).fetchone()
             if existing_op is not None:
+                prior_payload = existing_op[2]
+                if (
+                    isinstance(prior_payload, dict)
+                    and prior_payload.get("semantic_digest") is not None
+                    and prior_payload.get("semantic_digest") != semantic_digest
+                ):
+                    raise Rejected("command_conflict")
                 _save_receipt(
                     db, ctx, request, cast(UUID, existing_op[0]), cast(UUID, existing_op[1])
                 )
-                return self._receipt_from_payload(existing_op[2], existing_op[1])
+                return self._receipt_from_payload(prior_payload, existing_op[1])
 
             _one(
                 db.execute(
@@ -1283,6 +1329,7 @@ class PostgresClaims(PostgresAuthority):
 
             parent_revs: dict[UUID, tuple[UUID, str, str]] = {}
             parent_predictions: set[str] = set()
+            synth_vis = str(spec.visibility)
             for parent in sorted_parents:
                 v_ref, pred, vis = _one(
                     db.execute(
@@ -1291,13 +1338,14 @@ class PostgresClaims(PostgresAuthority):
                         (ctx.project, parent.lead_id, parent.expected_rev),
                     )
                 )
-                parent_revs[parent.lead_id] = (v_ref, pred, vis)
-                parent_predictions.add(pred.strip())
+                parent_vis = _edge_visibility(str(head_by_id[parent.lead_id][3]), vis)
+                parent_revs[parent.lead_id] = (v_ref, pred, parent_vis)
+                parent_predictions.add(" ".join(pred.split()))
+                synth_vis = _edge_visibility(synth_vis, parent_vis)
 
             # Only dispatch/create a synthesis claim when a genuinely new testable prediction is present.
             create_synthesis = (
-                spec.new_prediction is not None
-                and spec.new_prediction.strip() not in parent_predictions
+                norm_prediction is not None and norm_prediction not in parent_predictions
             )
 
             independent_units = _deduplicated_units(db, ctx.project, (spec.analysis_id,))
@@ -1335,7 +1383,7 @@ class PostgresClaims(PostgresAuthority):
                         spec.goal_id,
                         spec.family_ref,
                         earliest_seen,
-                        str(spec.visibility),
+                        synth_vis,
                     ),
                 )
                 assert spec.new_prediction is not None
@@ -1349,7 +1397,7 @@ class PostgresClaims(PostgresAuthority):
                     _digest(
                         [synthesized_id, spec.statement, spec.new_prediction, spec.analysis_id]
                     ),
-                    str(spec.visibility),
+                    synth_vis,
                     owner_actor_id=ctx.actor,
                     summary=spec.statement,
                     metadata={
@@ -1381,7 +1429,7 @@ class PostgresClaims(PostgresAuthority):
                         ctx.actor,
                         earliest_seen,
                         event,
-                        str(spec.visibility),
+                        synth_vis,
                     ),
                 )
                 ancestry_rows = db.execute(
@@ -1397,7 +1445,7 @@ class PostgresClaims(PostgresAuthority):
                     rel_id = uuid4()
                     relation_ids.append(rel_id)
                     p_ver, _, p_vis = parent_revs[parent.lead_id]
-                    r_vis = _edge_visibility(str(spec.visibility), p_vis)
+                    r_vis = _edge_visibility(synth_vis, p_vis)
                     db.execute(
                         """INSERT INTO claim_relation(
                             project_id,id,family_ref,kind,from_lead_id,from_rev,to_lead_id,to_rev,
@@ -1437,7 +1485,7 @@ class PostgresClaims(PostgresAuthority):
                         sref,
                         event,
                         ctx.actor,
-                        _edge_visibility(str(spec.visibility), src_map[sref][1]),
+                        _edge_visibility(synth_vis, src_map[sref][1]),
                     )
                 for cref in spec.counter_evidence_refs:
                     _insert_edge(
@@ -1448,7 +1496,7 @@ class PostgresClaims(PostgresAuthority):
                         synth_ver,
                         event,
                         ctx.actor,
-                        _edge_visibility(str(spec.visibility), ce_map[cref][1]),
+                        _edge_visibility(synth_vis, ce_map[cref][1]),
                     )
                 _insert_edge(
                     db,
@@ -1542,6 +1590,7 @@ class PostgresClaims(PostgresAuthority):
                 "synthesized_claim_id": str(synthesized_id) if synthesized_id else None,
                 "synthesis_dispatchable": create_synthesis,
                 "independent_units": independent_units,
+                "semantic_digest": semantic_digest,
             }
             result_id = synthesized_id or relation_ids[0]
             db.execute(
@@ -1628,7 +1677,7 @@ class PostgresClaims(PostgresAuthority):
             prev_rev_row = _one(
                 db.execute(
                     """SELECT version_ref,statement,prediction,reopen_conditions,source_refs,
-                    counter_evidence_refs FROM claim_revision
+                    counter_evidence_refs,visibility FROM claim_revision
                     WHERE project_id=%s AND lead_id=%s AND rev=%s""",
                     (ctx.project, spec.claim_ref, cur_rev),
                 )
@@ -1640,6 +1689,7 @@ class PostgresClaims(PostgresAuthority):
                 prev_reopen_conds,
                 prev_sources,
                 prev_counter_refs,
+                prev_rev_vis,
             ) = prev_rev_row
 
             disp = LeadDisposition(str(spec.disposition))
@@ -1650,6 +1700,12 @@ class PostgresClaims(PostgresAuthority):
                 if disp == LeadDisposition.DEFER
                 else ()
             )
+            missing_set = {c.strip() for c in spec.missing_conditions if c.strip()}
+            verified_satisfied = tuple(
+                c
+                for c in spec.satisfied_reopen_conditions
+                if c.strip() and c.strip() not in missing_set
+            )
             next_state = lead_transition(
                 LeadState(cur_state),
                 disp,
@@ -1657,7 +1713,7 @@ class PostgresClaims(PostgresAuthority):
                 reason=spec.reason,
                 reopen_conditions=reopen_conds,
                 reopens_rev=reopens_rev,
-                satisfied_conditions=tuple(prev_reopen_conds) if has_new_sources else (),
+                satisfied_conditions=verified_satisfied,
                 existing_reopen_conditions=tuple(prev_reopen_conds),
                 has_new_sources=has_new_sources,
             )
@@ -1667,7 +1723,9 @@ class PostgresClaims(PostgresAuthority):
             lead_ver_ref = uuid4()
             judgment_id = uuid4()
             now = _clock(db)
-            eff_vis = _edge_visibility(str(spec.visibility), claim_vis)
+            eff_vis = _edge_visibility(
+                str(spec.visibility), _edge_visibility(claim_vis, prev_rev_vis)
+            )
 
             lead_event = _event(
                 db,
@@ -1961,17 +2019,18 @@ class PostgresClaims(PostgresAuthority):
                     (ctx.project, spec.claim_id),
                 )
             )
-            (claim_ver_ref,) = _one(
+            claim_ver_ref, claim_rev_vis = _one(
                 db.execute(
-                    """SELECT version_ref FROM claim_revision
+                    """SELECT version_ref,visibility FROM claim_revision
                     WHERE project_id=%s AND lead_id=%s AND rev=%s""",
                     (ctx.project, spec.claim_id, claim_rev),
                 )
             )
+            judgment_vis = "public"
             if spec.judgment_id is not None:
-                _one(
+                (_, judgment_vis) = _one(
                     db.execute(
-                        "SELECT id FROM evidence_judgment WHERE project_id=%s AND id=%s AND claim_id=%s",
+                        "SELECT id,visibility FROM evidence_judgment WHERE project_id=%s AND id=%s AND claim_id=%s",
                         (ctx.project, spec.judgment_id, spec.claim_id),
                     )
                 )
@@ -2010,7 +2069,10 @@ class PostgresClaims(PostgresAuthority):
                     (rev, ctx.project, knowledge_id),
                 )
             revision_id = uuid4()
-            eff_vis = _edge_visibility(str(spec.visibility), claim_vis)
+            eff_vis = _edge_visibility(
+                str(spec.visibility),
+                _edge_visibility(_edge_visibility(claim_vis, claim_rev_vis), judgment_vis),
+            )
             event = _event(
                 db,
                 ctx,
@@ -2261,8 +2323,28 @@ class PostgresClaims(PostgresAuthority):
                 (ctx.project, record_id),
             ).fetchone()
             if role == "agent" and not has_research_read:
-                # Without research:read, an agent may only read its own task receipt.
-                if row is None or row[1] != "receipt" or row[5] != ctx.actor or row[4] == "hidden":
+                # Without research:read, an agent may only read its own task receipt
+                # or a frozen material_schema referenced by a task offered to its grant.
+                own_receipt = (
+                    row is not None
+                    and row[1] == "receipt"
+                    and row[5] == ctx.actor
+                    and row[4] != "hidden"
+                )
+                offered_schema = (
+                    row is not None
+                    and row[1] == "schema"
+                    and row[4] == "public"
+                    and db.execute(
+                        """SELECT 1 FROM task_material tm
+                        JOIN executor_offer eo ON (eo.project_id,eo.task_id)=(tm.project_id,tm.task_id)
+                        WHERE tm.project_id=%s AND tm.schema_id=%s
+                          AND eo.grant_id=%s AND eo.consent_version=%s""",
+                        (ctx.project, record_id, ctx.grant, ctx.consent_version),
+                    ).fetchone()
+                    is not None
+                )
+                if not (own_receipt or offered_schema):
                     raise Rejected("scope_denied")
             if row is None:
                 raise Rejected("not_found")

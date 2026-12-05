@@ -227,14 +227,31 @@ def test_tc05_lead_lifecycle_counter_evidence_and_task_separation(
     execution = PostgresExecution(database, store)
     claims = PostgresClaims(database)
 
-    # Execute and accept a real task through normal claim -> upload -> submit -> validate -> ACCEPTED.
+    # Execute and accept a real task through release -> re-claim -> upload -> submit -> validate -> ACCEPTED.
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE policy_version SET attempt_limit=2 WHERE project_id=%s", (ctx.project,))
     decisions.decide(next_command(ctx, 0))
+    first_offer = execution.list_tasks(ctx)[0]
+    assert first_offer.claim is not None
+    stale_claim = execution.claim(next_command(ctx, first_offer.row_version), first_offer.claim)
+    workflow = first_offer.claim.workflow
+    task = first_offer.task_id
+    execution.release(
+        next_command(ctx, first_offer.row_version + 1),
+        workflow,
+        task,
+        stale_claim.attempt,
+        reason="user_stop",
+    )
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE task SET retry_at=clock_timestamp() WHERE id=%s", (task,))
+    assert execution.recover_one(ctx) is not None
+    decisions.decide(next_command(ctx, 1))
     offer = execution.list_tasks(ctx)[0]
     assert offer.claim is not None
     claimed = execution.claim(next_command(ctx, offer.row_version), offer.claim)
-    workflow = offer.claim.workflow
-    task = offer.task_id
     attempt = claimed.attempt
+    assert attempt.run != stale_claim.attempt.run
     data = b'{"count":7}'
     sha = hashlib.sha256(data).hexdigest()
     ticket = execution.init_upload(
@@ -258,6 +275,22 @@ def test_tc05_lead_lifecycle_counter_evidence_and_task_separation(
         {"kind": "baseline", "shared_conditions": []},
     )
     claims.begin_validation(next_command(ctx, offer.row_version + 2), workflow, task)
+    # Stale released Run A cannot complete validation for currently submitted Run B.
+    with pytest.raises(Rejected, match="stale_attempt"):
+        claims.complete_validation(
+            next_command(ctx, offer.row_version + 3),
+            workflow,
+            task,
+            run_id=stale_claim.attempt.run,
+            passed=True,
+            reason="attempting validation against stale released run",
+            artifacts=(),
+        )
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT state FROM task WHERE id=%s", (task,)).fetchone() == (
+            "VALIDATING",
+        )
+        assert db.execute("SELECT count(*) FROM task_validation").fetchone() == (0,)
     claims.complete_validation(
         next_command(ctx, offer.row_version + 3),
         workflow,
@@ -1558,6 +1591,10 @@ def test_legacy_upgrade_backfills_and_protects_downgrade(empty_database: str, st
             "SELECT kind FROM entity_version WHERE project_id=%s AND id=%s",
             (ctx.project, legacy_snap),
         ).fetchone() == ("snapshot",)
+        assert db.execute(
+            "SELECT kind FROM entity_version WHERE project_id=%s AND id=%s",
+            (ctx.project, t.research.policy),
+        ).fetchone() == ("schema",)
         db.execute(
             """UPDATE grant_record SET scopes=ARRAY['project:read','tasks:work','research:read','judgment:append','policy:write','project:admin']
             WHERE project_id=%s AND id=%s""",
@@ -1614,3 +1651,533 @@ def test_empty_database_m011_roundtrip(empty_database: str) -> None:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
             ("m011_claim_provenance",)
         ]
+
+
+@pytest.mark.anyio
+async def test_codex_review_regression_guards(
+    database: str, objects: tuple[S3Client, S3Client], tmp_path: Path
+) -> None:
+    """Regression coverage for P1/P2 findings: exploratory gating, visibility inheritance,
+    reopen condition verification, distinct synthesis predictions, concurrent AgentBearer
+    locking, and material_schema record reads."""
+    admin, proxy = objects
+
+    def put_public(project: UUID, source: UUID) -> tuple[str, str, int]:
+        raw = b'{"observation":1}'
+        res = admin.put_object(
+            Bucket=MATERIALS, Key=f"{project}/{source}", Body=raw, ContentType="application/json"
+        )
+        return res["VersionId"], hashlib.sha256(raw).hexdigest(), len(raw)
+
+    t = trial(database, (1,), public_object=put_public)
+    ctx = t.ctx
+    claims = PostgresClaims(database)
+    decisions = PostgresDecisions(database)
+    staff_actor = actor(database, governance=True)
+    agent = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute("INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (agent, uuid4()))
+        db.execute(
+            "INSERT INTO agent VALUES (%s,%s,'offline','1','{}',ARRAY['observe'],'offline')",
+            (agent, ctx.actor),
+        )
+        db.execute(
+            """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,window_ref,
+            starts_at,ends_at,limit_units) VALUES (%s,%s,'actor_slot',%s,'slot',0,%s,'-infinity','infinity',1)""",
+            (ctx.project, uuid4(), agent, uuid4()),
+        )
+        db.execute("UPDATE executor_profile SET online=false WHERE grant_id=%s", (ctx.grant,))
+        db.execute(
+            """UPDATE grant_record SET scopes=ARRAY['project:read','tasks:work','research:read','judgment:append','policy:write','project:admin']
+            WHERE project_id=%s AND id=%s""",
+            (ctx.project, ctx.grant),
+        )
+        snap_id = _seed_snapshot(db, ctx.project, staff_actor, t.research.policy)
+        new_source = _seed_artifact(db, ctx.project, t.research.policy, "public")
+        unoffered_schema = uuid4()
+        db.execute(
+            "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+            (ctx.project, unoffered_schema, psycopg.types.json.Jsonb({"secret": "int"})),
+        )
+
+    staff_grant = Consent(
+        uuid4(),
+        staff_actor,
+        1,
+        (Scope.READ, Scope.RESEARCH_READ, Scope.JUDGMENT_APPEND),
+        datetime.now(UTC) + timedelta(hours=1),
+    )
+    claims.issue_grant(next_command(ctx, 0), staff_grant)
+    staff_ctx = replace(ctx, actor=staff_actor, grant=staff_grant.id)
+
+    # 1. Exploratory analysis MUST NOT be accepted as preregistered supports (P1).
+    exploratory_id, _ = claims.record_analysis_version(
+        next_command(staff_ctx, 0),
+        snapshot_ref=snap_id,
+        mode="exploratory",
+        verdict="support",
+        source_refs=(t.research.source,),
+        unit_ids=("exp-unit-1",),
+        summary="exploratory analysis only",
+    )
+    formal_id, _ = claims.record_analysis_version(
+        next_command(staff_ctx, 0),
+        snapshot_ref=snap_id,
+        mode="formal",
+        verdict="support",
+        source_refs=(t.research.source,),
+        unit_ids=("formal-unit-1",),
+        summary="formal preregistered analysis",
+    )
+    pub_claim, _ = claims.register_claim(
+        next_command(staff_ctx, 0),
+        ClaimDraft(
+            goal_id=t.research.goal.id,
+            family_ref=t.research.goal.id,
+            statement="Initial public hypothesis statement",
+            prediction="Parent prediction A",
+            scope="pilot-1",
+            alternative="Null effect",
+            discriminator="Independent batch",
+            reason="Seed claim",
+            source_refs=(t.research.source,),
+            visibility=Visibility.PUBLIC,
+        ),
+    )
+    peer_claim, _ = claims.register_claim(
+        next_command(staff_ctx, 0),
+        ClaimDraft(
+            goal_id=t.research.goal.id,
+            family_ref=t.research.goal.id,
+            statement="Peer hypothesis statement",
+            prediction="Parent prediction B",
+            scope="pilot-1",
+            alternative="Null effect",
+            discriminator="Independent batch",
+            reason="Peer claim",
+            source_refs=(t.research.source,),
+            visibility=Visibility.PUBLIC,
+        ),
+    )
+
+    # 2. Visibility inheritance (P1): public claim revised to RESTRICTED MUST NOT leak on append_judgment.
+    claims.revise_claim(
+        next_command(staff_ctx, 1),
+        pub_claim,
+        ClaimRevisionSpec(
+            disposition=LeadDisposition.INVESTIGATE,
+            statement="PRIVATE_RESTRICTED_STATEMENT_CONTENT",
+            prediction="Parent prediction A",
+            scope="internal-only",
+            alternative="Null effect",
+            discriminator="Internal check",
+            reason="Restricted revision containing private details",
+            source_refs=(t.research.restricted,),
+            visibility=Visibility.RESTRICTED,
+        ),
+    )
+
+    # 3. Distinct synthesis predictions (P2): non-new prediction must not swallow later genuinely new predictions,
+    #    and distinct new predictions must produce distinct synthesis claims rather than colliding.
+    dup_parent_pred = claims.synthesize_claims(
+        next_command(staff_ctx, 0),
+        SynthesisSpec(
+            goal_id=t.research.goal.id,
+            family_ref=t.research.goal.id,
+            parents=(ParentRevision(pub_claim, 2), ParentRevision(peer_claim, 1)),
+            analysis_id=formal_id,
+            source_refs=(t.research.source,),
+            counter_evidence_refs=(),
+            scope="pilot-1",
+            reason="Matches parent prediction",
+            statement="Not genuinely new",
+            new_prediction="Parent prediction A",
+            discriminator="Check A",
+            rule_version="synth-guard@1",
+        ),
+    )
+    assert dup_parent_pred.synthesized_claim_id is None
+    assert not dup_parent_pred.synthesis_dispatchable
+
+    synth_alpha_spec = SynthesisSpec(
+        goal_id=t.research.goal.id,
+        family_ref=t.research.goal.id,
+        parents=(ParentRevision(pub_claim, 2), ParentRevision(peer_claim, 1)),
+        analysis_id=formal_id,
+        source_refs=(t.research.source,),
+        counter_evidence_refs=(),
+        scope="pilot-1",
+        reason="Alpha composite prediction",
+        statement="Alpha synthesis",
+        new_prediction="New testable prediction Alpha",
+        discriminator="Test Alpha",
+        rule_version="synth-guard@1",
+    )
+    synth_alpha = claims.synthesize_claims(next_command(staff_ctx, 0), synth_alpha_spec)
+    assert synth_alpha.synthesized_claim_id is not None
+    assert synth_alpha.synthesis_dispatchable
+    # Inherited restricted visibility from pub_claim rev 2!
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT visibility FROM claim_head WHERE project_id=%s AND id=%s",
+            (ctx.project, synth_alpha.synthesized_claim_id),
+        ).fetchone() == ("restricted",)
+
+    synth_beta = claims.synthesize_claims(
+        next_command(staff_ctx, 0),
+        replace(
+            synth_alpha_spec,
+            statement="Beta synthesis",
+            new_prediction="New testable prediction Beta",
+            discriminator="Test Beta",
+        ),
+    )
+    assert synth_beta.synthesized_claim_id is not None
+    assert synth_beta.synthesized_claim_id != synth_alpha.synthesized_claim_id
+    # Replaying same normalized prediction with conflicting statement raises command_conflict.
+    with pytest.raises(Rejected, match="command_conflict"):
+        claims.synthesize_claims(
+            next_command(staff_ctx, 0),
+            replace(synth_alpha_spec, statement="Different statement for Alpha"),
+        )
+    # Exact semantic replay returns existing synth_alpha idempotently.
+    assert claims.synthesize_claims(next_command(staff_ctx, 0), synth_alpha_spec) == synth_alpha
+
+    # 4. Reopen conditions on append_judgment (P2): must verify each condition, never auto-fill.
+    defer_claim, _ = claims.register_claim(
+        next_command(staff_ctx, 0),
+        ClaimDraft(
+            goal_id=t.research.goal.id,
+            family_ref=t.research.goal.id,
+            statement="Deferred claim candidate",
+            prediction="Predicts effect on independent batch",
+            scope="pilot-1",
+            alternative="Artifact noise",
+            discriminator="Check independent batch",
+            reason="Seed deferred claim",
+            source_refs=(t.research.source,),
+            visibility=Visibility.PUBLIC,
+        ),
+    )
+    claims.revise_claim(
+        next_command(staff_ctx, 1),
+        defer_claim,
+        ClaimRevisionSpec(
+            disposition=LeadDisposition.DEFER,
+            statement="Deferred pending independent source and budget",
+            prediction="Predicts effect on independent batch",
+            scope="pilot-1",
+            alternative="Artifact noise",
+            discriminator="Check independent batch",
+            reason="Budget and source pending",
+            source_refs=(t.research.source,),
+            reopen_conditions=("independent_source", "budget_restored"),
+        ),
+    )
+    base_reopen = JudgmentSpec(
+        claim_ref=defer_claim,
+        analysis_ref=formal_id,
+        snapshot_ref=snap_id,
+        criteria_ref="crit@1",
+        source_refs=(t.research.source, new_source),
+        base_version=0,
+        assessment=Assessment.INCONCLUSIVE,
+        disposition=JudgmentDisposition.REOPEN,
+        analysis_mode=AnalysisMode.POST_HOC,
+        reason="Attempting reopen",
+        alternative="Artifact noise",
+        next_question="Verify independent batch",
+        scope="pilot-2",
+        independent_units=1,
+        unit_definition_ref="paired-world@1",
+        cost_units=1,
+        missing_conditions=(),
+    )
+    with pytest.raises(Rejected, match="reopen_condition_unmet"):
+        claims.append_judgment(next_command(staff_ctx, 0), base_reopen)
+    with pytest.raises(Rejected, match="reopen_condition_unmet"):
+        claims.append_judgment(
+            next_command(staff_ctx, 0),
+            replace(base_reopen, satisfied_reopen_conditions=("independent_source",)),
+        )
+    reopened_j = claims.append_judgment(
+        next_command(staff_ctx, 0),
+        replace(
+            base_reopen,
+            satisfied_reopen_conditions=("independent_source", "budget_restored"),
+        ),
+    )
+    assert reopened_j.version == 1
+    assert claims.claim_history(staff_ctx, defer_claim).current_state == LeadState.INVESTIGATING
+
+    # 5. Wire ARP apps to verify HTTP-layer exploratory rejection, restricted-revision non-leak,
+    #    concurrent AgentBearer requests (no lock-upgrade deadlock), and material_schema reads.
+    limits = {
+        "max_tasks": 1,
+        "max_concurrent_tasks": 1,
+        "max_runtime_seconds": 60,
+        "max_actions": 6,
+        "max_upload_bytes": 1024,
+        "resource_caps": [
+            {"unit_ref": "actions", "maximum": 6},
+            {"unit_ref": "seconds", "maximum": 50},
+        ],
+    }
+    owner_tok = secrets.token_urlsafe(32)
+    staff_tok = secrets.token_urlsafe(32)
+    member = Enrollment(
+        ctx,
+        digest(owner_tok),
+        agent,
+        t.research.policy,
+        {**limits, "max_tasks": 3},
+        ("counter",),
+        "material@1",
+        "store@1",
+        uuid4(),
+        {"input": "fixed", "grader": "fresh"},
+        ("p1", "p2"),
+        allowed_scopes=("tasks:read", "tasks:work", "research:read"),
+    )
+    ledger = OfflineLedger(tmp_path)
+    receipt_key = secrets.token_urlsafe(40)
+    arp = OfflineARP(
+        database,
+        member,
+        MaterialStore(proxy, QUARANTINE, MATERIALS),
+        ledger,
+        receipt_key,
+        frozenset({"fixture"}),
+    )
+    evidence = OfflineEvidence(
+        database,
+        ctx.project,
+        receipt_key,
+        (
+            StaffCredential(
+                staff_ctx,
+                digest(staff_tok),
+                frozenset({Scope.READ, Scope.RESEARCH_READ, Scope.JUDGMENT_APPEND}),
+                datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ),
+        member=member,
+    )
+    api, _ = create_offline_apps(arp, CONTRACT, ORIGIN, OBJECTS, evidence=evidence)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url=ORIGIN) as client:
+        # Enroll two agent grants: one with research:read, one without research:read.
+        async def _enroll(scopes: list[str]) -> str:
+            boot = check_arp(
+                await client.post(
+                    "/v1/authorizations/bootstrap",
+                    headers={
+                        "Authorization": "Bearer " + owner_tok,
+                        "Idempotency-Key": uuid4().hex,
+                    },
+                    json=dict(
+                        project_id=str(ctx.project),
+                        policy_version=str(member.policy),
+                        mode="once",
+                        expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                        scopes=scopes,
+                        limits=limits,
+                        allowed_tools=["counter"],
+                        data_scope=dict(
+                            policy_ref="material@1",
+                            destination_ref="store@1",
+                            input_mode="public_inputs",
+                            allowed_artifact_kinds=["structured_observation"],
+                        ),
+                    ),
+                ),
+                201,
+                "Bootstrap",
+            )
+            reg = check_arp(
+                await client.post(
+                    "/v1/agents/register",
+                    headers={
+                        "Authorization": "Bearer " + boot["bootstrap_token"],
+                        "Idempotency-Key": uuid4().hex,
+                    },
+                    json=dict(
+                        protocol_version="1.0",
+                        client_name="offline",
+                        client_version="1",
+                        capabilities=["observe"],
+                        tools=["counter"],
+                        limits=limits,
+                    ),
+                ),
+                201,
+                "Registration",
+            )
+            return str(reg["access_token"])
+
+        agent_read_tok = await _enroll(["tasks:read", "tasks:work", "research:read"])
+        agent_noread_tok = await _enroll(["tasks:read", "tasks:work"])
+        decisions.decide(next_command(ctx, 0))
+
+        # HTTP P1: exploratory analysis rejected as preregistered supports.
+        assert (
+            check_arp(
+                await client.post(
+                    "/v1/judgments",
+                    headers={
+                        "Authorization": "Bearer " + staff_tok,
+                        "Idempotency-Key": str(uuid4()),
+                    },
+                    json={
+                        "claim_ref": str(peer_claim),
+                        "analysis_ref": str(exploratory_id),
+                        "snapshot_ref": str(snap_id),
+                        "criteria_ref": "crit@1",
+                        "source_refs": [str(t.research.source)],
+                        "base_version": 0,
+                        "assessment": "supports",
+                        "disposition": "continue",
+                        "analysis_mode": "preregistered",
+                        "reason": "Attempt to promote exploratory analysis",
+                        "alternative": "Null",
+                        "next_question": "Next check",
+                        "scope": "pilot-1",
+                        "independent_units": 1,
+                        "unit_definition_ref": "paired-world@1",
+                        "cost_units": 1,
+                        "missing_conditions": [],
+                    },
+                ),
+                422,
+                "Error",
+            )["code"]
+            == "SCHEMA_INVALID"
+        )
+
+        # HTTP P1: append judgment on public claim whose current rev is RESTRICTED -> inherits restricted!
+        rest_j = check_arp(
+            await client.post(
+                "/v1/judgments",
+                headers={"Authorization": "Bearer " + staff_tok, "Idempotency-Key": str(uuid4())},
+                json={
+                    "claim_ref": str(pub_claim),
+                    "analysis_ref": str(formal_id),
+                    "snapshot_ref": str(snap_id),
+                    "criteria_ref": "crit@1",
+                    "source_refs": [str(t.research.source)],
+                    "base_version": 0,
+                    "assessment": "supports",
+                    "disposition": "continue",
+                    "analysis_mode": "preregistered",
+                    "reason": "Judgment on restricted revision",
+                    "alternative": "Null",
+                    "next_question": "Next check",
+                    "scope": "pilot-1",
+                    "independent_units": 1,
+                    "unit_definition_ref": "paired-world@1",
+                    "cost_units": 1,
+                    "missing_conditions": [],
+                },
+            ),
+            201,
+            "Judgment",
+        )
+        with psycopg.connect(database) as db:
+            new_rev_ver, new_rev_vis = db.execute(
+                "SELECT version_ref,visibility FROM claim_revision WHERE project_id=%s AND lead_id=%s AND rev=3",
+                (ctx.project, pub_claim),
+            ).fetchall()[0]
+            assert new_rev_vis == "restricted"
+            assert db.execute(
+                "SELECT visibility FROM entity_version WHERE project_id=%s AND id=%s",
+                (ctx.project, new_rev_ver),
+            ).fetchone() == ("restricted",)
+        # Ordinary research:read Agent cannot see restricted judgment OR copied restricted revision!
+        agent_j_list = check_arp(
+            await client.get(
+                f"/v1/judgments?claim_ref={pub_claim}",
+                headers={"Authorization": "Bearer " + agent_read_tok},
+            ),
+            200,
+            "JudgmentPage",
+        )
+        assert agent_j_list["items"] == []
+        assert (
+            check_arp(
+                await client.get(
+                    f"/v1/records/{new_rev_ver}",
+                    headers={"Authorization": "Bearer " + agent_read_tok},
+                ),
+                404,
+                "Error",
+            )["code"]
+            == "NOT_FOUND"
+        )
+        assert (
+            check_arp(
+                await client.get(
+                    f"/v1/records/{rest_j['judgment_ref']}",
+                    headers={"Authorization": "Bearer " + agent_read_tok},
+                ),
+                404,
+                "Error",
+            )["code"]
+            == "NOT_FOUND"
+        )
+
+        # HTTP P2: GET /v1/records/{output_schema_ref} returns frozen schema definition!
+        tasks_page = check_arp(
+            await client.get(
+                "/v1/tasks",
+                headers={"Authorization": "Bearer " + agent_noread_tok},
+            ),
+            200,
+            "TaskPage",
+        )
+        assert len(tasks_page["items"]) >= 1
+        schema_ref = tasks_page["items"][0]["output_schema_ref"]
+        for tok in (staff_tok, agent_read_tok, agent_noread_tok):
+            schema_rec = check_arp(
+                await client.get(
+                    f"/v1/records/{schema_ref}",
+                    headers={"Authorization": "Bearer " + tok},
+                ),
+                200,
+                "RecordView",
+            )
+            assert schema_rec["kind"] == "schema"
+            assert schema_rec["ref"] == schema_ref
+            assert "structured_observation" in schema_rec["authorized_content"]
+        # Unoffered schema is still denied for AgentBearer without research:read.
+        assert (
+            check_arp(
+                await client.get(
+                    f"/v1/records/{unoffered_schema}",
+                    headers={"Authorization": "Bearer " + agent_noread_tok},
+                ),
+                403,
+                "Error",
+            )["code"]
+            == "SCOPE_DENIED"
+        )
+
+    # HTTP P2: Concurrent AgentBearer evidence reads MUST NOT hit FOR SHARE -> FOR UPDATE deadlock!
+    def _concurrent_agent_read(index: int) -> int:
+        async def _go() -> int:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api), base_url=ORIGIN
+            ) as c:
+                path = (
+                    "/v1/judgments"
+                    if index % 3 == 0
+                    else "/v1/knowledge"
+                    if index % 3 == 1
+                    else f"/v1/records/{schema_ref}"
+                )
+                r = await c.get(path, headers={"Authorization": "Bearer " + agent_read_tok})
+                return r.status_code
+
+        return asyncio.run(_go())
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(_concurrent_agent_read, range(18)))
+    assert statuses == [200] * 18

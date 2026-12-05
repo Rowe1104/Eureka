@@ -383,6 +383,7 @@ class JudgmentSpec:
     missing_conditions: tuple[str, ...]
     previous_judgment_ref: UUID | None = None
     visibility: Visibility = Visibility.PUBLIC
+    satisfied_reopen_conditions: tuple[str, ...] = ()
 
     def validate(self, analysis_meta: dict[str, Any] | None = None) -> None:
         if (
@@ -402,6 +403,7 @@ class JudgmentSpec:
         ):
             raise Rejected("schema_invalid")
         _clean_items(self.missing_conditions)
+        _clean_items(self.satisfied_reopen_conditions)
         if self.base_version == 0 and self.previous_judgment_ref is not None:
             raise Rejected("schema_invalid")
         if self.base_version >= 1 and self.previous_judgment_ref is None:
@@ -414,12 +416,9 @@ class JudgmentSpec:
             and self.independent_units < 1
         ):
             raise Rejected("independence_unmet")
-        if analysis_meta:
+        if analysis_meta is not None:
             mode = analysis_meta.get("mode")
-            if (
-                mode in ("recompute", "post_hoc")
-                and self.analysis_mode == AnalysisMode.PREREGISTERED
-            ):
+            if self.analysis_mode == AnalysisMode.PREREGISTERED and mode != "formal":
                 raise Rejected("invalid_analysis_mode")
             if mode == "recompute" and self.independent_units != 0:
                 raise Rejected("independence_unmet")
