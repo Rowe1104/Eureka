@@ -156,7 +156,9 @@ export default function Workbench() {
       if (typeof r.identity !== "string" || typeof r.project_id !== "string")
         throw Error("身份回执无效。");
       form.reset();
-      setScreen("timeline");
+      if (typeof r.landing !== "string" || !Object.hasOwn(screens, r.landing))
+        throw Error("工作台入口无效。");
+      setScreen(r.landing as Screen);
       setSession({ access, name: r.identity, project: r.project_id });
     } catch (e) {
       setError(e instanceof Error ? e.message : "连接失败。");

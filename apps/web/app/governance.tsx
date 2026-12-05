@@ -6,7 +6,7 @@ export default function Governance({ access }: { access: string }) {
   const [mode, setMode] = useState<"preview" | "review" | "publish">("preview");
   const [judgment, setJudgment] = useState("");
   const [projection, setProjection] = useState("");
-  const [key, setKey] = useState(() => crypto.randomUUID());
+  const [key, setKey] = useState<string>(() => crypto.randomUUID());
   const [result, setResult] = useState<Row | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -107,7 +107,7 @@ export default function Governance({ access }: { access: string }) {
                 <input
                   required
                   value={key}
-                  onChange={(e) => setKey(e.target.value as typeof key)}
+                  onChange={(e) => setKey(e.target.value)}
                 />
               </label>
               <label className="confirm">

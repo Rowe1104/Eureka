@@ -85,19 +85,44 @@ async def research_case(database: str, participant: Participant) -> WebCase:
     agent, _ = await p.join()
     PostgresDecisions(database).decide(next_command(ctx, 0))
     staff = secrets.token_urlsafe()
+    empty = secrets.token_urlsafe()
+    budget_scope = uuid4()
     with psycopg.connect(database) as db:
         private = _seed_artifact(db, ctx.project, p.host.member.policy, "restricted")
+        with db.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,currency,precision_digits,window_ref,
+                starts_at,ends_at,limit_units,spent,held,unknown_held)
+                VALUES (%s,%s,'resource',%s,%s,%s,0,%s,'-infinity','infinity',9007199254740993,7,6,2)""",
+                [
+                    (
+                        ctx.project,
+                        uuid4(),
+                        budget_scope,
+                        unit,
+                        "USD" if unit == "cost" else None,
+                        uuid4(),
+                    )
+                    for unit in ("actions", "seconds", "cost")
+                    for _ in range(8)
+                ],
+            )
     return compose_case(
         database,
         p.host,
-        (credential(ctx, staff, (Scope.OPERATIONS_READ, Scope.RESEARCH_READ)),),
-        {"participant": agent, "operator": staff},
-        {"restricted": str(private)},
+        (
+            credential(
+                ctx, staff, (Scope.OPERATIONS_READ, Scope.RESEARCH_READ), frozenset({budget_scope})
+            ),
+            credential(ctx, empty, (Scope.OPERATIONS_READ,), frozenset()),
+        ),
+        {"participant": agent, "operator": staff, "scoped-operator": empty},
+        {"restricted": str(private), "grant": str(ctx.grant)},
     )
 
 
 @pytest.mark.anyio
-async def test_research_workspace(research_case: WebCase) -> None:
+async def test_research_workspace(research_case: WebCase, database: str) -> None:
     case = research_case
     await case.call("unknown", "entry", 401)
     assert (await case.call("operator", "entry"))["identity"] == "operator"
@@ -115,7 +140,18 @@ async def test_research_workspace(research_case: WebCase) -> None:
     ]
     assert (await case.call("operator", "operations"))["ready_count"] > 0
     assert (await case.call("operator", "diagnostics"))["items"]
-    assert (await case.call("operator", "budget"))["accounts"]
+    first = await case.call("operator", "budget")
+    tail = await case.call("operator", "budget", cursor=first["next_cursor"])
+    assert first["snapshot_ref"] == tail["snapshot_ref"]
+    accounts = first["accounts"] + tail["accounts"]
+    assert len({a["account_ref"] for a in accounts}) == 24
+    assert {a["unit_ref"] for a in accounts} == {"actions", "seconds", "cost"}
+    assert {(a["limit"], a["spent"], a["held"], a["unknown_held"]) for a in accounts} == {
+        ("9007199254740993", 7, 6, 2)
+    }
+    assert (await case.call("scoped-operator", "entry"))["landing"] == "operations"
+    assert (await case.call("scoped-operator", "budget"))["accounts"] == []
+    await case.call("scoped-operator", "budget", 400, cursor=first["next_cursor"])
     task = (await case.call("participant", "tasks"))["items"][0]
     detail = await case.call("participant", "task", ref=task["task_id"])
     assert (detail["task_id"], detail["question"], detail["row_version"]) == (
@@ -124,6 +160,10 @@ async def test_research_workspace(research_case: WebCase) -> None:
         task["row_version"],
     )
     await case.call("operator", "entry", 400, project_id=str(uuid4()))
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (case.refs["grant"],))
+    await case.call("operator", "entry", 403)
+    await case.call("operator", "budget", 403, cursor=first["next_cursor"])
 
 
 @pytest.fixture

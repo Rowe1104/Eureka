@@ -16,7 +16,6 @@ export function Fields({ row }: { row: Row }) {
 }
 
 const columns = {
-  evidence: ["source_ref", "kind", "target_ref", "summary", "retracted_at"],
   budget: [
     "unit_ref",
     "limit",
@@ -27,16 +26,69 @@ const columns = {
     "account_ref",
     "scope_ref",
   ],
-  coverage: [
-    "subject_config",
-    "subject_version",
-    "task_family",
-    "window_key",
-    "status",
-    "observations",
-  ],
   diagnostics: ["kind", "task_ref", "recorded_at", "detail"],
 };
+function Coverage({ rows }: { rows: Row[] }) {
+  const groups = new Map<string, { title: string; cells: Map<string, Row> }>();
+  const windows = new Set<string>();
+  for (const row of rows) {
+    const dimensions = [
+      row.goal_id,
+      row.subject_config,
+      row.subject_version,
+      row.task_family,
+    ];
+    const key = JSON.stringify(dimensions),
+      window = display(row.window_key);
+    const group = groups.get(key) ?? {
+      title: dimensions.map(display).join(" · "),
+      cells: new Map<string, Row>(),
+    };
+    group.cells.set(window, row);
+    groups.set(key, group);
+    windows.add(window);
+  }
+  return (
+    <div className="scroll">
+      <table>
+        <caption>本页授权窗口</caption>
+        <thead>
+          <tr>
+            <th scope="col">目标 · 配置 · 版本 · 任务族</th>
+            {Array.from(windows, (w) => (
+              <th key={w} scope="col">
+                {w}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {Array.from(groups, ([key, group]) => (
+            <tr key={key}>
+              <th scope="row">{group.title}</th>
+              {Array.from(windows, (w) => {
+                const cell = group.cells.get(w);
+                return (
+                  <td key={w}>
+                    {cell ? (
+                      <>
+                        <strong>{display(cell.status)}</strong>
+                        <br />
+                        观测 {display(cell.observations)}
+                      </>
+                    ) : (
+                      "本页无记录"
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 function Grid({ rows, keys }: { rows: Row[]; keys: string[] }) {
   return (
     <div className="scroll">
@@ -171,7 +223,8 @@ export function View({
       </>
     );
   }
-  if (screen === "coverage" || screen === "diagnostics" || screen === "budget")
+  if (screen === "coverage") return <Coverage rows={rows} />;
+  if (screen === "diagnostics" || screen === "budget")
     return <Grid keys={columns[screen]} rows={rows} />;
   return null;
 }

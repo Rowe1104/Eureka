@@ -22,4 +22,17 @@
 
 ## 验证
 
-`pytest -q tests/integration/test_web_workspace.py` 在独立真实 PostgreSQL 数据库和 S3 上验证参与者、运营、独立审查、已登记人工批准及非人服务身份，覆盖越权拒绝、受限版本、真实任务与发布幂等。Web 使用锁定的 Node 24.23.0、npm 11.21.3 执行格式、lint、严格类型、构建及双模式 HTTP 检查。浏览器实测记录随 PR 补充。真实外部模型、生产身份核验、公开发布及灾备演练未运行。
+2026-12-05 在私有环境使用真实 PostgreSQL 16、SeaweedFS S3、Python 3.12、Next 生产构建及 Orca 内嵌浏览器操作。研究与治理各使用独立的临时 E-SIM 项目。下表只列复核结果，受限记录、浏览器访问码与 ARP 令牌均留在私有环境。
+
+| 身份 | 实际操作与结果 | 私有截图和页面树编号 |
+| --- | --- | --- |
+| participant | 登录后时间线 5 条；展开证据等价表 10 行，点击来源可读。直接输入受限引用得到 NOT_FOUND。同一项目覆盖页有 2 个窗口单元格；我的任务有 1 条，可打开详情。预算、运行看板均拒绝并显示 SCOPE_DENIED。 | 01–08 |
+| operator | 时间线 7 条，可读取同一受限引用。诊断显示 5 行，运行看板显示 READY 1、待验 0，事件水位 task-events:0/3 并提示滞后。 | 09–12 |
+| operator | 预算首屏 20 行，下一页 4 行，快照 ID 相同。actions、seconds、cost 逐账户显示；大整数额度 9007199254740993、已花 7、占用 6、其中 UNKNOWN 2 与定向测试相符。 | 13–14 |
+| scoped-operator | 仅有运营权限，从登录直达运行看板。进入预算显示当前授权范围内无记录。 | 15 |
+| reviewer | 核对公开投影，签署特定摘要的批准审查得到审查引用。再以相同审查人批准发布，得到 INDEPENDENCE_UNMET。 | 16–18 |
+| service、approver | 使用同一审查引用与投影摘要。未登记为人类的服务主体得到 SCOPE_DENIED；另一个登记为人工批准者的合成身份得到发布回执，以同键原内容再次提交得到同一发布引用。 | 19–21 |
+
+本地定向检查 PASS：`pytest -q tests/integration/test_web_workspace.py tests/integration/test_research_reads.py` 4 项，含撤权后入口和预算续页拒绝。Ruff、mypy、Web 的 `format:check`、`lint`、`typecheck`、`build`、`test` 通过。开发及生产入口测试包含同源与凭据拒绝。三阶段 Compose 仅由 GitHub Actions 运行，最终候选结果和云审回执见 PR。
+
+复验浏览器时在私有集成测试环境按已有规范配置 PostgreSQL 与 S3，从仓库根目录运行 `python tools/serve_web_fixture.py research --port 8250`，也可将 `research` 换为 `governance`。命令创建独立测试库并使用上述相同夹具；终端仅显示私有临时输入文件路径。按其中具名身份在浏览器输入个人访问码，按 `refs` 选择测试记录。退出夹具时清理临时输入和测试数据库。真实外部模型、真人身份核验、公众可访问的发布、生产部署及 DEV-027 恢复演练未运行。

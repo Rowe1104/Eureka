@@ -42,6 +42,22 @@ async function checkWebEntry(t, mode) {
   const home = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<h1>Eureka<\/h1>/);
+  for (const [source, credential, status] of [
+    [origin.replace("http:", "https:"), "Bearer test-only", 403],
+    [origin, "", 401],
+  ]) {
+    const denied = await fetch(`${origin}/workspace`, {
+      method: "POST",
+      headers: {
+        Origin: source,
+        Authorization: credential,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ view: "entry" }),
+    });
+    assert.equal(denied.status, status);
+    assert.match(denied.headers.get("cache-control"), /no-store/);
+  }
   const missing = await fetch(`${origin}/missing`, {
     signal: AbortSignal.timeout(5000),
   });

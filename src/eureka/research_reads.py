@@ -25,6 +25,29 @@ _BUDGET_TTL = timedelta(minutes=5)
 class ResearchReads(OfflineEvidence):
     """Same trusted enrollment/staff boundary as the per-record evidence adapter."""
 
+    @_retry_contention
+    def browser_entry(self, bearer: str) -> Fields:
+        """Check the current grant before disclosing the project or choosing a landing page."""
+        with self._transaction(self.project, None) as db:
+            role, ctx, scopes, _, _ = self._authenticate(
+                db, Call("entry", "", "", bearer, "", {}, {})
+            )
+            if role == "executor":
+                raise Rejected("scope_denied")
+            if Scope.RESEARCH_READ in scopes:
+                landing = "timeline"
+            elif role == "agent" and "tasks:read" in scopes:
+                landing = "tasks"
+            elif role == "staff" and Scope.OPERATIONS_READ in scopes:
+                landing = "operations"
+            elif role == "staff" and scopes.intersection(
+                {Scope.PUBLICATION_REVIEW, Scope.PUBLICATION_APPROVE}
+            ):
+                landing = "governance"
+            else:
+                raise Rejected("scope_denied")
+            return dict(project_id=str(ctx.project), landing=landing)
+
     def query(
         self, view: ResearchView, project: UUID, bearer: str, *, limit: int = 20, cursor: str = ""
     ) -> Fields:

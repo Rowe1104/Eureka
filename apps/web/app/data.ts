@@ -133,7 +133,11 @@ export function rowsFor(screen: Screen, result: Row): Row[] {
         "ready_count",
         "oldest_ready_seconds",
         "pending_validation_count",
-      ].every((k) => typeof result[k] === "number")
+      ].every(
+        (k) =>
+          typeof result[k] === "number" ||
+          (typeof result[k] === "string" && /^\d+$/.test(result[k])),
+      )
     )
       throw Error("运行投影不完整。");
     return [result];

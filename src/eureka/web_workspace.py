@@ -54,6 +54,17 @@ class Screen(BaseModel):
     key: UUID | None = None
 
 
+def _browser_numbers(value: object) -> object:
+    # Preserve PostgreSQL bigint quantities exactly through JavaScript's JSON parser.
+    if isinstance(value, int) and abs(value) > 2**53 - 1:
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _browser_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_browser_numbers(v) for v in value]
+    return value
+
+
 def create_workspace(
     reads: ResearchReads,
     arp: OfflineARP,
@@ -77,7 +88,7 @@ def create_workspace(
     def render(screen: Screen, identity: BrowserIdentity) -> Fields:
         view, token = screen.view, identity.bearer
         if view == "entry":
-            return dict(identity=identity.name, project_id=str(project))
+            return dict(identity=identity.name, **reads.browser_entry(token))
         if view in ("timeline", "evidence", "coverage", "diagnostics"):
             return reads.query(view, project, token, cursor=screen.cursor)
         query = {"cursor": screen.cursor} if screen.cursor else {}
@@ -118,7 +129,7 @@ def create_workspace(
                 raise Rejected("invalid_credential")
             screen = Screen.model_validate(decode(await bounded(request, 16384)))
             result = await run_in_threadpool(render, screen, identity)
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            return JSONResponse(_browser_numbers(result), headers={"Cache-Control": "no-store"})
         except ValidationError:
             return error(Rejected("bad_request"))
         except Rejected as exc:

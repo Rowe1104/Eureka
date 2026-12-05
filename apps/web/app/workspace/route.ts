@@ -9,7 +9,10 @@ const failure = (status: number, code: string) =>
 
 export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
-  if (!origin || URL.parse(origin)?.host !== request.headers.get("host")) {
+  if (
+    origin !==
+    request.nextUrl.protocol + "//" + request.headers.get("host")
+  ) {
     return failure(403, "SCOPE_DENIED");
   }
   const access = request.headers.get("authorization");
