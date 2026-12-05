@@ -31,6 +31,7 @@ from eureka.dare.postgres import (
     _request,
 )
 from eureka.dare.postgres_workflow import _lock_head
+from eureka.executor_limits import InputLimits
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,7 @@ def material_policy(db: Connection, ctx: CommandContext, task: UUID) -> Material
 
 
 def authorized_manifest(
-    db: Connection, ctx: CommandContext, task: UUID
+    db: Connection, ctx: CommandContext, task: UUID, limits: InputLimits | None
 ) -> list[tuple[int, UUID, str, UUID]]:
     policy = material_policy(db, ctx, task)
     rows = db.execute(
@@ -78,16 +79,22 @@ def authorized_manifest(
         (ctx.grant, ctx.consent_version, ctx.project, task),
     ).fetchall()
     manifest = []
+    total_bytes = 0
     for position, artifact, sha256, schema, length, visibility, selected in rows:
         _allow_input(policy.mode, visibility, selected)
         if length > 4096:
             raise Rejected("context_too_large")
+        total_bytes += length
         manifest.append((position, artifact, sha256, schema))
+    if limits and (len(manifest) > limits.items or total_bytes > limits.utf8_bytes):
+        raise Rejected("context_too_large")
     return manifest
 
 
-def issue_context(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> None:
-    manifest = authorized_manifest(db, ctx, claim.task)
+def issue_context(
+    db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt, limits: InputLimits | None
+) -> None:
+    manifest = authorized_manifest(db, ctx, claim.task, limits)
     db.execute(
         "INSERT INTO issued_context VALUES (%s,%s,%s,%s,%s)",
         (ctx.project, attempt.run, _digest(manifest), ctx.expected_version, claim.policy),

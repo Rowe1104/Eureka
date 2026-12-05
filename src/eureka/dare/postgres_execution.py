@@ -126,7 +126,7 @@ class PostgresExecution(PostgresLeaseRecovery):
             if used >= limit:
                 raise Rejected("grant_limit")
             attempt = Attempt(uuid4(), uuid4(), generation + 1)
-            deadline = _admit_attempt(db, ctx, claim, attempt)
+            deadline, limits = _admit_attempt(db, ctx, claim, attempt)
             _authorize(db, ctx, grant, "tasks:work")
             now = _clock(db)
             expires = min(deadline, grant.expires_at)
@@ -154,7 +154,7 @@ class PostgresExecution(PostgresLeaseRecovery):
                    VALUES (%s,%s,%s,%s,%s,%s,'allocated')""",
                 (*key, attempt.run, attempt.generation, attempt.lease, claim.permit),
             )
-            issue_context(db, ctx, claim, attempt)
+            issue_context(db, ctx, claim, attempt, limits)
             reserve_claim(db, ctx, claim, cost_cap, attempt.run)
             _authorize(db, ctx, grant, "tasks:work")
             if min(permit_expires, expires) <= _clock(db):

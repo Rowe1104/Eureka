@@ -12,6 +12,7 @@ from eureka.dare.postgres import _clock
 from eureka.dare.postgres_budget import reservation_plan
 from eureka.dare.postgres_materials import authorized_manifest
 from eureka.dare.postgres_workflow import _dependency_reason
+from eureka.executor_limits import InputLimits, input_limits
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,11 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
         elif not (
             online
             and (not controlled_only or kind == "controlled_program")
-            and (set(required) | ({"isolated_validation"} if controlled_only else set()))
+            and (
+                set(required)
+                | ({"isolated_validation"} if controlled_only else set())
+                | ({"project_model_offline"} if kind == "project_model_offline" else set())
+            )
             <= set(verified) & set(authorized) & set(permitted)
             and conditions_match(keep, conditions, independent=False)
             and conditions_match(independent, conditions, independent=True)
@@ -149,7 +154,7 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
             reason = "policy_blocked"
         else:
             try:
-                authorized_manifest(db, ctx, task)
+                authorized_manifest(db, ctx, task, input_limits(kind))
                 reservation_plan(db, ctx, task, policy, cap, lock=False)
             except Rejected as exc:
                 match str(exc):
@@ -165,7 +170,9 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
     return Match(TaskOffer(task, task_policy, version, view), kind, attestation, permit)
 
 
-def admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
+def admit_attempt(
+    db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt
+) -> tuple[datetime, InputLimits | None]:
     match = task_match(db, ctx, claim.task, claim.policy)
     if match is None:
         raise Rejected("claim_prerequisites_unavailable")
@@ -178,4 +185,5 @@ def admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: At
         "INSERT INTO run_executor VALUES (%s,%s,%s,%s)",
         (ctx.project, attempt.run, match.kind, match.attestation),
     )
-    return resources.as_of + timedelta(seconds=resources.max_runtime_seconds)
+    deadline = resources.as_of + timedelta(seconds=resources.max_runtime_seconds)
+    return deadline, input_limits(match.kind)

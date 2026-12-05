@@ -36,7 +36,14 @@ OBSERVATION = b'{"count":2}'
 
 
 def add_input(
-    database: str, admin: S3Client, ctx: CommandContext, claim: Claim, visibility: str, data: bytes
+    database: str,
+    admin: S3Client,
+    ctx: CommandContext,
+    claim: Claim,
+    visibility: str,
+    data: bytes,
+    *,
+    position: int = 0,
 ) -> UUID:
     ref = uuid4()
     bucket = HIDDEN if visibility == "hidden" else MATERIALS
@@ -60,7 +67,9 @@ def add_input(
                 claim.policy,
             ),
         )
-        db.execute("INSERT INTO task_input VALUES (%s,%s,0,%s)", (ctx.project, claim.task, ref))
+        db.execute(
+            "INSERT INTO task_input VALUES (%s,%s,%s,%s)", (ctx.project, claim.task, position, ref)
+        )
     return ref
 
 
