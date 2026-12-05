@@ -15,7 +15,22 @@ from eureka.dare.domain.authority import (
 )
 from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
 from eureka.dare.domain.materials import IssuedContext, Upload
+from eureka.dare.domain.research import Goal, Proposal, ProposalReceipt, TaskOrigin
 from eureka.dare.domain.workflow import Revision, WorkflowState
+
+
+class ResearchTransactions(Protocol):
+    def proposal_receipt(self, ctx: CommandContext, event: UUID) -> ProposalReceipt: ...
+    def create_goal(self, ctx: CommandContext, goal: Goal) -> UUID: ...
+    def due_windows(
+        self, ctx: CommandContext, goal: UUID, source_event: UUID
+    ) -> tuple[tuple[str, str], ...]: ...
+    def mark_window_due(
+        self, ctx: CommandContext, goal: UUID, subject_config: str, window: str, source_event: UUID
+    ) -> UUID: ...
+    def record_proposal(
+        self, ctx: CommandContext, goal: UUID, proposal: Proposal, origin: TaskOrigin | None = None
+    ) -> UUID: ...
 
 
 class BudgetTransactions(Protocol):

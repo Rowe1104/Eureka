@@ -171,7 +171,10 @@ def _grants(db: Connection, ctx: CommandContext, target: UUID | None = None) -> 
 
 
 def _authorize(
-    db: Connection, ctx: CommandContext, grant: Grant, scope: Scope | Literal["tasks:work"]
+    db: Connection,
+    ctx: CommandContext,
+    grant: Grant,
+    scope: Scope | Literal["tasks:work", "proposals:write"],
 ) -> None:
     if (
         grant.actor_id != ctx.actor
