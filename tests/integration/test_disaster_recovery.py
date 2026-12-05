@@ -97,7 +97,7 @@ def destination(admin: str) -> Iterator[str]:
                 db.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
-def publication(source: str) -> tuple[CommandContext, CommandContext, UUID]:
+def publication_review(source: str) -> tuple[CommandContext, CommandContext, UUID, Call]:
     with psycopg.connect(source) as db:
         project, author, primary = db.execute(
             "SELECT project_id,actor_id,grant_id FROM audit WHERE operation='create_project'"
@@ -142,28 +142,32 @@ def publication(source: str) -> tuple[CommandContext, CommandContext, UUID]:
     review = service.record_review(
         next_command(reviewer, 0), judgment, projection, "approve", "verified evidence"
     )
+    call = Call(
+        "publishReviewedJudgment",
+        "",
+        uuid4().hex,
+        "fixture-publisher",
+        "",
+        dict(
+            judgment_ref=str(judgment),
+            independent_review_ref=review["review_ref"],
+            public_projection_ref=projection,
+            reason="reviewed exact version",
+        ),
+        {},
+    )
+    return ctx, publisher, UUID(review["review_ref"]), call
+
+
+def publish(source: str, publisher: CommandContext, ref: UUID, call: Call) -> None:
     host = Governance(
-        source, project, "a" * 32, (credential(publisher, "fixture-publisher", tuple(Scope)),)
+        source,
+        publisher.project,
+        "a" * 32,
+        (credential(publisher, "fixture-publisher", tuple(Scope)),),
     )
-    released = host.dispatch(
-        Call(
-            "publishReviewedJudgment",
-            "",
-            uuid4().hex,
-            "fixture-publisher",
-            "",
-            dict(
-                judgment_ref=str(judgment),
-                independent_review_ref=review["review_ref"],
-                public_projection_ref=projection,
-                reason="reviewed exact version",
-            ),
-            {},
-        )
-    )
-    ref = UUID(released["publication_ref"])
-    assert service.released_projection(publisher, ref)
-    return ctx, publisher, ref
+    assert host.dispatch(call)["publication_ref"] == str(ref)
+    assert PostgresPublications(source).released_projection(publisher, ref)
 
 
 def reopen(
@@ -172,17 +176,19 @@ def reopen(
     reviewer: CommandContext,
     generation: int,
     ledger: IndependentLedger,
-) -> None:
+) -> UUID:
     ops = GlobalOperations(source)
     review = replace(next_command(reviewer, generation), global_generation=generation)
     apply = replace(next_command(operator, generation), global_generation=generation)
     approval = ops.approve_resume(review, "isolated risk checks complete", ledger)
     with pytest.raises(Rejected):
         ops.resume_all(replace(review, command_id=uuid4()), approval, ledger)
-    ops.resume_all(apply, approval, ledger)
+    return ops.resume_all(apply, approval, ledger)
 
 
+@pytest.mark.parametrize("late_publication", [False, True])
 def test_old_pair_keeps_denials(
+    late_publication: bool,
     database: str,
     objects: tuple[S3Client, S3Client],
     tmp_path: Path,
@@ -201,7 +207,9 @@ def test_old_pair_keeps_denials(
         return version, hashlib.sha256(data).hexdigest(), len(data)
 
     run_confirmation(database, "reclaim", monkeypatch, material_object=seed)
-    ctx, publisher, ref = publication(database)
+    ctx, publisher, ref, call = publication_review(database)
+    if not late_publication:
+        publish(database, publisher, ref, call)
     work, claim = stage_ready(database, create(database).ctx)
     with psycopg.connect(database) as db:
         plan(db, work, claim)
@@ -261,7 +269,9 @@ def test_old_pair_keeps_denials(
         pair.backup(database, original, ledger)
         with pytest.raises(psycopg.OperationalError):
             reopen(database, operator, reviewer, 1, bad)
-        reopen(database, operator, reviewer, 1, ledger)
+        resume_event = reopen(database, operator, reviewer, 1, ledger)
+        if late_publication:
+            publish(database, replace(publisher, global_generation=2), ref, call)
         current = replace(ctx, global_generation=2)
         assert ops.current_policy(replace(victim, global_generation=2))
         later = Consent(
@@ -282,7 +292,7 @@ def test_old_pair_keeps_denials(
             next_command(replace(operator, global_generation=2), 0),
             replace(late_auth, expires_at=late_auth.expires_at - timedelta(days=1)),
         )
-        ops.stop_all(next_command(late_operator, 2), ledger)
+        ops.stop_all(replace(next_command(late_operator, 2), causation_id=resume_event), ledger)
         drain(EventWorker(database))
         with psycopg.connect(database) as db:
             victim_event = db.execute(
@@ -387,10 +397,9 @@ def test_old_pair_keeps_denials(
             assert db.execute(
                 "SELECT pgp_sym_decrypt(pgp_sym_encrypt('restored','fixture'),'fixture')"
             ).fetchone() == ("restored",)
-            assert (
-                db.execute("SELECT encrypted FROM arp_receipt").fetchall() == original_receipt
-                and original_receipt
-            )
+            assert db.execute(
+                "SELECT encrypted FROM arp_receipt"
+            ).fetchall() == original_receipt and (late_publication or original_receipt)
             epoch = db.execute("SELECT epoch FROM recovery_control").fetchall()[0][0]
             assert db.execute("SELECT target FROM absent_denial").fetchall() == [(later.id,)]
         with pytest.raises(Rejected, match="recovered_denial"):
@@ -425,6 +434,13 @@ def test_old_pair_keeps_denials(
                 ).fetchall()
                 == original_consumers
             )
+            assert db.execute(
+                """SELECT array_agg(e.aggregate_version ORDER BY e.aggregate_version),
+                bool_and(o.delivered_at IS NOT NULL AND o.terminal_reason IS NULL)
+                FROM domain_event e JOIN outbox o ON o.event_id=e.id AND o.destination='domain'
+                WHERE e.aggregate_type='publication' AND e.aggregate_id=%s""",
+                (ref,),
+            ).fetchone() == ([1, 2, 3], True)
             assert db.execute("""SELECT array_agg(e.aggregate_version ORDER BY e.aggregate_version),
                   bool_and(o.delivered_at IS NOT NULL AND o.terminal_reason IS NULL)
                   FROM domain_event e JOIN outbox o ON o.event_id=e.id AND o.destination='domain'

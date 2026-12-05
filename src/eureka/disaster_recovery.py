@@ -45,14 +45,23 @@ def restrictions(db: Connection) -> str:
 
 # Keep original identities, bytes and timestamps for restrictions confirmed after the snapshot.
 # Approval records remain evidence; applying a historical resume never opens the recovered gate.
+# The event worker requires each aggregate predecessor. Causation may refer to another stream.
+_CONTROL_EVENTS = """WITH RECURSIVE needed(id) AS (
+    (SELECT id FROM domain_event WHERE event_type IN ('GlobalGate.Changed','Project.Paused',
+        'Project.Resumed','Authorization.Revoked','Publication.Withdrawn')
+     UNION SELECT causation_id FROM deny_pending WHERE causation_id IS NOT NULL
+     UNION SELECT causation_id FROM publication_withdrawal WHERE causation_id IS NOT NULL)
+    UNION SELECT p.id FROM needed n JOIN domain_event e ON e.id=n.id JOIN domain_event p
+      ON p.id=e.causation_id OR ((p.project_id,p.aggregate_type,p.aggregate_id)=
+        (e.project_id,e.aggregate_type,e.aggregate_id) AND p.aggregate_version=e.aggregate_version-1)
+) SELECT id FROM needed"""
 _CONTROL_TABLES = {
-    "domain_event": "event_type IN ('GlobalGate.Changed','Project.Paused','Project.Resumed','Authorization.Revoked','Publication.Withdrawn')",
+    "domain_event": f"id IN ({_CONTROL_EVENTS})",
     "resume_approval": "true",
     "deny_confirmation": "true",
     "publication_confirmation": "true",
     "audit": "operation IN ('deny_pending','deny_confirmed','resume_all','resume_project')",
-    "outbox": "destination='domain' AND event_id IN (SELECT id FROM domain_event WHERE "
-    "event_type IN ('GlobalGate.Changed','Project.Paused','Project.Resumed','Authorization.Revoked','Publication.Withdrawn'))",
+    "outbox": f"destination='domain' AND event_id IN ({_CONTROL_EVENTS})",
 }
 
 
@@ -114,25 +123,21 @@ def restore_control_identities(db: Connection, records: object, at: str) -> None
         )
 
 
-def import_controls(db: Connection, records: object) -> None:
+def import_controls(db: Connection, records: object, *, events: bool) -> None:
     if not isinstance(records, dict) or records.keys() != _CONTROL_TABLES.keys():
         raise Rejected("incident_mismatch")
     absent = {str(row[0]) for row in db.execute("SELECT id FROM absent_denial")}
     projects = {str(row[0]) for row in db.execute("SELECT id FROM project")}
-    omitted = {
-        row["event_id"]
-        for row in records["audit"]
-        if row["command_id"] in absent and row["event_id"]
-    }
     for table in _CONTROL_TABLES:
+        if (table == "domain_event") != events:
+            continue
         rows = [
             row
             for row in records[table]
             if row["project_id"] in projects
             and row.get("command_id") not in absent
             and row.get("deny_id") not in absent
-            and row.get("id") not in absent | omitted
-            and row.get("event_id") not in omitted
+            and (table != "publication_confirmation" or row["id"] not in absent)
         ]
         if table == "outbox":
             rows = [
@@ -364,9 +369,10 @@ def recover(
             )
         )
         restore_control_identities(db, seal["identities"], str(seal["at"]))
+        import_controls(db, seal["controls"], events=True)
         for entry in history.entries[count:]:
             reapply(db, entry)
-        import_controls(db, seal["controls"])
+        import_controls(db, seal["controls"], events=False)
         project_generations = seal["project_generations"]
         if not isinstance(project_generations, dict):
             raise Rejected("incident_mismatch")
