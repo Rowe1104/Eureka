@@ -322,9 +322,9 @@ def original(
     db: Connection, ctx: CommandContext, subject: UUID, key: str, fingerprint: bytes, secret: str
 ) -> Fields | None:
     row = db.execute(
-        """SELECT fingerprint,pgp_sym_decrypt(encrypted,%s),expires_at FROM arp_receipt
+        """SELECT fingerprint,CASE WHEN fingerprint=%s THEN pgp_sym_decrypt(encrypted,%s) END,expires_at FROM arp_receipt
         WHERE project_id=%s AND subject=%s AND key=%s""",
-        (secret, ctx.project, subject, key),
+        (fingerprint, secret, ctx.project, subject, key),
     ).fetchone()
     if not row:
         return None

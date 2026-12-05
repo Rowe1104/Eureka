@@ -63,25 +63,23 @@ def upgrade() -> None:
         CREATE INDEX publication_review_subject ON publication_review(project_id,judgment_id);
 
         CREATE VIEW publication_blocked WITH (security_invoker=true) AS
-        WITH RECURSIVE roots AS (
+        WITH RECURSIVE sources(project_id,consumer,source) AS (
+          SELECT project_id,from_version_id,to_version_id FROM provenance_edge
+            WHERE kind NOT IN ('supersedes','reopens')
+          UNION ALL SELECT j.project_id,c.version_ref,j.id FROM evidence_judgment j JOIN claim_revision c
+            ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+        ), roots(project_id,id) AS (
           SELECT r.project_id,r.judgment_id FROM publication_withdrawal w
             JOIN publication_review r ON (r.project_id,r.id)=(w.project_id,w.review_id)
           UNION SELECT p.project_id,p.judgment_id FROM publication_release p
             JOIN publication_release replacement ON (replacement.project_id,replacement.replaces)=(p.project_id,p.id)
-          UNION SELECT r.project_id,r.judgment_id FROM publication_review r JOIN evidence_judgment j
-            ON (j.project_id,j.id)=(r.project_id,r.judgment_id) JOIN frozen_snapshot f
-            ON (f.project_id,f.id)=(j.project_id,j.snapshot_ref) JOIN confirmation_withdrawal w
+          UNION SELECT f.project_id,f.id FROM frozen_snapshot f JOIN confirmation_withdrawal w
             ON (w.project_id,w.protocol_id)=(f.project_id,f.protocol_id)
-        ), seeds AS (
-          SELECT * FROM roots UNION
-          SELECT j.project_id,c.version_ref FROM roots r JOIN evidence_judgment j
-            ON (r.project_id,r.judgment_id)=(j.project_id,j.id) JOIN claim_revision c
-            ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+          UNION SELECT project_id,revision_id FROM knowledge_retraction
         ), impacted(project_id,id) AS (
-          SELECT * FROM seeds UNION
-          SELECT p.project_id,p.from_version_id FROM provenance_edge p JOIN impacted i
-          ON (p.project_id,p.to_version_id)=(i.project_id,i.id)
-          WHERE p.kind NOT IN ('supersedes','reopens')
+          SELECT * FROM roots UNION
+          SELECT s.project_id,s.consumer FROM sources s JOIN impacted i
+            ON (s.project_id,s.source)=(i.project_id,i.id)
         ) SELECT project_id,id FROM impacted;
         DO $$ DECLARE previous text; description text; BEGIN
           SELECT pg_get_expr(conbin,conrelid),obj_description(oid,'pg_constraint') INTO STRICT previous,description FROM pg_constraint

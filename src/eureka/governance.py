@@ -1,5 +1,6 @@
 """Private staff entrance. Only the two approved ARP operations can be mounted on HTTP."""
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -11,7 +12,7 @@ from psycopg import Connection
 from eureka.arp_evidence import OfflineEvidence
 from eureka.dare.application import DenyLedger
 from eureka.dare.arp import Call
-from eureka.dare.arp_access import Fields, digest, identifier
+from eureka.dare.arp_access import Fields, digest, identifier, original, record
 from eureka.dare.domain.authority import DenyFact, Rejected, Scope
 from eureka.dare.postgres import _clock, _global, _project, _retry_contention
 from eureka.dare.postgres_methods import PostgresMethods
@@ -65,16 +66,22 @@ class Governance(OfflineEvidence):
             # server-bound principal, never the bearer or possibly restricted request text.
             cred = self._staff.get(digest(call.bearer))
             if cred:
+                exc.correlation_id = uuid4()
                 with self._transaction(self.project, cred.ctx.actor) as db:
                     db.execute(
                         """INSERT INTO governance_refusal(project_id,actor_id,grant_id,command_id,
                          operation,reason_code,correlation_id) SELECT project_id,actor_id,id,%s,%s,%s,%s
                          FROM grant_record WHERE project_id=%s AND actor_id=%s AND id=%s""",
                         (
-                            uuid5(cred.ctx.actor, call.key),
+                            uuid5(
+                                self.project
+                                if call.op in GOVERNANCE_OPERATIONS
+                                else cred.ctx.actor,
+                                call.key,
+                            ),
                             call.op,
                             str(exc),
-                            uuid4(),
+                            exc.correlation_id,
                             self.project,
                             cred.ctx.actor,
                             cred.ctx.grant,
@@ -99,11 +106,26 @@ class Governance(OfflineEvidence):
             _global(db)
             _project(db, self.project, exclusive=True)
             _, ctx, scopes, expires, _ = self._authenticate(db, call)
-            ctx = replace(ctx, command_id=uuid5(ctx.actor, call.key))
+            transport_write = call.op in GOVERNANCE_OPERATIONS
+            if not transport_write:
+                ctx = replace(ctx, command_id=uuid5(ctx.actor, call.key))
             if _SCOPES[call.op] not in scopes:
                 raise Rejected("scope_denied")
             if not call.key and call.op not in ("previewPublication", "readPublication"):
                 raise Rejected("bad_request")
+            fingerprint = digest(
+                json.dumps(
+                    [str(ctx.project), str(ctx.grant), call.op, call.body],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+            prior = (
+                original(db, ctx, ctx.actor, call.key, fingerprint, self._key)
+                if transport_write
+                else None
+            )
             body = call.body
             commands = _Publications(db)
             result: Fields | DenyFact
@@ -157,6 +179,9 @@ class Governance(OfflineEvidence):
                         ctx, identifier(body["strategy_ref"]), body["reason"]
                     )
                     result = dict(event_ref=str(event))
+            if transport_write and prior is None:
+                assert isinstance(result, dict)
+                record(db, ctx, ctx.actor, call.key, fingerprint, self._key, result, None)
             if expires <= _clock(db):
                 raise Rejected("revoked")
             return result

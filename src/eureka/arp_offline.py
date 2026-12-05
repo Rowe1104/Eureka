@@ -111,7 +111,7 @@ def error(exc: Rejected) -> JSONResponse:
             "code": code,
             "message": code.replace("_", " ").lower(),
             "retryable": status in (429, 503),
-            "correlation_id": str(uuid4()),
+            "correlation_id": str(exc.correlation_id or uuid4()),
         },
         status_code=status,
         headers={"Cache-Control": "no-store"},

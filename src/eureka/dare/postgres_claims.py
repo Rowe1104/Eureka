@@ -48,6 +48,7 @@ from eureka.dare.postgres import (
     _digest,
     _event,
     _one,
+    _replay,
     _request,
     _retry_contention,
 )
@@ -1747,6 +1748,8 @@ class PostgresClaims(PostgresAuthority):
         ):
             if prior := _claim_replay(db, ctx, request, grant):
                 return _load_judgment(db, ctx.project, prior[0])
+            # Another staff operation can consume the same transport key between preflight and commit.
+            _replay(db, ctx, request, grant)
             head = _one(
                 db.execute(
                     """SELECT current_rev,current_state,current_judgment_version,
@@ -2588,8 +2591,11 @@ class PostgresClaims(PostgresAuthority):
             head = db.execute(
                 """SELECT goal_id,family_ref,first_seen_at,current_rev,current_state,
                 current_judgment_version,visibility FROM claim_head
-                WHERE project_id=%s AND id=%s""",
-                (ctx.project, lead_id),
+                WHERE project_id=%s AND id=%s AND (%s OR NOT EXISTS (
+                  SELECT FROM claim_revision c JOIN publication_blocked b
+                  ON (b.project_id,b.id)=(c.project_id,c.version_ref) WHERE
+                  (c.project_id,c.lead_id,c.rev)=(claim_head.project_id,claim_head.id,claim_head.current_rev)))""",
+                (ctx.project, lead_id, include_restricted),
             ).fetchone()
             if head is None or head[6] not in allowed:
                 raise Rejected("not_found")
@@ -2599,8 +2605,10 @@ class PostgresClaims(PostgresAuthority):
                 source_refs,analysis_id,reopens_rev,recorded_at,visibility
                 FROM claim_revision
                 WHERE project_id=%s AND lead_id=%s AND visibility=ANY(%s)
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                    (b.project_id,b.id)=(claim_revision.project_id,claim_revision.version_ref)))
                 ORDER BY rev""",
-                (ctx.project, lead_id, allowed),
+                (ctx.project, lead_id, allowed, include_restricted),
             ).fetchall()
             revisions = tuple(
                 ClaimRevisionView(
@@ -2633,8 +2641,10 @@ class PostgresClaims(PostgresAuthority):
                 JOIN claim_revision t ON (t.project_id,t.lead_id,t.rev)=(r.project_id,r.to_lead_id,r.to_rev)
                 WHERE r.project_id=%s AND (r.from_lead_id=%s OR r.to_lead_id=%s)
                   AND r.visibility=ANY(%s) AND f.visibility=ANY(%s) AND t.visibility=ANY(%s)
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                    b.project_id=r.project_id AND b.id IN (f.version_ref,t.version_ref,r.analysis_id)))
                 ORDER BY r.recorded_at,r.id""",
-                (ctx.project, lead_id, lead_id, allowed, allowed, allowed),
+                (ctx.project, lead_id, lead_id, allowed, allowed, allowed, include_restricted),
             ).fetchall()
             relations = tuple(
                 ClaimRelationView(
@@ -2657,8 +2667,10 @@ class PostgresClaims(PostgresAuthority):
                 alternative,discriminator,reason,recorded_at
                 FROM claim_conflict
                 WHERE project_id=%s AND lead_id=%s AND visibility=ANY(%s)
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                    (b.project_id,b.id)=(claim_conflict.project_id,claim_conflict.version_ref)))
                 ORDER BY recorded_at,id""",
-                (ctx.project, lead_id, allowed),
+                (ctx.project, lead_id, allowed, include_restricted),
             ).fetchall()
             conflicts = tuple(
                 ConflictView(
@@ -2682,8 +2694,10 @@ class PostgresClaims(PostgresAuthority):
                 missing_conditions,recorded_at,visibility
                 FROM evidence_judgment
                 WHERE project_id=%s AND claim_id=%s AND visibility=ANY(%s)
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                    (b.project_id,b.id)=(evidence_judgment.project_id,evidence_judgment.id)))
                 ORDER BY version""",
-                (ctx.project, lead_id, allowed),
+                (ctx.project, lead_id, allowed, include_restricted),
             ).fetchall()
             judgments = tuple(_row_to_judgment(r) for r in j_rows)
             analysis_ids = tuple(

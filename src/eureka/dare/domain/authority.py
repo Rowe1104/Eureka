@@ -9,6 +9,8 @@ from uuid import UUID
 class Rejected(Exception):
     """Stable reason code. Never attach private records to an authorization failure."""
 
+    correlation_id: UUID | None = None
+
 
 class Scope(StrEnum):
     READ = "project:read"

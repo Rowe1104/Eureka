@@ -14,6 +14,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy.exc import DBAPIError
 
+from eureka.arp_evidence import OfflineEvidence
 from eureka.arp_offline import create_offline_apps
 from eureka.dare.arp import Call, OfflineARP, PreparedObjects
 from eureka.dare.arp_access import Enrollment, Fields, digest
@@ -94,7 +95,8 @@ def test_private_governance(database: str, tmp_path: Path, monkeypatch: pytest.M
         uuid4().hex,
         frozenset(),
     )
-    app, _ = create_offline_apps(arp, CONTRACT, ORIGIN, OBJECTS, governance=host)
+    evidence = OfflineEvidence(database, project, uuid4().hex, roster)
+    app, _ = create_offline_apps(arp, CONTRACT, ORIGIN, OBJECTS, governance=host, evidence=evidence)
 
     async def http(op: str, token: str, body: Fields, key: str, status: int, schema: str) -> Fields:
         async with httpx.AsyncClient(
@@ -202,10 +204,14 @@ def test_private_governance(database: str, tmp_path: Path, monkeypatch: pytest.M
         asyncio.run(http("publications", "reviewer", pub, uuid4().hex, 409, "Error"))["code"]
         == "INDEPENDENCE_UNMET"
     )
-    assert (
-        asyncio.run(http("publications", "service", pub, uuid4().hex, 403, "Error"))["code"]
-        == "SCOPE_DENIED"
-    )
+    refusal = asyncio.run(http("publications", "service", pub, uuid4().hex, 403, "Error"))
+    assert refusal["code"] == "SCOPE_DENIED"
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            """SELECT actor_id,operation,reason_code FROM governance_refusal
+            WHERE correlation_id=%s""",
+            (refusal["correlation_id"],),
+        ).fetchone() == (service.actor, "publishReviewedJudgment", "scope_denied")
     assert (
         asyncio.run(
             http(
@@ -222,6 +228,12 @@ def test_private_governance(database: str, tmp_path: Path, monkeypatch: pytest.M
     key = uuid4().hex
     release = asyncio.run(http("publications", "human", pub, key, 201, "Publication"))
     assert asyncio.run(http("publications", "human", pub, key, 201, "Publication")) == release
+    # The same subject/key is reserved across staff routes, even with separate receipt keys.
+    judgment_body = claims.list_judgments(ctx)[0].to_arp()["record"]
+    assert (
+        asyncio.run(http("judgments", "human", judgment_body, key, 409, "Error"))["code"]
+        == "IDEMPOTENCY_MISMATCH"
+    )
     old = release["publication_ref"]
     assert "PRIVATE-SYNTHETIC-TEXT" not in json.dumps(
         invoke("readPublication", "service", dict(publication_ref=old))
@@ -274,6 +286,8 @@ def test_private_governance(database: str, tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(Rejected, match="deny_receipt_mismatch"):
         reconciler.confirm_withdrawal(fact, VerifiedReceipt(fact.id, "0" * 64, uuid4()))
     assert states()[str(second)] == "withdrawal_pending"
+    with pytest.raises(Rejected, match="not_found"):
+        claims.claim_history(ctx, claim, include_restricted=False)
     available.available = True
     result = invoke("withdrawPublication", "human", withdraw, key=pending)
     assert invoke("withdrawPublication", "human", withdraw, key=pending) == result
@@ -288,6 +302,31 @@ def test_private_governance(database: str, tmp_path: Path, monkeypatch: pytest.M
         assert db.execute(
             "SELECT count(*) FROM domain_event e JOIN outbox o ON o.event_id=e.id WHERE e.event_type='Publication.Withdrawn'"
         ).fetchone() == (1,)
+    # A later withdrawal of a cited knowledge revision invalidates an already released judgment.
+    source = claims.record_knowledge(
+        next_command(ctx, 0), KnowledgeSpec(other, "calibration", "batch", (analysis,))
+    )
+    dependent = claims.append_judgment(
+        next_command(ctx, 0),
+        replace(
+            spec,
+            claim_ref=other,
+            base_version=1,
+            previous_judgment_ref=unsupported.judgment_ref,
+            source_refs=(analysis, source.revision_ref),
+        ),
+    )
+    dependent_body = proposal(dependent.judgment_ref)
+    signed = invoke("recordPublicationReview", "reviewer", dependent_body)
+    dependent_pub = invoke(
+        "publishReviewedJudgment", "human", publication(dependent_body, signed["review_ref"])
+    )
+    projection_ref = dict(publication_ref=dependent_pub["publication_ref"])
+    assert invoke("readPublication", "service", projection_ref)["version"] == 2
+    claims.retract_knowledge(next_command(ctx, 0), source.revision_ref, "calibration withdrawn")
+    with pytest.raises(Rejected, match="not_found"):
+        invoke("readPublication", "service", projection_ref)
+    assert states()[str(dependent.judgment_ref)] == "needs_review"
     with pytest.raises(DBAPIError, match="Refusing to remove governance history"):
         command.downgrade(Config("alembic.ini"), "m014_method_strategy")
 

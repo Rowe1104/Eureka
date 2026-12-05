@@ -1,7 +1,7 @@
 """Private DARE governance over immutable judgments and independently confirmed samples."""
 
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from psycopg import Connection
 
@@ -166,10 +166,11 @@ class PostgresPublications(PostgresAuthority):
         _reason(reason)
         if decision not in ("approve", "reject"):
             raise Rejected("schema_invalid")
+        review_id = uuid5(ctx.actor, ctx.command_id.hex)
         req = _request(ctx, "publication_review", [judgment, projection, decision, reason])
         with self._authorized(ctx, Scope.PUBLICATION_REVIEW, write_project=True) as (db, p, g):
             if _replay(db, ctx, req, g):
-                return _review(db, ctx.project, ctx.command_id)
+                return _review(db, ctx.project, review_id)
             team = _one(
                 db.execute(
                     "SELECT team_id FROM actor WHERE id=%s AND kind='governance'", (ctx.actor,)
@@ -194,7 +195,7 @@ class PostgresPublications(PostgresAuthority):
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (
                     ctx.project,
-                    ctx.command_id,
+                    review_id,
                     judgment,
                     projection,
                     p.policy_id,
@@ -210,14 +211,14 @@ class PostgresPublications(PostgresAuthority):
                 ctx,
                 event_type="Publication.Reviewed",
                 aggregate="publication",
-                entity=ctx.command_id,
+                entity=review_id,
                 version=1,
                 policy=p.policy_id,
                 payload=dict(judgment=judgment, projection=projection, decision=decision),
             )
             _audit(db, ctx, "publication_review", req, decision, event)
             _authorize(db, ctx, g, Scope.PUBLICATION_REVIEW)
-            return _review(db, ctx.project, ctx.command_id)
+            return _review(db, ctx.project, review_id)
 
     @_retry_contention
     def publish(
