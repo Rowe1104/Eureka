@@ -46,7 +46,12 @@ class ResearchReads(OfflineEvidence):
                 landing = "governance"
             else:
                 raise Rejected("scope_denied")
-            return dict(project_id=str(ctx.project), landing=landing)
+            return dict(
+                project_id=str(ctx.project),
+                landing=landing,
+                can_review=role == "staff" and Scope.PUBLICATION_REVIEW in scopes,
+                can_publish=role == "staff" and Scope.PUBLICATION_APPROVE in scopes,
+            )
 
     def query(
         self, view: ResearchView, project: UUID, bearer: str, *, limit: int = 20, cursor: str = ""

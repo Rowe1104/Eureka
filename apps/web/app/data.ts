@@ -1,3 +1,4 @@
+import {WorkspaceError} from "./messages";
 export const screens = {
   timeline: "科研时间线",
   evidence: "主张与证据",
@@ -13,25 +14,15 @@ export type Row = Record<string, unknown>;
 export function isRow(value: unknown): value is Row {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-const errors: Record<string, string> = {
-  WORKSPACE_OFFLINE: "私有项目宿主尚未连接。",
-  UNAVAILABLE: "服务暂时不可用，请重试。",
-  INVALID_CREDENTIAL: "凭据无效或当前身份不能使用该入口。",
-  SCOPE_DENIED: "当前身份没有此项权限。",
-  REVOKED: "授权已撤销或过期。",
-  NOT_FOUND: "记录不可见或不存在。",
-  VERSION_CONFLICT: "版本或快照已变更，请重新查询。",
-  INDEPENDENCE_UNMET: "独立性条件未满足。",
-  BAD_REQUEST: "请求无效，请检查引用或重新查询。",
-};
 export async function query(
   access: string,
   view: string,
   input: Row = {},
+  signal?:AbortSignal,
 ): Promise<Row> {
   const res = await fetch("/workspace", {
     method: "POST",
-    cache: "no-store",
+    cache: "no-store", signal,
     headers: {
       "Content-Type": "application/json",
       Authorization: "Bearer " + access,
@@ -39,12 +30,10 @@ export async function query(
     body: JSON.stringify({ view, ...input }),
   });
   const value: unknown = await res.json();
-  if (!isRow(value)) throw Error("服务返回了无效的数据。");
+  if (!isRow(value)) throw new WorkspaceError("INVALID_RESPONSE");
   if (!res.ok) {
     const code = String(value.code ?? res.status);
-    throw Error(
-      [errors[code], code, value.correlation_id].filter(Boolean).join(" · "),
-    );
+    throw new WorkspaceError(code, typeof value.correlation_id==="string"?value.correlation_id:"");
   }
   return value;
 }
@@ -139,11 +128,11 @@ export function rowsFor(screen: Screen, result: Row): Row[] {
           (typeof result[k] === "string" && /^\d+$/.test(result[k])),
       )
     )
-      throw Error("运行投影不完整。");
+      throw new WorkspaceError("INVALID_RESPONSE");
     return [result];
   }
   const rows = result[screen === "budget" ? "accounts" : "items"];
   if (!Array.isArray(rows) || !rows.every(isRow))
-    throw Error("查询返回的数据表不完整。");
+    throw new WorkspaceError("INVALID_RESPONSE");
   return rows;
 }

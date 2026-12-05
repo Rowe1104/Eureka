@@ -1,241 +1,28 @@
-import { display, labels, type Row, type Screen } from "./data";
-
-export function Fields({ row }: { row: Row }) {
-  return (
-    <table className="fields">
-      <tbody>
-        {Object.entries(row).map(([k, v]) => (
-          <tr key={k}>
-            <th scope="row">{labels[k] ?? k}</th>
-            <td>{display(v)}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
+import {useState} from "react";
+import type {Row,Screen} from "./data";
+import {Evidence} from "./evidence";
+import {Grid,Fields,useFormat} from "./presentation";
+export {Fields} from "./presentation";
+function Coverage({rows}:{rows:Row[]}){
+ const {t,value}=useFormat(),groups=new Map<string,{title:string;cells:Map<string,Row>}>(),windows=new Set<string>();
+ for(const row of rows){const dims=[row.goal_id,row.subject_config,row.subject_version,row.task_family],key=JSON.stringify(dims),win=String(row.window_key);
+ const group=groups.get(key)??{title:dims.map(value).join(" · "),cells:new Map<string,Row>()};group.cells.set(win,row);groups.set(key,group);windows.add(win);}
+ return <div className="scroll" role="region" aria-label={t("Coverage matrix","覆盖矩阵")} tabIndex={0}><table><caption>{t("Authorized windows on this page","本页授权窗口")}</caption><thead><tr><th scope="col">{t("Goal · configuration · version · task family","目标 · 配置 · 版本 · 任务族")}</th>{Array.from(windows,k=><th scope="col" key={k}>{k}</th>)}</tr></thead><tbody>{Array.from(groups,([key,g])=><tr key={key}><th scope="row">{g.title}</th>{Array.from(windows,k=>{const cell=g.cells.get(k);return <td key={k}>{cell?<><strong>{value(cell.status)}</strong><br/>{t("Observations","观测")} {value(cell.observations)}</>:t("No record on this page","本页无记录")}</td>;})}</tr>)}</tbody></table></div>
 }
-
-const columns = {
-  budget: [
-    "unit_ref",
-    "limit",
-    "spent",
-    "held",
-    "unknown_held",
-    "window_ref",
-    "account_ref",
-    "scope_ref",
-  ],
-  diagnostics: ["kind", "task_ref", "recorded_at", "detail"],
-};
-function Coverage({ rows }: { rows: Row[] }) {
-  const groups = new Map<string, { title: string; cells: Map<string, Row> }>();
-  const windows = new Set<string>();
-  for (const row of rows) {
-    const dimensions = [
-      row.goal_id,
-      row.subject_config,
-      row.subject_version,
-      row.task_family,
-    ];
-    const key = JSON.stringify(dimensions),
-      window = display(row.window_key);
-    const group = groups.get(key) ?? {
-      title: dimensions.map(display).join(" · "),
-      cells: new Map<string, Row>(),
-    };
-    group.cells.set(window, row);
-    groups.set(key, group);
-    windows.add(window);
-  }
-  return (
-    <div className="scroll">
-      <table>
-        <caption>本页授权窗口</caption>
-        <thead>
-          <tr>
-            <th scope="col">目标 · 配置 · 版本 · 任务族</th>
-            {Array.from(windows, (w) => (
-              <th key={w} scope="col">
-                {w}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {Array.from(groups, ([key, group]) => (
-            <tr key={key}>
-              <th scope="row">{group.title}</th>
-              {Array.from(windows, (w) => {
-                const cell = group.cells.get(w);
-                return (
-                  <td key={w}>
-                    {cell ? (
-                      <>
-                        <strong>{display(cell.status)}</strong>
-                        <br />
-                        观测 {display(cell.observations)}
-                      </>
-                    ) : (
-                      "本页无记录"
-                    )}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+function Budget({rows}:{rows:Row[]}){
+ const {t,value}=useFormat(),[ref,setRef]=useState<string|null>(null),selected=rows.find(r=>r.account_ref===ref);
+ const units=Array.from(new Set(rows.map(r=>String(r.unit_ref))));
+ return <><p>{t("UNKNOWN is included in held. Quantities are shown per account and unit.","UNKNOWN 已计入占用。数量按账户与单位分别显示。")}</p>{units.map(unit=><section key={unit}><h3>{unit}</h3><Grid caption={t("Account balances","账户余额")} keys={["account_ref","limit","spent","held","unknown_held","window_ref","scope_ref"]} rows={rows.filter(r=>r.unit_ref===unit)}/></section>)}
+ <label>{t("Inspect account","查看账户详情")}<select value={selected?.account_ref?String(selected.account_ref):""} onChange={e=>setRef(e.target.value)}><option value="">{t("Select an account","选择账户")}</option>{rows.map(r=><option key={String(r.account_ref)} value={String(r.account_ref)}>{value(r.unit_ref)} · {value(r.account_ref)}</option>)}</select></label>{selected&&<aside className="detail"><Fields row={selected}/></aside>}</>
 }
-function Grid({ rows, keys }: { rows: Row[]; keys: string[] }) {
-  return (
-    <div className="scroll">
-      <table>
-        <thead>
-          <tr>
-            {keys.map((k) => (
-              <th scope="col" key={k}>
-                {labels[k] ?? k}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r, i) => (
-            <tr key={i}>
-              {keys.map((k) => (
-                <td key={k}>{display(r[k])}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-export function View({
-  screen,
-  rows,
-  open,
-}: {
-  screen: Screen;
-  rows: Row[];
-  open: (view: "task" | "record", ref: string) => void;
-}) {
-  if (rows.length === 0)
-    return (
-      <p role="status" className="notice">
-        当前授权范围内无记录。
-      </p>
-    );
-  const recordButton = (ref: unknown) =>
-    typeof ref === "string" && (
-      <button className="link" onClick={() => open("record", ref)}>
-        {ref}
-      </button>
-    );
-  if (screen === "timeline" || screen === "tasks")
-    return (
-      <ol className="timeline">
-        {rows.map((r, i) => (
-          <li key={i}>
-            <div className="eyebrow">
-              {display(r.kind ?? r.task_type)} ·{" "}
-              {display(r.recorded_at ?? r.state)}
-            </div>
-            <h3>{display(r.summary ?? r.question)}</h3>
-            <p>
-              {screen === "timeline" ? (
-                recordButton(r.version_ref)
-              ) : (
-                <button
-                  className="link"
-                  onClick={() => open("task", String(r.task_id))}
-                >
-                  查看任务详情
-                </button>
-              )}
-            </p>
-            {r.assessment != null && (
-              <p>
-                {display(r.assessment)} · 独立单位{" "}
-                {display(r.independent_units)} · 后续问题{" "}
-                {display(r.next_question)}
-              </p>
-            )}
-            {(r.publication_state != null || r.retracted_at != null) && (
-              <strong>{display(r.publication_state ?? r.retracted_at)}</strong>
-            )}
-          </li>
-        ))}
-      </ol>
-    );
-  if (screen === "evidence")
-    return (
-      <ul className="relations">
-        {rows.map((r, i) => (
-          <li key={i}>
-            <span className="eyebrow">
-              {display(r.kind)} · {display(r.item_type)}
-            </span>
-            <div>
-              {recordButton(r.source_ref)}{" "}
-              {r.target_ref != null && <> → {recordButton(r.target_ref)}</>}
-            </div>
-            {r.summary != null && <p>{display(r.summary)}</p>}
-            {r.retracted_at != null && (
-              <strong>已撤回 {display(r.retracted_at)}</strong>
-            )}
-          </li>
-        ))}
-      </ul>
-    );
-  if (screen === "operations") {
-    const r = rows[0];
-    const watermark = String(r.projection_ref).match(
-      /^task-events:(\d+)\/(\d+)$/,
-    );
-    return (
-      <>
-        <div className="metrics">
-          {[
-            "ready_count",
-            "oldest_ready_seconds",
-            "pending_validation_count",
-          ].map((k) => (
-            <div key={k}>
-              <span>{labels[k]}</span>
-              <strong>{display(r[k])}</strong>
-            </div>
-          ))}
-        </div>
-        <p className="notice">
-          {watermark && watermark[1] !== watermark[2]
-            ? "事件投影滞后"
-            : "事件投影水位"}{" "}
-          · {display(r.projection_ref)}
-        </p>
-        <Fields
-          row={{ open_gap_refs: r.open_gap_refs, stop_reasons: r.stop_reasons }}
-        />
-      </>
-    );
-  }
-  if (screen === "coverage") return <Coverage rows={rows} />;
-  if (screen === "diagnostics" || screen === "budget")
-    return <Grid keys={columns[screen]} rows={rows} />;
-  return null;
-}
-export function Equivalent({ rows }: { rows: Row[] }) {
-  return (
-    <details className="equivalent">
-      <summary>等价数据表 · 本页 {rows.length} 条</summary>
-      <Grid
-        rows={rows}
-        keys={Array.from(new Set(rows.flatMap((r) => Object.keys(r))))}
-      />
-    </details>
-  );
+export function View({screen,rows,open}:{screen:Screen;rows:Row[];open:(view:"task"|"record",ref:string)=>void}){
+ const {field,value,t}=useFormat();if(!rows.length)return <p role="status" className="notice">{t("No records within your authorized scope.","当前授权范围内无记录。")}</p>;
+ if(screen==="evidence")return <Evidence rows={rows} open={ref=>open("record",ref)}/>;
+ if(screen==="coverage")return <Coverage rows={rows}/>;
+ if(screen==="budget")return <Budget rows={rows}/>;
+ if(screen==="diagnostics")return <Grid keys={["kind","task_ref","recorded_at","detail"]} rows={rows} caption={t("Task events, decisions and run accounts","任务事件、许可与运行账户")}/>;
+ if(screen==="operations"){const r=rows[0],mark=String(r.projection_ref).match(/^task-events:(\d+)\/(\d+)$/);return <><div className="metrics">{["ready_count","oldest_ready_seconds","pending_validation_count"].map(k=><div key={k}><span>{field(k)}{k==="oldest_ready_seconds"?t(" (seconds)",""):""}</span><strong>{value(r[k])}</strong></div>)}</div><p className="notice">{mark&&mark[1]!==mark[2]?t("Event projection is behind","事件投影滞后"):t("Event projection watermark","事件投影水位")} · {value(r.projection_ref)}</p><Fields row={{open_gap_refs:r.open_gap_refs,stop_reasons:r.stop_reasons}}/></>;}
+ return <ol className="timeline">{rows.map((r,i)=><li key={i}><div className="eyebrow">{value(r.kind??r.task_type)} · {value(r.recorded_at??r.state)}</div><h3>{value(r.summary??r.question)}</h3>
+ {["alternative","assessment","disposition","independent_units","next_question","publication_state","retracted_at"].filter(k=>r[k]!=null).map(k=><p key={k}>{field(k)} · {value(r[k])}</p>)}
+ {typeof r.version_ref==="string"?<button className="link" onClick={()=>open("record",String(r.version_ref))}>{r.version_ref}</button>:typeof r.task_id==="string"&&<button className="link" onClick={()=>open("task",String(r.task_id))}>{t("View task details","查看任务详情")} →</button>}</li>)}</ol>
 }

@@ -1,242 +1,48 @@
 "use client";
-import { useEffect, useState, type FormEvent } from "react";
-import {
-  display,
-  query,
-  rowsFor,
-  screens,
-  type Screen,
-  type Row,
-} from "./data";
-import { Equivalent, Fields, View } from "./views";
-import Governance from "./governance";
+import Link from "next/link";
+import {useCallback,useEffect,useRef,useState,type FormEvent} from "react";
+import {query,screens,type Row,type Screen} from "./data";
+import {useEssence} from "./essence";
+import Governance,{initialDraft} from "./governance";
+import {failure,message,WorkspaceError} from "./messages";
+import {ResearchPage,type Position} from "./research-page";
 
-function ResearchPage({ access, screen }: { access: string; screen: Screen }) {
-  const [cursor, setCursor] = useState("");
-  const [refresh, setRefresh] = useState(0);
-  const [record, setRecord] = useState<{
-    view: "task" | "record";
-    ref: string;
-  } | null>(null);
-  const [reference, setReference] = useState("");
-  const [result, setResult] = useState<{ data: Row; rows: Row[] } | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
-    query(
-      access,
-      record?.view ?? screen,
-      record ? { ref: record.ref } : { cursor },
-    )
-      .then((data) => {
-        const rows = record ? [data] : rowsFor(screen, data);
-        if (current) setResult({ data, rows });
-      })
-      .catch((e) => {
-        if (current) setError(e instanceof Error ? e.message : "查询失败。");
-      });
-    return () => {
-      current = false;
-    };
-  }, [access, screen, cursor, refresh, record]);
-  function clear() {
-    setError("");
-    setResult(null);
-  }
-  function open(view: "record" | "task", ref: string) {
-    clear();
-    setRecord({ view, ref });
-  }
-  const data = result?.data;
-  return (
-    <>
-      <div className="tools">
-        <button
-          onClick={() => {
-            clear();
-            setCursor("");
-            setRecord(null);
-            setRefresh(refresh + 1);
-          }}
-        >
-          {record ? "返回列表" : "刷新到最新"}
-        </button>
-        {screen === "evidence" && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              open("record", reference);
-            }}
-          >
-            <label>
-              记录 / 回执引用
-              <input
-                required
-                value={reference}
-                onChange={(e) => setReference(e.target.value)}
-              />
-            </label>
-            <button>查询记录</button>
-          </form>
-        )}
-      </div>
-      {error ? (
-        <p role="alert">{error}</p>
-      ) : !result ? (
-        <p role="status">正在读取授权数据…</p>
-      ) : (
-        <>
-          {data &&
-            (typeof data.as_of === "string" ||
-              typeof data.snapshot_ref === "string") && (
-              <div className="meta">
-                {typeof data.as_of === "string" && (
-                  <span>
-                    数据时间 <time>{data.as_of}</time>
-                  </span>
-                )}
-                {typeof data.total === "number" && (
-                  <span>授权记录 {data.total}</span>
-                )}
-                {typeof data.snapshot_ref === "string" && (
-                  <span>
-                    快照 <code>{data.snapshot_ref}</code>
-                  </span>
-                )}
-              </div>
-            )}
-          {record ? (
-            <>
-              <h3>{record.view === "task" ? "任务详情" : "授权记录"}</h3>
-              <Fields row={result.data} />
-            </>
-          ) : (
-            <>
-              <View screen={screen} rows={result.rows} open={open} />
-              <Equivalent rows={result.rows} />
-              {typeof data?.next_cursor === "string" && (
-                <button
-                  onClick={() => {
-                    clear();
-                    setCursor(String(data.next_cursor));
-                  }}
-                >
-                  下一页
-                </button>
-              )}
-            </>
-          )}
-        </>
-      )}
-    </>
-  );
+const titles:Record<Screen,string>={timeline:"Research timeline",evidence:"Claims & evidence",coverage:"Observation coverage",tasks:"My tasks",operations:"Operations overview",diagnostics:"Tasks & permits",budget:"Budget accounts",governance:"Publication governance"};
+const groups=[{name:["Research","科研"],views:["timeline","evidence","coverage"]},{name:["Tasks","任务"],views:["tasks"]},{name:["Operations","运行"],views:["operations","diagnostics","budget"]},{name:["Governance","治理"],views:["governance"]}] as const;
+const first:Position={cursor:"",record:null};
+type Session={access:string;name:string;project:string;landing:Screen;review:boolean;publish:boolean};
+
+function Studio({session,leave}:{session:Session;leave:(e?:WorkspaceError)=>void}){
+ const {t}=useEssence(),[screen,setScreen]=useState(session.landing),[positions,setPositions]=useState<Partial<Record<Screen,Position>>>({}),[draft,setDraft]=useState(initialDraft);
+ const active=useRef(true);
+ useEffect(()=>{active.current=true;history.replaceState(history.state,"","#"+session.landing);
+ function back(){const key=location.hash.slice(1);if(Object.hasOwn(screens,key))setScreen(key as Screen);else setScreen(session.landing);}
+ window.addEventListener("popstate",back);return()=>{active.current=false;window.removeEventListener("popstate",back);};},[session.landing]);
+ const request=useCallback(async(view:string,input:Row={},signal?:AbortSignal)=>{
+ try{return await query(session.access,view,input,signal);}catch(e){const err=failure(e);
+ if(active.current&&!signal?.aborted){
+ if(err.code==="REVOKED")leave(err);
+ else if(err.code==="INVALID_CREDENTIAL"){try{await query(session.access,"entry",{},signal);}catch(check){const denied=failure(check);if(active.current&&!signal?.aborted&&["INVALID_CREDENTIAL","REVOKED","SCOPE_DENIED"].includes(denied.code))leave(denied);}}
+ }throw err;}},[session.access,leave]);
+ function navigate(key:Screen){if(screen!==key){history.pushState(history.state,"","#"+key);setScreen(key);}}
+ const current=groups.find(g=>g.views.some(v=>v===screen))??groups[0];
+ return <section className="studio"><div className="byline"><span>Studio / {t("Project","项目")} <code>{session.project}</code></span><span>{session.name} <button className="outline" onClick={()=>leave()}>{t("Sign out","退出")}</button></span></div>
+ <nav className="groups" aria-label={t("Studio sections","科研空间分区")}>{groups.map(g=><button key={g.views[0]} data-group={g.views[0]} aria-current={current===g?"page":undefined} onClick={()=>navigate(g.views[0])}>{t(...g.name)}</button>)}</nav>
+ {current.views.length>1&&<nav className="local-nav" aria-label={t("Section views","当前分区视图")}>{current.views.map(v=><button key={v} data-view={v} aria-current={screen===v?"page":undefined} onClick={()=>navigate(v)}>{t(titles[v],screens[v])}</button>)}</nav>}
+ <h1>{t(titles[screen],screens[screen])}</h1>
+ {screen==="governance"?session.review||session.publish?<Governance request={request} draft={draft} setDraft={setDraft} review={session.review} publish={session.publish}/>:<p role="alert">{message(new WorkspaceError("SCOPE_DENIED"),t)}</p>:<ResearchPage key={screen} screen={screen} request={request} position={positions[screen]??first} move={p=>setPositions(old=>({...old,[screen]:p}))}/>}
+ </section>
 }
-export default function Workbench() {
-  const [session, setSession] = useState<{
-    access: string;
-    name: string;
-    project: string;
-  } | null>(null);
-  const [screen, setScreen] = useState<Screen>("timeline");
-  const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const leave = () => setSession(null);
-    window.addEventListener("pagehide", leave);
-    return () => window.removeEventListener("pagehide", leave);
-  }, []);
-  async function login(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const access = String(new FormData(form).get("access") ?? "");
-    setBusy(true);
-    setError("");
-    try {
-      const r = await query(access, "entry");
-      if (typeof r.identity !== "string" || typeof r.project_id !== "string")
-        throw Error("身份回执无效。");
-      form.reset();
-      if (typeof r.landing !== "string" || !Object.hasOwn(screens, r.landing))
-        throw Error("工作台入口无效。");
-      setScreen(r.landing as Screen);
-      setSession({ access, name: r.identity, project: r.project_id });
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "连接失败。");
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <main>
-      <header className="mast">
-        <h1>Eureka</h1>
-        <span>科研工作台</span>
-        {session && (
-          <div className="identity">
-            {session.name}
-            <button
-              onClick={() => {
-                setSession(null);
-                setError("");
-              }}
-            >
-              退出
-            </button>
-          </div>
-        )}
-      </header>
-      {!session ? (
-        <section className="entry">
-          <div className="rule" />
-          <h2>进入研究项目</h2>
-          <p>使用项目负责人通过私密通道发放的个人访问码。</p>
-          <form onSubmit={login}>
-            <label>
-              个人访问码
-              <input
-                type="password"
-                required
-                maxLength={2048}
-                name="access"
-                autoComplete="off"
-              />
-            </label>
-            <button className="primary" disabled={busy}>
-              {busy ? "正在连接…" : "进入工作台"}
-            </button>
-          </form>
-          {error && <p role="alert">{error}</p>}
-        </section>
-      ) : (
-        <div className="workspace">
-          <nav aria-label="工作台视图">
-            {(Object.keys(screens) as Screen[]).map((s) => (
-              <button
-                aria-current={screen === s ? "page" : undefined}
-                onClick={() => setScreen(s)}
-                key={s}
-              >
-                {screens[s]}
-              </button>
-            ))}
-          </nav>
-          <section className="panel">
-            <p className="eyebrow">
-              项目 <code>{display(session.project)}</code>
-            </p>
-            <h2>{screens[screen]}</h2>
-            {screen === "governance" ? (
-              <Governance access={session.access} />
-            ) : (
-              <ResearchPage
-                key={screen}
-                access={session.access}
-                screen={screen}
-              />
-            )}
-          </section>
-        </div>
-      )}
-    </main>
-  );
+export default function Workbench(){
+ const {t}=useEssence(),[session,setSession]=useState<Session|null>(null),[error,setError]=useState<WorkspaceError|null>(null),[busy,setBusy]=useState(false);
+ const epoch=useRef(0),form=useRef<HTMLFormElement>(null);
+ const leave=useCallback((reason?:WorkspaceError)=>{epoch.current++;setSession(null);setBusy(false);setError(reason??null);form.current?.reset();history.replaceState(history.state,"",location.pathname);},[]);
+ useEffect(()=>{const clear=()=>leave();const visibility=()=>{if(document.hidden)clear();};window.addEventListener("pagehide",clear);document.addEventListener("visibilitychange",visibility);
+ return()=>{epoch.current++;window.removeEventListener("pagehide",clear);document.removeEventListener("visibilitychange",visibility);};},[leave]);
+ async function enter(e:FormEvent<HTMLFormElement>){e.preventDefault();const ticket=++epoch.current,access=String(new FormData(e.currentTarget).get("access")??"");setError(null);setBusy(true);
+ try{const r=await query(access,"entry");if(ticket!==epoch.current)return;
+ if(typeof r.identity!=="string"||typeof r.project_id!=="string"||typeof r.landing!=="string"||!Object.hasOwn(screens,r.landing))throw new WorkspaceError("INVALID_RESPONSE");
+ form.current?.reset();setSession({access,name:r.identity,project:r.project_id,landing:r.landing as Screen,review:r.can_review===true,publish:r.can_publish===true});}catch(err){if(ticket===epoch.current)setError(failure(err));}finally{if(ticket===epoch.current)setBusy(false);}}
+ if(session)return <Studio session={session} leave={leave}/>;
+ return <article className="wrap"><section className="entry"><p className="eyebrow">{t("Private Studio","私有科研空间")}</p><h1>{t("Enter your research project","进入研究项目")}</h1><p className="lede">{t("Use the personal access code issued by your project host through a private channel.","使用项目负责人通过私密通道发放的个人访问码。")}</p><form ref={form} onSubmit={enter}><label>{t("Personal access code","个人访问码")}<input type="password" name="access" maxLength={2048} autoComplete="off" required/></label><button className="primary" disabled={busy}>{busy?t("Connecting…","正在连接…"):t("Enter Studio","进入工作台")}</button></form>{error&&<p role="alert">{message(error,t)}</p>}<p><Link href="/" className="text-link">{t("Return to the observatory","返回观测站")}</Link></p></section></article>;
 }
