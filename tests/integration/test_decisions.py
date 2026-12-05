@@ -66,21 +66,25 @@ def trial(
     ttl: int = 60,
     multiple_windows: bool = False,
     public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
+    units_for_step: tuple[str, str] = ("actions", "seconds"),
 ) -> Trial:
     c = setup_case(database, limit=10, public_object=public_object)
     svc = PostgresResearch(database)
     units = uuid4()
     names = [f"p{i + 1}" for i in range(len(costs))]
+    primary, secondary = units_for_step
     steps = []
     with psycopg.connect(database) as db:
         # Approved immutable templates/configuration and synthetic signed capability/consent.
-        db.execute("UPDATE research_pack SET caps=%s", (Jsonb({"seconds": 50, "actions": 6}),))
+        db.execute("UPDATE research_pack SET caps=%s", (Jsonb({secondary: 50, primary: 6}),))
         p = register_policy(db, c, 1, ttl)
+        if primary != "actions":
+            db.execute("UPDATE decision_policy SET primary_unit=%s WHERE id=%s", (primary, p))
         for name, n in zip(names, costs, strict=True):
             tpl, _method = template(db, c.ctx, c.policy, name)
             db.execute(
                 "UPDATE research_template SET caps=%s WHERE id=%s",
-                (Jsonb({"seconds": 50, "actions": 6}), tpl),
+                (Jsonb({secondary: 50, primary: 6}), tpl),
             )
             db.execute(
                 """INSERT INTO decision_template VALUES (%s,%s,%s,%s,%s,ARRAY['observe'],false,
@@ -94,10 +98,10 @@ def trial(
                     c.policy,
                 ),
             )
-            steps.append(Step(name, name, "obs@1", 10, {"seconds": 1, "actions": n}))
+            steps.append(Step(name, name, "obs@1", 10, {secondary: 1, primary: n}))
         for key, kind, scope, unit, amount in (
-            (units, "resource", c.ctx.project, "actions", budget),
-            (uuid4(), "resource", c.ctx.project, "seconds", 100),
+            (units, "resource", c.ctx.project, primary, budget),
+            (uuid4(), "resource", c.ctx.project, secondary, 100),
             (uuid4(), "project_slot", c.ctx.project, "slot", 10),
             (uuid4(), "actor_slot", c.ctx.actor, "slot", 10),
         ):
