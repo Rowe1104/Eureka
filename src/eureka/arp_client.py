@@ -21,6 +21,12 @@ class Stopped(Exception):
     """Safe diagnostic suitable for an ordinary session transcript."""
 
 
+class Refused(Stopped):
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
 def origin(value: str) -> str:
     parts = urlsplit(value)
     if (
@@ -52,7 +58,7 @@ def exchange(
         if method == "PUT" and response.status == 412:
             return b""  # immutable conditional PUT; submit verifies the stored bytes
         if not 200 <= response.status < 300:
-            raise Stopped(f"HTTP {response.status}")
+            raise Refused(response.status)
         return data
     finally:
         conn.close()
@@ -85,7 +91,13 @@ class Pilot:
     def persist(self) -> None:
         save(self.path, self.state)
 
+    def check_stop(self) -> None:
+        if (self.path.parent / "stopped").exists():
+            raise Stopped("Session stopped")
+
     def call(self, path: str, body: Data | None = None, *, lease: bool = False) -> Data:
+        if not path.endswith(("/release", "/revoke")):
+            self.check_stop()
         s = self.state
         headers = {"Authorization": "Bearer " + s["token"]}
         if lease:
@@ -98,29 +110,42 @@ class Pilot:
                         "X-Fencing-Token": str(binding["fencing_token"]),
                     }
                 )
-        if body is None:
-            return dict(json.loads(exchange(self.api, path, "GET", headers, None, self.ca)))
-        # Write intent before dispatch. The reply and the derived local state are saved
-        # together by the caller, so a new process can repeat a lost reply verbatim.
-        intent = s.setdefault("pending", {"path": path, "body": body, "key": uuid4().hex})
-        if (intent["path"], intent["body"]) != (path, body):
-            raise Stopped("Resume the pending operation or withdraw")
-        self.persist()
-        headers.update({"Idempotency-Key": intent["key"], "Content-Type": "application/json"})
-        result: Data = json.loads(
-            exchange(self.api, path, "POST", headers, json.dumps(body).encode(), self.ca)
-        )
-        del s["pending"]
+        raw = None
+        if body is not None:
+            # Write intent before dispatch. The reply and derived state commit together.
+            intent = s.setdefault("pending", {"path": path, "body": body, "key": uuid4().hex})
+            if (intent["path"], intent["body"]) != (path, body):
+                raise Stopped("Resume the pending operation or withdraw")
+            self.persist()
+            raw = json.dumps(body).encode()
+            headers.update({"Idempotency-Key": intent["key"], "Content-Type": "application/json"})
+        try:
+            result: Data = json.loads(
+                exchange(self.api, path, "GET" if raw is None else "POST", headers, raw, self.ca)
+            )
+        except Refused as exc:
+            if exc.status in (401, 403, 410):
+                (self.path.parent / "stopped").touch(mode=0o600)
+            elif exc.status == 409 and path.endswith("/claim"):
+                # Claim transaction was rejected. Re-read the offer before the next intent.
+                s.pop("pending", None)
+                self.persist()
+            raise
+        if body is not None:
+            del s["pending"]
         return result
 
     def step(self, action: str, arg: str | None) -> Data:
         s = self.state
         if action == "stop":
-            s["stopped"] = True
-            self.persist()
+            (self.path.parent / "stopped").touch(mode=0o600)
             return {"stopped": True}
         if s.get("completed") == action:
+            if action == "submit" and int(arg or "") != s["count"]:
+                raise Stopped("Receipt belongs to another observation")
             return dict(s["receipt"])
+        if action not in {"release", "revoke"}:
+            self.check_stop()
         if s.get("stopped") and action not in {"release", "revoke"}:
             raise Stopped("Session stopped")
         if action == "register":
@@ -131,6 +156,8 @@ class Pilot:
             handoff = json.loads(ticket.read_bytes())
             if handoff["origin"] != self.api:
                 raise Stopped("Handoff origin mismatch")
+            if "token" in s and s["token"] != handoff["bootstrap_token"]:
+                raise Stopped("Pending registration belongs to a different handoff")
             s["token"] = handoff["bootstrap_token"]
             s["grant"] = str(UUID(handoff["authorization_id"]))
             local = {
@@ -203,7 +230,8 @@ class Pilot:
                     or scope != s["consent"]["data_scope"]
                     or scope["input_mode"] != "public_inputs"
                     or scope["allowed_artifact_kinds"] != ["structured_observation"]
-                    or set(task["allowed_tools"]) - {"counter"}
+                    or set(task["allowed_tools"]) != {"counter"}
+                    or "counter" not in s["consent"]["allowed_tools"]
                 ):
                     raise Stopped("Task exceeds the public counter pilot scope")
                 s["task"] = task
@@ -286,6 +314,7 @@ class Pilot:
             raise Stopped("Object ticket outside approved scope")
         if not s.get("uploaded"):
             path = target.path + ("?" + target.query if target.query else "")
+            self.check_stop()
             exchange(
                 self.objects,
                 path,
@@ -341,6 +370,11 @@ def main() -> int:
 
         root = Path(os.environ["ARP_STATE"])
         private(root)
+        if args.action == "stop":
+            # Can interrupt a multi-request command even while that process holds the lock.
+            (root / "stopped").touch(mode=0o600)
+            print('{"stopped": true}')
+            return 0
         with (root / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             client = Pilot(

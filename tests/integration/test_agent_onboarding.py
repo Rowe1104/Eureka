@@ -89,11 +89,11 @@ def network(
             serialization.NoEncryption(),
         )
     )
-    live = request.config.pluginmanager.hasplugin("arp-live-fixture")
+    live = request.config.pluginmanager.getplugin("arp-live-fixture")
     with ExitStack() as stack:
         sockets = [stack.enter_context(socket.socket()) for _ in range(2)]
         for i, sock in enumerate(sockets):
-            sock.bind(("0.0.0.0", 18443 + i) if live else ("127.0.0.1", 0))
+            sock.bind((live.bind_host, 18443 + i) if live else ("127.0.0.1", 0))
         api, objects = [f"https://127.0.0.1:{sock.getsockname()[1]}" for sock in sockets]
         apps = create_offline_apps(arp_member.host, test_arp.CONTRACT, api, objects)
         servers = []
@@ -256,6 +256,12 @@ async def test_direct_https(network: Network, submit: bool) -> None:
                 sha256=hashlib.sha256(raw).hexdigest(),
                 schema_ref=task["output_schema_ref"],
             )
+            for change, status in (
+                ({"artifact_kind": "diagnostic_log"}, 403),
+                ({"destination_ref": "unapproved"}, 403),
+            ):
+                refused = post("/v1/artifacts/init", token, {**init, **change}, proof)
+                assert refused.status_code == status
             dest = test_arp.check(
                 post("/v1/artifacts/init", token, init, proof), 201, "UploadTicket"
             )

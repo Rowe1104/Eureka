@@ -16,14 +16,16 @@ from tests.integration.test_agent_onboarding import Network, client_at
 
 
 class LiveFixture:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, bind_host: str):
         self.directory = directory
+        self.bind_host = bind_host
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_call(self, item: pytest.Function) -> None:
         net: Network = item.funcargs["network"]
         root = self.directory
         root.mkdir(mode=0o700, exist_ok=False)
+        save(root / "owner.json", {"token": net.member.owner})
         (root / "ca.pem").write_bytes(net.cert.read_bytes())
         print(f"Isolated synthetic service ready at {net.api}/join.md", flush=True)
         end = monotonic() + 3600
@@ -44,11 +46,21 @@ class LiveFixture:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operator_directory", type=Path)
+    parser.add_argument(
+        "--container-loopback-ports",
+        action="store_true",
+        help="Inside Docker only: host must publish both TLS ports on 127.0.0.1",
+    )
     args = parser.parse_args()
+    if args.container_loopback_ports and not Path("/.dockerenv").exists():
+        parser.error("Container port publishing requires Docker")
+    bind_host = "0.0.0.0" if args.container_loopback_ports else "127.0.0.1"
 
     class Register:
         def pytest_configure(self, config: pytest.Config) -> None:
-            config.pluginmanager.register(LiveFixture(args.operator_directory), "arp-live-fixture")
+            config.pluginmanager.register(
+                LiveFixture(args.operator_directory, bind_host), "arp-live-fixture"
+            )
 
     raise SystemExit(
         pytest.main(

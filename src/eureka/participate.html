@@ -5,30 +5,36 @@
 <p><label>本人测试凭证 <input type="password" id="owner" autocomplete="off"></label></p>
 <p><label>模式 <select id="mode"><option value="once">一次</option><option value="timed">限时</option></select></label>
 <label>有效分钟 <input id="minutes" type="number" min="1" max="60" value="10"></label></p>
+<p><label><input type="checkbox" id="private">已确认浏览器将短票保存在仅本人可读、无同步的本地目录。</label></p>
 <button id="approve">确认授权并下载短票</button>
 <p><label>授权 ID <input id="grant" autocomplete="off"></label> <button id="withdraw">撤销授权</button></p>
 <output id="status" aria-live="polite"></output>
 <script>
 const el = id => document.getElementById(id);
-let pending;
-async function send(path, body) {
-  if (!pending) pending = {path, body, key:crypto.randomUUID()};
-  if (pending.path !== path) throw Error("请先核对此前的请求。");
+const intents = new Map();
+async function send(path, body, choice) {
+  let pending = intents.get(path);
+  if (!pending) {
+    pending = {body, choice, key:crypto.randomUUID()};
+    intents.set(path, pending);
+  }
+  if (pending.choice !== choice) throw Error("有待核对的回执。请恢复原选择并重试，取回授权 ID 后可撤销。");
   const r = await fetch(path, {method:"POST", redirect:"error", credentials:"omit",
     headers:{"Authorization":"Bearer " + el("owner").value,"Content-Type":"application/json","Idempotency-Key":pending.key},
     body:JSON.stringify(pending.body)});
-  if (!r.ok) { if (r.status < 500) pending = null; throw Error("HTTP " + r.status); }
-  const result = await r.json(); pending = null; return result;
+  if (!r.ok) { if (r.status < 500) intents.delete(path); throw Error("HTTP " + r.status); }
+  const result = await r.json(); intents.delete(path); return result;
 }
 el("approve").onclick = async () => {
   el("approve").disabled = true;
   try {
+    if (!el("private").checked) throw Error("请先确认私密保存位置。");
     const minutes = Number(el("minutes").value);
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw Error("授权时间为 1–60 分钟。");
     const body = JSON.parse(el("scope").textContent);
     body.mode = el("mode").value;
     body.expires_at = new Date(Date.now() + minutes*60000).toISOString();
-    const r = await send("/v1/authorizations/bootstrap", body);
+    const r = await send("/v1/authorizations/bootstrap", body, body.mode + "/" + minutes);
     el("grant").value = r.authorization_id;
     const url = URL.createObjectURL(new Blob([JSON.stringify({...r, origin:location.origin})], {type:"application/json"}));
     const a = document.createElement("a"); a.download = "handoff.json"; a.href = url; a.click();
