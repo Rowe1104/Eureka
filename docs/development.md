@@ -113,7 +113,12 @@ docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUI
 
 ## DEV-011 租约回收与 S1 验收
 
-私有命令 `PostgresExecution.release` 核对当前租约身份与数据库截止时间后关闭本次尝试。`recover_one` 由受信任的项目治理调用方逐次扫描，实际关闭到期或已封止的租约，并在项目、工作流和原政策有效且退避到期后把任务转回 READY。关闭与释放未用预留、保留 UNKNOWN、事件、回执及审计一次提交。认领下一代仍需新的有效许可。运行场景、实库命令、回退与实测证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
+私有命令 `PostgresExecution.release` 核对当前租约身份与数据库截止时间。提交、交还、回收均在关闭事务内追加唯一 `Run.Closed` 和 Outbox，释放普通预留并保留 UNKNOWN。重试使用原政策、冻结计划和全新许可。原政策被替换时，治理扫描以 `policy_changed` 取消仍在租约或退避中的旧任务，保留原 Run、许可和账本。
+
+Compose 服务 `recovery` 运行私有 DARE 命令宿主 `python -m eureka.recovery`。它只加入数据库内部网络。将新的 `RECOVERY_PASSWORD` 放入本地 Compose 环境，与迁移和事件 Worker 的凭据分开。开发迁移容器为该库设置单独的 NOINHERIT 登录；仅此私有宿主可在事务内切换为内核角色。事件 Worker 继续使用独立事件身份。
+
+测试管理员用 `recovery_binding` 显式绑定一个已获准的治理身份。每行保存项目、主体、grant、同意版次、全局代次和项目代次；初始为空。每轮按项目分页，每次调用重新检查实际权限、到期、停止闸门和代次。授权过期或代次变化后须由管理员重新核对绑定。切换应用版本时先停止 `recovery`，保留已有事实、数据库和对象卷。场景、实库命令与证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
+
 
 ## 隔离验收
 
