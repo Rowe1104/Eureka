@@ -45,6 +45,22 @@ def upgrade() -> None:
             project_id uuid, lease_id uuid, secret_hash bytea NOT NULL, deadline timestamptz NOT NULL,
             PRIMARY KEY(project_id,lease_id), FOREIGN KEY(project_id,lease_id) REFERENCES lease(project_id,id)
         );
+        -- Keep the signed grant and the registered executor in the same transaction.
+        -- The gateway role cannot update claim_limit directly or raise an existing limit.
+        CREATE FUNCTION narrow_arp_claim_limit() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+        BEGIN
+            UPDATE public.grant_record
+               SET claim_limit=least(claim_limit,(NEW.effective->'limits'->>'max_tasks')::bigint)
+             WHERE project_id=NEW.project_id AND id=NEW.id AND actor_id=NEW.agent_id
+               AND grantor_id=NEW.owner_id;
+            IF NOT FOUND THEN RAISE EXCEPTION 'missing enrolled grant'; END IF;
+            RETURN NULL;
+        END $$;
+        REVOKE ALL ON FUNCTION narrow_arp_claim_limit() FROM PUBLIC;
+        CREATE TRIGGER registered_claim_limit AFTER UPDATE OF effective ON arp_consent
+            FOR EACH ROW WHEN (NEW.effective IS NOT NULL)
+            EXECUTE FUNCTION narrow_arp_claim_limit();
         DO $m$ DECLARE r text := quote_ident('eureka_kernel_' ||
             (SELECT oid FROM pg_database WHERE datname=current_database()));
         BEGIN
@@ -70,4 +86,5 @@ def downgrade() -> None:
         EXECUTE 'REVOKE INSERT ON executor_profile,executor_limit FROM ' || r;
         EXECUTE 'REVOKE UPDATE(expires_at) ON lease FROM ' || r; END $$""")
     op.execute("DROP TABLE arp_attempt,arp_receipt,arp_token,arp_consent")
+    op.execute("DROP FUNCTION narrow_arp_claim_limit()")
     events(PREVIOUS)

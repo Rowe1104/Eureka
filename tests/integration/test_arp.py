@@ -131,7 +131,7 @@ async def participant(
         )
         return result["VersionId"], hashlib.sha256(raw).hexdigest(), len(raw)
 
-    t = trial(database, (1,), public_object=public_object)
+    t = trial(database, (1, 1), public_object=public_object)
     ctx = t.ctx
     agent = uuid4()
     with psycopg.connect(database) as db:
@@ -163,13 +163,13 @@ async def participant(
         digest(owner),
         agent,
         t.research.policy,
-        limits,
+        {**limits, "max_tasks": 3},
         ("counter",),
         "material@1",
         "store@1",
         uuid4(),
         {"input": "fixed", "grader": "fresh"},
-        ("p1",),
+        ("p1", "p2"),
     )
     ledger = OfflineLedger(tmp_path)
     host = OfflineARP(
@@ -304,7 +304,13 @@ async def test_join_refusal_identity_and_expiry(database: str, participant: Part
 @pytest.mark.parametrize("submit", [True, False], ids=["submit", "release"])
 async def test_ordinary_round_trip(database: str, participant: Participant, submit: bool) -> None:
     p = participant
+    if not submit:
+        p.consent.update(mode="timed", limits={**p.consent["limits"], "max_tasks": 3})
     token, gid = await p.join()
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT claim_limit FROM grant_record WHERE id=%s", (gid,)
+        ).fetchone() == (1,)
     headers = {"Authorization": "Bearer " + token}
     assert check(await p.client.get("/v1/tasks", headers=headers), 200, "TaskPage") == {"items": []}
     PostgresDecisions(database).decide(next_command(p.trial.ctx, 0))
@@ -327,8 +333,10 @@ async def test_ordinary_round_trip(database: str, participant: Participant, subm
     )
     binding = lease["binding"]
     proof = lease["lease_token"]
+    read_key = uuid4().hex
     context_headers = {
         **headers,
+        "Idempotency-Key": read_key,
         "X-Lease-Id": binding["lease_id"],
         "X-Fencing-Token": str(binding["fencing_token"]),
         "X-Lease-Token": proof,
@@ -344,6 +352,10 @@ async def test_ordinary_round_trip(database: str, participant: Participant, subm
         await p.client.get(route + "/context", headers=context_headers), 200, "TaskContext"
     )
     assert [i["content"] for i in context["items"]] == ['{"observation":1}']
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT count(*) FROM arp_receipt WHERE key=%s", (read_key,)
+        ).fetchone() == (0,)
     lease_path = "/v1/leases/" + binding["lease_id"]
     assert (
         check(await p.post(lease_path + "/heartbeat", token, binding, proof=proof), 200, "Lease")[
@@ -414,6 +426,16 @@ async def test_ordinary_round_trip(database: str, participant: Participant, subm
         == receipt["receipt_id"]
     )
     assert check(await p.post(lease_path + "/heartbeat", token, binding, proof=proof), 410, "Error")
+    assert (
+        check(await p.client.get(route + "/context", headers=context_headers), 410, "Error")["code"]
+        == "STALE_LEASE"
+    )
+    if not submit:
+        PostgresDecisions(database).decide(next_command(p.trial.ctx, 1))
+        with psycopg.connect(database) as db:
+            assert db.execute(
+                "SELECT count(*) FROM research_permit WHERE state='ISSUED'"
+            ).fetchone() == (0,)
     revoke = "/v1/authorizations/" + gid + "/revoke"
     assert (
         check(await p.post(revoke, p.owner, {"reason": "withdraw"}), 200, "Revocation")[

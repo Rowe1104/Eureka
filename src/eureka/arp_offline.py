@@ -269,7 +269,7 @@ def create_offline_apps(
                 call = Call(
                     op,
                     rid,
-                    header(request, "Idempotency-Key"),
+                    header(request, "Idempotency-Key") if request.method == "POST" else "",
                     bearer,
                     header(request, "X-Lease-Token"),
                     body,
