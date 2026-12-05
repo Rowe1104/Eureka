@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
 from starlette.concurrency import run_in_threadpool
 
+from eureka.arp_sessions import SESSION_OPERATIONS, OfflineSessions
 from eureka.dare.arp import Call, OfflineARP
 from eureka.dare.arp_access import Fields
 from eureka.dare.domain.authority import Rejected
@@ -75,6 +76,17 @@ ERRORS = {
     "hash_mismatch": (422, "HASH_MISMATCH"),
     "checkpoint_invalid": (422, "CHECKPOINT_INVALID"),
     "schema_invalid": (422, "SCHEMA_INVALID"),
+    "stale_session": (410, "STALE_SESSION"),
+    "world_not_delegated": (403, "SCOPE_DENIED"),
+    "action_sequence": (409, "ACTION_SEQUENCE"),
+    "action_schema": (422, "SCHEMA_INVALID"),
+    "session_exists": (409, "VERSION_CONFLICT"),
+    "execution_uncertain": (409, "EXECUTION_UNCERTAIN"),
+    "pending_action": (409, "EXECUTION_UNCERTAIN"),
+    "unverified_checkpoint": (422, "CHECKPOINT_INVALID"),
+    "budget_bounds_unknown": (409, "BUDGET_EXHAUSTED"),
+    "exposure_exceeds_reservation": (409, "BUDGET_EXHAUSTED"),
+    "budget_window_closed": (409, "BUDGET_EXHAUSTED"),
     "unavailable": (503, "UNAVAILABLE"),
 }
 
@@ -149,9 +161,16 @@ def header(request: Request, name: str) -> str:
 
 
 def create_offline_apps(
-    host: OfflineARP, contract: Path, origin: str, objects_origin: str
+    host: OfflineARP,
+    contract: Path,
+    origin: str,
+    objects_origin: str,
+    *,
+    sessions: OfflineSessions | None = None,
 ) -> tuple[FastAPI, FastAPI]:
     """Explicit composition. The normal service and the object origin have separate routes."""
+    if sessions is not None and sessions.project != host.member.owner.project:
+        raise ValueError("Session host and ARP project must agree")
     if origin == objects_origin or any(
         urlsplit(x).scheme != "https"
         or not urlsplit(x).hostname
@@ -275,7 +294,10 @@ def create_offline_apps(
                     body,
                     query,
                 )
-                result = await run_in_threadpool(host.dispatch, call, objects_origin)
+                if sessions is not None and op in SESSION_OPERATIONS:
+                    result = await run_in_threadpool(sessions.dispatch, call)
+                else:
+                    result = await run_in_threadpool(host.dispatch, call, objects_origin)
                 return JSONResponse(
                     result, status_code=status, headers={"Cache-Control": "no-store"}
                 )
@@ -288,7 +310,9 @@ def create_offline_apps(
 
     for path, operations in spec["paths"].items():
         for method, operation in operations.items():
-            if operation["operationId"] in OPERATIONS:
+            if operation["operationId"] in OPERATIONS or (
+                sessions is not None and operation["operationId"] in SESSION_OPERATIONS
+            ):
                 api.add_api_route(
                     path,
                     handler(operation),

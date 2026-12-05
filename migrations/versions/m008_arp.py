@@ -23,6 +23,14 @@ def events(values: str) -> None:
         ADD CONSTRAINT domain_event_event_type_check CHECK(event_type IN ({values}))""")
 
 
+def session_schema_present() -> bool:
+    return bool(
+        op.get_bind()
+        .exec_driver_sql("SELECT to_regclass('public.session_plan') IS NOT NULL")
+        .scalar_one()
+    )
+
+
 def upgrade() -> None:
     op.execute("""
         CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -74,7 +82,8 @@ def upgrade() -> None:
         op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         op.execute(f"""CREATE POLICY current_project ON {table}
             USING(project_id=nullif(current_setting('eureka.project_id',true),'')::uuid)""")
-    events(PREVIOUS + ",'Task.Started'")
+    if not session_schema_present():
+        events(PREVIOUS + ",'Task.Started'")
 
 
 def downgrade() -> None:
@@ -87,4 +96,5 @@ def downgrade() -> None:
         EXECUTE 'REVOKE UPDATE(expires_at) ON lease FROM ' || r; END $$""")
     op.execute("DROP TABLE arp_attempt,arp_receipt,arp_token,arp_consent")
     op.execute("DROP FUNCTION narrow_arp_claim_limit()")
-    events(PREVIOUS)
+    if not session_schema_present():
+        events(PREVIOUS)

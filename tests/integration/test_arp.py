@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import secrets
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -13,19 +13,24 @@ import httpx
 import psycopg
 import pytest
 import yaml  # type: ignore[import-untyped]
+from alembic import command
+from alembic.config import Config
 from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
 from mypy_boto3_s3 import S3Client
 
 from eureka.arp_offline import create_offline_apps
+from eureka.arp_sessions import OfflineSessions, RunDelegation
 from eureka.dare.arp import OfflineARP
 from eureka.dare.arp_access import Enrollment, Fields, digest
 from eureka.dare.domain.authority import DenyFact, VerifiedReceipt
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_decisions import PostgresDecisions
+from eureka.dare.postgres_execution import PostgresExecution
 from eureka.material_buckets import MATERIALS, QUARANTINE
 
 from .authority_support import next_command
-from .test_decisions import Trial, trial
+from .test_decisions import Trial, discover, trial
+from .test_migration_heads import snapshot
 
 CONTRACT = next(Path("docs").rglob("openapi.yaml"))
 ORIGIN, OBJECTS = "https://arp.test", "https://objects.test"
@@ -120,7 +125,10 @@ class Participant:
 
 @pytest.fixture
 async def participant(
-    database: str, objects: tuple[S3Client, S3Client], tmp_path: Path
+    database: str,
+    objects: tuple[S3Client, S3Client],
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
 ) -> AsyncIterator[Participant]:
     admin, proxy = objects
 
@@ -131,7 +139,13 @@ async def participant(
         )
         return result["VersionId"], hashlib.sha256(raw).hexdigest(), len(raw)
 
-    t = trial(database, (1, 1), public_object=public_object)
+    controlled = getattr(request, "param", None) == "controlled"
+    t = trial(
+        database,
+        (2, 2) if controlled else (1, 1),
+        units_for_step=("action", "world_tick") if controlled else ("actions", "seconds"),
+        public_object=public_object,
+    )
     ctx = t.ctx
     agent = uuid4()
     with psycopg.connect(database) as db:
@@ -209,6 +223,291 @@ async def participant(
         httpx.AsyncClient(transport=httpx.ASGITransport(app=storage), base_url=OBJECTS) as bucket,
     ):
         yield Participant(client, bucket, host, ledger, t, owner, consent, registration)
+
+
+@pytest.mark.parametrize("database", ["m008_arp"], indirect=True)
+async def test_arp_history_survives_session_merge(database: str, participant: Participant) -> None:
+    p = participant
+    token, _ = await p.join()
+    PostgresDecisions(database).decide(next_command(p.trial.ctx, 0))
+    tasks = check(
+        await p.client.get("/v1/tasks", headers={"Authorization": "Bearer " + token}),
+        200,
+        "TaskPage",
+    )
+    task = tasks["items"][0]
+    route = "/v1/tasks/" + task["task_id"] + "/claim"
+    body = {"expected_version": task["row_version"], "policy_version": task["policy_version"]}
+    key = uuid4().hex
+    lease = check(await p.post(route, token, body, key), 201, "Lease")
+    binding = lease["binding"]
+    check(
+        await p.post(
+            "/v1/leases/" + binding["lease_id"] + "/heartbeat",
+            token,
+            binding,
+            proof=lease["lease_token"],
+        ),
+        200,
+        "Lease",
+    )
+    tables = (
+        "arp_consent",
+        "arp_attempt",
+        "arp_token",
+        "arp_receipt",
+        "lease",
+        "run",
+        "reservation",
+        "domain_event",
+    )
+    with psycopg.connect(database) as db:
+        before = snapshot(db, tables)
+        assert all(before.values())
+    command.upgrade(Config("alembic.ini"), "head")
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("m009_merge_arp_sessions",)
+        ]
+        assert db.execute("SELECT to_regclass('session_plan') IS NOT NULL").fetchone() == (True,)
+        assert snapshot(db, tables) == before
+    assert check(await p.post(route, token, body, key), 201, "Lease") == lease
+    # Remove only the empty session branch. Its downgrade must keep Task.Started.
+    command.downgrade(Config("alembic.ini"), "m008_sessions@m007_decisions")
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("m008_arp",)]
+        assert snapshot(db, tables) == before
+    command.upgrade(Config("alembic.ini"), "head")
+
+
+@pytest.mark.parametrize("participant", ["controlled"], indirect=True)
+@pytest.mark.parametrize("lose_receipt", [False, True], ids=["committed", "uncertain"])
+async def test_delegated_session_protocol(
+    database: str, participant: Participant, lose_receipt: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = participant
+    ctx = p.trial.ctx
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE executor_profile SET online=true,kind='controlled_program' WHERE grant_id=%s",
+            (ctx.grant,),
+        )
+        db.execute("""INSERT INTO session_plan SELECT project_id,policy_id,id::text,'counter@1',2,2
+                    FROM research_template WHERE task_type IN ('p1','p2')""")
+    PostgresDecisions(database).decide(next_command(ctx, 0))
+    execution = PostgresExecution(database)
+    ctx, claim = discover(execution, ctx)
+    attempt = execution.claim(ctx, claim).attempt
+    secret = secrets.token_urlsafe()
+    delegation = RunDelegation(
+        ctx,
+        claim.workflow,
+        claim.task,
+        attempt,
+        digest(secret),
+        datetime.now(UTC) + timedelta(minutes=5),
+    )
+    expired = secrets.token_urlsafe()
+    expired_run = replace(
+        delegation,
+        attempt=replace(attempt, run=uuid4()),
+        executor_digest=digest(expired),
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    other = secrets.token_urlsafe()
+    other_run = replace(
+        delegation, attempt=replace(attempt, run=uuid4()), executor_digest=digest(other)
+    )
+    sessions = OfflineSessions(
+        database, ctx.project, secrets.token_bytes(32), (delegation, other_run, expired_run)
+    )
+    app, _ = create_offline_apps(p.host, CONTRACT, ORIGIN, OBJECTS, sessions=sessions)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
+        p = replace(p, client=client)
+        route = "/v1/sessions"
+        binding = {
+            "run_id": str(attempt.run),
+            "lease_id": str(attempt.lease),
+            "fencing_token": attempt.generation,
+        }
+        body = {"binding": binding, "task_id": str(claim.task), "world_ref": "counter@1"}
+        key = uuid4().hex
+        assert (
+            check(await p.post(route, p.owner, body), 401, "Error")["code"] == "INVALID_CREDENTIAL"
+        )
+        assert (
+            check(
+                await p.post(
+                    route,
+                    expired,
+                    {**body, "binding": {**binding, "run_id": str(expired_run.attempt.run)}},
+                ),
+                401,
+                "Error",
+            )["code"]
+            == "INVALID_CREDENTIAL"
+        )
+        assert (
+            check(
+                await p.post(
+                    route,
+                    secret,
+                    {**body, "binding": {**binding, "fencing_token": attempt.generation + 1}},
+                ),
+                410,
+                "Error",
+            )["code"]
+            == "STALE_LEASE"
+        )
+        assert (
+            check(await p.post(route, secret, {**body, "task_id": str(uuid4())}), 404, "Error")[
+                "code"
+            ]
+            == "NOT_FOUND"
+        )
+        assert (
+            check(
+                await p.post(route, secret, {**body, "checkpoint_ref": str(uuid4())}), 422, "Error"
+            )["code"]
+            == "CHECKPOINT_INVALID"
+        )
+        grant = check(await p.post(route, secret, body, key), 201, "SessionGrant")
+        assert check(await p.post(route, secret, body, key), 201, "SessionGrant") == grant
+        assert check(await p.post(route, secret, body), 409, "Error")["code"] == "VERSION_CONFLICT"
+        sid, token = grant["session_id"], grant["session_token"]
+        route += "/" + sid
+        headers = {"Authorization": "Bearer " + token}
+        duplicated = [("Authorization", "Bearer " + token), ("Authorization", "Bearer " + secret)]
+        assert (
+            check(await client.get(route, headers=duplicated), 400, "Error")["code"]
+            == "BAD_REQUEST"
+        )
+        initial = check(await client.get(route, headers=headers), 200, "SessionView")
+        assert initial["observation"] == {"position": 0} and initial["next_action_seq"] == 1
+        assert check(await client.get(route, headers=headers), 200, "SessionView") == initial
+        assert (
+            check(await client.get("/v1/sessions/" + str(uuid4()), headers=headers), 404, "Error")[
+                "code"
+            ]
+            == "NOT_FOUND"
+        )
+        assert (
+            check(
+                await client.get(route, headers={"Authorization": "Bearer " + token + "0"}),
+                401,
+                "Error",
+            )["code"]
+            == "INVALID_CREDENTIAL"
+        )
+        action = {"action_seq": 1, "session_id": sid, "action": {"delta": 1}}
+        path = route + "/actions"
+        assert (
+            check(await p.post(path, secret, action), 401, "Error")["code"] == "INVALID_CREDENTIAL"
+        )
+        assert (
+            check(await p.post(path, token, {**action, "session_id": str(uuid4())}), 400, "Error")[
+                "code"
+            ]
+            == "BAD_REQUEST"
+        )
+        assert (
+            check(await p.post(path, token, {**action, "action_seq": 2}), 409, "Error")["code"]
+            == "ACTION_SEQUENCE"
+        )
+        assert (
+            check(await p.post(path, token, {**action, "action": {"delta": 99}}), 422, "Error")[
+                "code"
+            ]
+            == "SCHEMA_INVALID"
+        )
+        key = uuid4().hex
+        if lose_receipt:
+            from eureka.dare.domain.authority import CommandContext
+            from eureka.dare.postgres_sessions import PostgresSessions
+
+            send = PostgresSessions._send
+
+            def lose_after_execution(
+                host: PostgresSessions, ctx: CommandContext, sid: UUID, command: UUID, attempt: int
+            ) -> None:
+                send(host, ctx, sid, command, attempt)
+                raise TimeoutError
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PostgresSessions, "_send", lose_after_execution)
+                assert (
+                    check(await p.post(path, token, action, key), 409, "Error")["code"]
+                    == "EXECUTION_UNCERTAIN"
+                )
+            for retry in (key, uuid4().hex):
+                assert (
+                    check(await p.post(path, token, action, retry), 409, "Error")["code"]
+                    == "EXECUTION_UNCERTAIN"
+                )
+            with psycopg.connect(database) as db:
+                assert db.execute(
+                    "SELECT (SELECT count(*) FROM action_dispatch),(SELECT count(*) FROM world_report),state FROM experiment_action"
+                ).fetchone() == (1, 1, "UNKNOWN")
+            assert (
+                check(await client.get(route, headers=headers), 200, "SessionView")["status"]
+                == "suspended"
+            )
+            return
+        receipt = check(await p.post(path, token, action, key), 200, "ActionReceipt")
+        assert receipt["observation"] == {"position": 1}
+        assert check(await p.post(path, token, action, key), 200, "ActionReceipt") == receipt
+        assert check(await p.post(path, token, action), 200, "ActionReceipt") == receipt
+        assert (
+            check(
+                await p.post(path, token, {**action, "action": {"delta": -1}}, key), 409, "Error"
+            )["code"]
+            == "IDEMPOTENCY_MISMATCH"
+        )
+        assert (
+            check(await p.post(path, token, {**action, "action": {"delta": -1}}), 409, "Error")[
+                "code"
+            ]
+            == "ACTION_SEQUENCE"
+        )
+        close = {"binding": binding, "reason": "completed"}
+        assert (
+            check(await p.post(route + "/close", token, close), 401, "Error")["code"]
+            == "INVALID_CREDENTIAL"
+        )
+        assert (
+            check(
+                await p.post(
+                    route + "/close",
+                    other,
+                    {**close, "binding": {**binding, "run_id": str(other_run.attempt.run)}},
+                ),
+                404,
+                "Error",
+            )["code"]
+            == "NOT_FOUND"
+        )
+        key = uuid4().hex
+        closed = check(await p.post(route + "/close", secret, close, key), 200, "SessionView")
+        assert closed["status"] == "closed"
+        assert (
+            check(await p.post(route + "/close", secret, close, key), 200, "SessionView") == closed
+        )
+        assert (
+            check(await p.post(path, token, {**action, "action_seq": 2}), 410, "Error")["code"]
+            == "STALE_SESSION"
+        )
+        assert (await p.post(route + "/retry", secret, action)).status_code == 404
+        with psycopg.connect(database) as db:
+            assert db.execute(
+                "SELECT (SELECT count(*) FROM action_dispatch),(SELECT count(*) FROM world_report),(SELECT count(*) FROM experiment_action)"
+            ).fetchone() == (1, 1, 1)
+            assert db.execute("SELECT state FROM run WHERE id=%s", (attempt.run,)).fetchone() == (
+                "running",
+            )
+            db.execute(
+                "UPDATE grant_record SET expires_at=clock_timestamp() WHERE id=%s", (ctx.grant,)
+            )
+        assert check(await client.get(route, headers=headers), 403, "Error")["code"] == "REVOKED"
 
 
 async def test_join_refusal_identity_and_expiry(database: str, participant: Participant) -> None:

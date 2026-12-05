@@ -164,6 +164,20 @@ def negative(c: Case) -> tuple[UUID, int]:
     return c.current()
 
 
+@pytest.mark.parametrize("database", ["m008_sessions"], indirect=True)
+def test_session_history_survives_arp_merge(case: Case) -> None:
+    receipt = case.step()
+    before = snapshot(case)
+    migrations.upgrade(Config("alembic.ini"), "head")
+    with psycopg.connect(case.db) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            ("m009_merge_arp_sessions",)
+        ]
+        assert db.execute("SELECT to_regclass('arp_consent') IS NOT NULL").fetchone() == (True,)
+    assert snapshot(case) == before
+    assert case.step() == receipt
+
+
 def test_normal_entry_replay_and_checkpoint(case: Case) -> None:
     c = case
     key = next_command(c.ctx, 4)
