@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
 from starlette.concurrency import run_in_threadpool
 
+from eureka.arp_evidence import EVIDENCE_OPERATIONS, OfflineEvidence
 from eureka.arp_sessions import SESSION_OPERATIONS, OfflineSessions
 from eureka.dare.arp import Call, OfflineARP
 from eureka.dare.arp_access import Fields
@@ -87,6 +88,16 @@ ERRORS = {
     "budget_bounds_unknown": (409, "BUDGET_EXHAUSTED"),
     "exposure_exceeds_reservation": (409, "BUDGET_EXHAUSTED"),
     "budget_window_closed": (409, "BUDGET_EXHAUSTED"),
+    "incomparable_conditions": (409, "INDEPENDENCE_UNMET"),
+    "independence_unmet": (409, "INDEPENDENCE_UNMET"),
+    "reopen_condition_unmet": (409, "INDEPENDENCE_UNMET"),
+    "invalid_analysis_mode": (422, "SCHEMA_INVALID"),
+    "invalid_snapshot": (422, "SCHEMA_INVALID"),
+    "illegal_lead_transition": (422, "SCHEMA_INVALID"),
+    "missing_reason": (422, "SCHEMA_INVALID"),
+    "missing_discriminator": (422, "SCHEMA_INVALID"),
+    "missing_reopen_conditions": (422, "SCHEMA_INVALID"),
+    "cyclic_claim_ancestry": (422, "SCHEMA_INVALID"),
     "unavailable": (503, "UNAVAILABLE"),
 }
 
@@ -167,10 +178,13 @@ def create_offline_apps(
     objects_origin: str,
     *,
     sessions: OfflineSessions | None = None,
+    evidence: OfflineEvidence | None = None,
 ) -> tuple[FastAPI, FastAPI]:
     """Explicit composition. The normal service and the object origin have separate routes."""
     if sessions is not None and sessions.project != host.member.owner.project:
         raise ValueError("Session host and ARP project must agree")
+    if evidence is not None and evidence.project != host.member.owner.project:
+        raise ValueError("Evidence host and ARP project must agree")
     if origin == objects_origin or any(
         urlsplit(x).scheme != "https"
         or not urlsplit(x).hostname
@@ -296,6 +310,8 @@ def create_offline_apps(
                 )
                 if sessions is not None and op in SESSION_OPERATIONS:
                     result = await run_in_threadpool(sessions.dispatch, call)
+                elif evidence is not None and op in EVIDENCE_OPERATIONS:
+                    result = await run_in_threadpool(evidence.dispatch, call)
                 else:
                     result = await run_in_threadpool(host.dispatch, call, objects_origin)
                 return JSONResponse(
@@ -310,8 +326,10 @@ def create_offline_apps(
 
     for path, operations in spec["paths"].items():
         for method, operation in operations.items():
-            if operation["operationId"] in OPERATIONS or (
-                sessions is not None and operation["operationId"] in SESSION_OPERATIONS
+            if (
+                operation["operationId"] in OPERATIONS
+                or (sessions is not None and operation["operationId"] in SESSION_OPERATIONS)
+                or (evidence is not None and operation["operationId"] in EVIDENCE_OPERATIONS)
             ):
                 api.add_api_route(
                     path,
