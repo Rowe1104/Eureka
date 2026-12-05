@@ -22,6 +22,8 @@ from eureka.dare.domain.materials import (
 )
 from eureka.dare.domain.workflow import TaskState, WorkflowState
 from eureka.dare.materials import MaterialStore, verify
+from eureka.dare.method_store import permitted as method_permitted
+from eureka.dare.method_store import task_package
 from eureka.dare.postgres import (
     Grant,
     PostgresAuthority,
@@ -123,6 +125,8 @@ def live_attempt(
     workflow: UUID,
     task: UUID,
     attempt: Attempt,
+    *,
+    releasing: bool = False,
 ) -> LiveAttempt:
     head = _lock_head(db, ctx.project, workflow)
     if head is None or head.state != WorkflowState.ACTIVE:
@@ -167,6 +171,8 @@ def live_attempt(
         raise Rejected("stale_attempt")
     if version != ctx.expected_version:
         raise Rejected("version_conflict")
+    if not releasing and not method_permitted(db, ctx.project, task_package(db, ctx.project, task)):
+        raise Rejected("method_not_active")
     return LiveAttempt(TaskState(state), version, policy, min(row[0], grant.expires_at))
 
 

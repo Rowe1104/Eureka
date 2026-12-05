@@ -173,7 +173,9 @@ class PostgresLeaseRecovery(PostgresMaterials):
         with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
             if original := _replay(db, ctx, request, grant):
                 return original
-            live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
+            live = live_attempt(
+                db, ctx, project.policy_id, grant, workflow, task, attempt, releasing=True
+            )
             event = _close(
                 db,
                 ctx,

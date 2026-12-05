@@ -74,7 +74,7 @@ def task_package(db: Connection, project: UUID, task: UUID) -> dict[str, Any]:
     row = db.execute(
         """SELECT i.package FROM decision_task d JOIN research_intent i
         ON (i.project_id,i.id)=(d.project_id,d.intent_id)
-        WHERE d.project_id=%s AND d.task_id=%s""",
+        WHERE d.project_id=%s AND d.task_id=%s AND i.package ? 'method_stage'""",
         (project, task),
     ).fetchone()
     return row[0] if row else {}

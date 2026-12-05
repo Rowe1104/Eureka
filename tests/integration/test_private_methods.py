@@ -33,7 +33,7 @@ from .test_research import setup_case, template
 from .test_synthetic_acceptance import Cycle, configure
 
 
-@pytest.mark.parametrize("scenario", ["revoke", "reuse", "wrong_score", "timeout"])
+@pytest.mark.parametrize("scenario", ["revoke", "reuse", "wrong_score", "timeout", "family_budget"])
 def test_private_method_lifecycle(
     database: str,
     objects: tuple[S3Client, S3Client],
@@ -113,6 +113,12 @@ def test_private_method_lifecycle(
         event = cycle.research.record_proposal(cmd, c.goal.id, body)
         receipt = cycle.research.proposal_receipt(ctx, event)
         _, gap, status = receipt.steps[0]
+        if scenario == "family_budget":
+            db.execute(
+                """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,window_ref,
+                starts_at,ends_at,limit_units) VALUES (%s,%s,'resource',%s,'method_attempt',0,%s,'-infinity','infinity',1)""",
+                (ctx.project, uuid4(), receipt.proposal, uuid4()),
+            )
         assert status == "missing_template"
         assert db.execute("SELECT count(*) FROM task").fetchone() == (0,)
         method, version = uuid4(), uuid4()
@@ -184,8 +190,9 @@ def test_private_method_lifecycle(
         assert cycle.execution.execute_private_method(
             live, run.claim.workflow, run.claim.task, run.attempt
         ) in (6, 8)
-        cycle.execution.submit(
-            next_command(live, live.expected_version),
+        submit = next_command(live, live.expected_version)
+        submitted_event = cycle.execution.submit(
+            submit,
             run.claim.workflow,
             run.claim.task,
             run.attempt,
@@ -223,6 +230,18 @@ def test_private_method_lifecycle(
             return
         assert (state, record["outcome"]) == ("TESTED", "pass")
         service.decide(next_command(review, 3), version, "pilot", "positive and negative matched")
+        if scenario == "family_budget":
+            cycle.decisions.decide(next_command(ctx, 0))
+            assert db.execute("""SELECT scope_ref,spent,limit_units FROM budget_account WHERE unit_ref='method_attempt'
+                ORDER BY limit_units""").fetchall() == [
+                (receipt.proposal, 1, 1),
+                (ctx.project, 1, 4),
+            ]
+            assert db.execute(
+                "SELECT count(*) FROM research_permit WHERE state='ISSUED'"
+            ).fetchone() == (0,)
+            assert not any(o.resources.claimable for o in cycle.execution.list_tasks(ctx))
+            return
         with pytest.raises(Rejected, match="independent_method_review"):
             service.decide(next_command(review, 4), version, "formal", "self review")
         service.decide(next_command(formal, 4), version, "formal", "independent protocol approval")
@@ -247,6 +266,35 @@ def test_private_method_lifecycle(
             assert db.execute(
                 "SELECT spent FROM budget_account WHERE unit_ref='method_attempt'"
             ).fetchone() == (2,)
+            staged = stage_result(
+                cycle.execution, reuse_ctx, reused.claim.workflow, reused.claim.task, reused.attempt
+            )
+            service.decide(
+                next_command(review, 5), version, "revoke", "after staging before submit"
+            )
+            with pytest.raises(Rejected, match="method_not_active"):
+                cycle.execution.submit(
+                    next_command(reuse_ctx, reuse_ctx.expected_version),
+                    reused.claim.workflow,
+                    reused.claim.task,
+                    reused.attempt,
+                    staged,
+                )
+            assert db.execute(
+                "SELECT count(*) FROM artifact_version WHERE producer_run=%s", (reused.attempt.run,)
+            ).fetchone() == (0,)
+            assert (
+                cycle.execution.submit(
+                    submit, run.claim.workflow, run.claim.task, run.attempt, ticket
+                )
+                == submitted_event
+            )
+            cycle.execution.release(
+                next_command(reuse_ctx, reuse_ctx.expected_version),
+                reused.claim.workflow,
+                reused.claim.task,
+                reused.attempt,
+            )
             return
         for role, subject in (("approve", formal), ("generate", review)):
             db.execute(
