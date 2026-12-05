@@ -203,14 +203,18 @@ def _window_facts(db: Connection, project: UUID) -> dict[str, dict[str, Any]]:
 
 
 def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
-    strategy = db.execute(
-        """SELECT id,rotation,primary_unit,low_max,middle_max,ttl_seconds,cooldown_seconds
-        FROM decision_policy WHERE project_id=%s AND policy_id=%s ORDER BY revision DESC LIMIT 1""",
-        (ctx.project, policy),
-    ).fetchone()
+    query = """SELECT id,rotation,primary_unit,low_max,middle_max,ttl_seconds,cooldown_seconds,ranker
+        FROM active_decision_policy WHERE project_id=%s AND policy_id=%s"""
+    if _one(db.execute("SELECT to_regclass('active_decision_policy')"))[0] is None:
+        # Deployed pre-M013 databases have only approved DEV-013 configurations.
+        # Fail closed for M013 rows if its activation view is ever missing.
+        query = """SELECT id,rotation,primary_unit,low_max,middle_max,ttl_seconds,cooldown_seconds,'score@1'
+            FROM decision_policy p WHERE project_id=%s AND policy_id=%s AND NOT (to_jsonb(p) ? 'ranker')
+            ORDER BY revision DESC LIMIT 1"""
+    strategy = db.execute(query, (ctx.project, policy)).fetchone()
     if not strategy:
         raise Rejected("decision_policy_required")
-    strategy_id, rotation, unit, low, middle, ttl, cooldown = strategy
+    strategy_id, rotation, unit, low, middle, ttl, cooldown, ranker = strategy
     version, cursor = _one(
         db.execute(
             "SELECT version,cursor_position FROM research_decision_head WHERE project_id=%s",
@@ -347,22 +351,22 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
         AND event_type=ANY(%s) GROUP BY aggregate_type,aggregate_id ORDER BY aggregate_type,aggregate_id""",
         (ctx.project, REGISTRY["consumers"]["Decision"]),
     ).fetchall()
-    return Pool(
-        Snapshot(
-            policy=str(policy),
-            global_generation=ctx.global_generation,
-            project_generation=ctx.project_generation,
-            strategy=str(strategy_id),
-            primary_unit=unit,
-            ttl_seconds=ttl,
-            cooldown_seconds=cooldown,
-            rotation=rotation,
-            low_max=low,
-            middle_max=middle,
-            cursor=cursor,
-            watermarks=[[kind, str(key), ver] for kind, key, ver in marks],
-            candidates=candidates,
-        ),
-        version,
-        ttl,
+    snapshot = Snapshot(
+        policy=str(policy),
+        global_generation=ctx.global_generation,
+        project_generation=ctx.project_generation,
+        strategy=str(strategy_id),
+        primary_unit=unit,
+        ttl_seconds=ttl,
+        cooldown_seconds=cooldown,
+        rotation=rotation,
+        low_max=low,
+        middle_max=middle,
+        cursor=cursor,
+        watermarks=[[kind, str(key), ver] for kind, key, ver in marks],
+        candidates=candidates,
     )
+    # Preserve the exact guard digest of already-issued DEV-013 permits.
+    if ranker != "score@1":
+        snapshot["ranker"] = ranker
+    return Pool(snapshot, version, ttl)

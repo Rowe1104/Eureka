@@ -1,5 +1,15 @@
 # S0 开发环境
 
+## DEV-020 私有策略命令
+
+`PostgresStrategies` 接受已认证的项目命令上下文。项目管理员调用 `propose(ctx, ranker)` 冻结基线、候选、轮换、种子、预算、合成场景及退化阈值，随后调用 `evaluate(ctx, candidate)` 运行同场对照。另一名管理员用 `results(ctx, evaluation)` 查看持久化结果，再以 `review(ctx, candidate, assessment)` 独立签署。留出对照超出阈值时，宿主保存失败结果。每项写入均使用独立的 command_id，重试沿用原 ID。
+
+持有效 `policy:write` 授权的治理主体调用 `activate(ctx, strategy, reason)`，首次激活的 expected_version 为 0，后续传当前激活版次。候选作者不能批准自己的候选。激活历史版本使用同一命令，追加新记录。项目锁串行化激活、选题提交和认领。未消费许可在切换事务内关闭，下一轮重评，已消费的 Run 和账目继续绑定原轮次。
+
+TC-29 使用 DEV-018 的已签名行为协议观察步骤，在空白、真实变化、评分偏差的合成池上比较首版分数、候选及同通道先进先出。变体仅影响通道内排序，`cost-aware@1` 将成本档惩罚从 1 倍改为 3 倍。试验报告保存各臂已选意图、花费、误升级、漏检、发现轮次、最长通道等待和逐场差值。样本限于预登记的六个小场景，结果只用于演示审批流程。
+
+验证入口为 `pytest -v tests/integration/test_strategy_versioning.py`。迁移 `m013_strategy` 保留既有决策快照及许可摘要。有试验或激活历史时保留迁移头与数据卷，使用私有命令恢复已批准策略或向前修复。
+
 ## 启动与关闭
 
 使用 Docker Engine 28 或更新版本和 Docker Compose v2。将仓库根目录的 `.env.example` 复制为 `.env`，保留开发专用凭据，按需修改 API 和 Web 的宿主端口。命令从仓库根目录执行。
