@@ -10,7 +10,7 @@ docker compose -p eureka-dev up --build --detach --wait --wait-timeout 120
 docker compose -p eureka-dev ps --all
 ```
 
-默认 Web 为 `http://127.0.0.1:3000/`，API 进程健康检查为 `http://127.0.0.1:8000/healthz`。覆盖文件只在宿主回环发布这两个入口。PostgreSQL 16 和 SeaweedFS S3 在独立内部网络上运行。开发环境关闭 SeaweedFS 的遥测、WebDAV 和管理界面。API 与 Web 没有存储凭据，Worker 没有容器网络。真实模型调用和业务路由待后续开发。
+默认 Web 为 `http://127.0.0.1:3000/`，API 进程健康检查为 `http://127.0.0.1:8000/healthz`。覆盖文件只在宿主回环发布这两个入口。PostgreSQL 16 和 SeaweedFS S3 在独立内部网络上运行。开发环境关闭 SeaweedFS 的遥测、WebDAV 和管理界面。API 与 Web 没有存储凭据。Worker 只加入数据库内部网络，使用本库独立的事件服务身份。已有开发栈须在本地 `.env` 配置 `EVENT_WORKER_PASSWORD`。真实模型调用和业务路由待后续开发。
 
 SeaweedFS 是本地 S3 兼容实现。开发候选 MinIO 社区版上游已归档，SeaweedFS 按 Apache-2.0 许可提供可固定摘要的官方镜像。对象写入、读取、匿名拒绝和重建持久化由实际 S3 客户端检查；生产存储供应商和细分桶权限待相应 DEV 任务。
 
@@ -70,6 +70,28 @@ M002 的第一段迁移为 `m002_workflow`。节点映射和依赖只能在创�
 M003 的第一段迁移为 `m003_budget`。预算表使用项目 RLS、复合外键、守恒约束与逐效果唯一分录。内核运行角色只读预算配置、封存成本上限和计量依据。隔离测试管理员提供配置、许可及合成凭据。材料授权和能力匹配属 DEV-009/010，回收调度属 DEV-011，真实决策许可及派生流程由后续科研任务接入。当前没有真实执行入口或外部支出。已有账户或上限数据时迁移拒绝降级；回退应用保留迁移头与数据卷，用向前迁移修复。
 
 隔离 PostgreSQL 用例 `tests/integration/test_budget.py` 覆盖 TC-10/32/35 的资源部分。两个任务经单许可依次竞争最后一份额度或并发槽，通过 `pg_blocking_pids` 确认等待，再核对失败方和各账户。认领写入逐点注入故障，结算后按账户重算分录与预留。Compose 的写入、独立开发栈和重建阶段还验证 UNKNOWN 持久化与按原证据结算。
+
+## DEV-008 事件恢复
+
+适用 ADR-001/013、FR-03/07/10/12、INV-010/015/016/017、SEQ-01/12/14、F-05/06 和 MVP-K04。M003 在已有 Outbox 上记录数据库时钟租约、尝试、水位确认、下次投递时间和终止原因。开发迁移容器仅为本库的事件角色开启登录。该角色可发现待投递行，按项目读取权威事件元数据并写消费进度，没有权威业务表写权限。
+
+Worker 根据正式 1.0 注册表路由。每次消费将 Inbox、聚合投影头和待处理作业原子提交，随后单独确认 Outbox。接续作业由项目、消费者、聚合和来源版本、规则版本唯一确定。尚无业务处理器的作业停在 `awaiting_handler`。连续版本每批最多补读 64 条。缺前序、未知版本或类型、信封与权威记录不符时保留原投递及隔离原因。事务失败最多尝试五次并按 2、4、8、16 秒退避。
+
+内部恢复命令在开发栈根目录运行。用项目 UUID、事件 UUID 和新建的命名空间 UUID 替换占位符。
+
+```bash
+docker compose exec worker python -m eureka.worker rebuild PROJECT_UUID NAMESPACE_UUID
+docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUID
+docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUID --namespace NAMESPACE_UUID
+```
+
+同一重建请求复用首次提交的快照成员，仅生成该命名空间的 Projection 回执及聚合水位。业务重投沿用原消费键。检查 `outbox.delivered_at / last_error / terminal_reason`、`event_quarantine` 及 `event_projection.version / event_id` 可区分完成、缺序和隔离。已产生消费历史时保留迁移头与数据卷，停 Worker 后向前修复。空库可用 Alembic 降至 `m003_budget`。
+
+| 用例 | 本切片的实库断言 | 后续责任 |
+| --- | --- | --- |
+| TC-10 | 已提交 Task v3 先投递，补齐 v1/v2。认领预算的六笔账户变化各登记一次 Decision 作业。重投与投影回放保留任务、Run、预留、费用及原回执。 | 材料、匹配及执行由 DEV-009/010 接入，S1 回收由 DEV-011 验收，Session/Action 属 DEV-014。 |
+| TC-13 | Worker 在消费提交后、确认前退出，重领后效果唯一。数据库与 Worker 重启后从持久队列完成原投影快照。空库迁移往返、有消费历史拒绝降级。 | 成对 DB/对象恢复、告警、旧权利封止、RTO/RPO 及生产恢复由 DEV-027 验收。 |
+| TC-33 | 使用已提交的政策、工作流、任务、许可关闭及预算事件。传输副本的未知版本/类型进入隔离，修复后按原键消费。注册表覆盖能力/预算/许可路由并排除决策自唤醒。DEV-006 夹具直接插入首版许可，消费其 v2 关闭记录时隔离缺失前序。 | 能力变化生产端属 DEV-010，真实许可签发及决策重评属 DEV-013，方法候选及激活属 DEV-019。 |
 
 ## 隔离验收
 

@@ -10,6 +10,7 @@
 !tests/**
 !tools/
 !tools/check_contracts.py
+!tools/enable_dev_worker.py
 !docs/
 !docs/**
 !AGENTS.md
