@@ -99,18 +99,19 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "scenario",
+    ("scenario", "database"),
     [
-        "paired",
-        "selection",
-        "same_grader",
-        "unknown",
-        "incomplete",
-        "repeat",
-        "reclaim",
-        "withdrawn",
-        "replication",
+        ("paired", "m009_confirmation"),
+        ("selection", "head"),
+        ("same_grader", "head"),
+        ("unknown", "head"),
+        ("incomplete", "head"),
+        ("repeat", "head"),
+        ("reclaim", "head"),
+        ("withdrawn", "head"),
+        ("replication", "head"),
     ],
+    indirect=["database"],
 )
 def test_confirmation_transactions(database: str, scenario: str) -> None:
     t = trial(database, (1,), budget=8, units_for_step=("action", "world_tick"))
@@ -353,6 +354,13 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
             "SELECT purpose,count(*) FROM sample_exposure GROUP BY purpose ORDER BY purpose"
         ).fetchall() == [("blind_assignment", 2 + int(scenario == "reclaim")), ("scoring", 2)]
     if scenario == "paired":
+        before = host.analysis_record(roles["analyze"], original)
+        command.upgrade(Config("alembic.ini"), "head")
+        assert host.analysis_record(roles["analyze"], original) == before
+        with psycopg.connect(database) as db:
+            assert db.execute(
+                "SELECT version_num,to_regclass('arp_consent') IS NOT NULL FROM alembic_version"
+            ).fetchone() == ("m010_confirmation_arp", True)
         arc["objects"][arc["plan"]["effect_rule_ref"]]["effect_bp"] = 9999
         arc["miss_credit_bp"] = 5000
         new = uuid4()

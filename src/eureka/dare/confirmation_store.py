@@ -68,7 +68,21 @@ def blind_executor(db: Connection, project: UUID, actor: UUID) -> bool:
     ).fetchone()
 
 
+def formal_session(db: Connection, project: UUID, session: UUID) -> bool:
+    return (
+        db.execute(
+            """SELECT 1 FROM experiment_session s JOIN run r ON (r.project_id,r.id)=(s.project_id,s.run_id)
+        JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
+        WHERE s.project_id=%s AND s.id=%s AND t.formal""",
+            (project, session),
+        ).fetchone()
+        is not None
+    )
+
+
 def require_blind_session(db: Connection, ctx: CommandContext, session: UUID) -> None:
+    if not formal_session(db, ctx.project, session):
+        return
     if db.execute(
         """SELECT 1 FROM sample_session s JOIN confirmation_admission a
         ON (a.project_id,a.id)=(s.project_id,s.sample_id) WHERE s.project_id=%s AND s.session_id=%s
