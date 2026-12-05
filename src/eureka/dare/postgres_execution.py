@@ -260,63 +260,125 @@ class PostgresExecution(PostgresLeaseRecovery):
         attempt: Attempt,
         artifact_version: UUID,
     ) -> UUID:
-        request = _request(ctx, "submit", [workflow, task, asdict(attempt), artifact_version])
+        return self._submit(ctx, workflow, task, attempt, (artifact_version,), None)
+
+    def submit_report(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        artifacts: tuple[UUID, ...],
+        outcome: str,
+        reason: str,
+        provenance: dict[str, object],
+    ) -> UUID:
+        if outcome not in {
+            "observed",
+            "negative",
+            "inconclusive",
+            "execution_failed",
+            "incomplete",
+        } or (outcome in {"observed", "negative"} and not artifacts):
+            raise Rejected("invalid_upload")
+        return self._submit(
+            ctx,
+            workflow,
+            task,
+            attempt,
+            artifacts,
+            {"outcome": outcome, "reason": reason, "provenance": provenance},
+        )
+
+    def _submit(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        artifacts: tuple[UUID, ...],
+        report: dict[str, object] | None,
+    ) -> UUID:
+        request = _request(
+            ctx,
+            "submit",
+            [
+                workflow,
+                task,
+                asdict(attempt),
+                artifacts[0] if report is None else [artifacts, report],
+            ],
+        )
         with self._authorized(ctx, Scope.READ) as (db, project, grant):
             if original := _replay(db, ctx, request, grant):
                 return original
             live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
             store = self._storage()
-            expected = self._ticket(db, ctx, task, attempt, artifact_version)
-        digest, size, material, ticket_deadline = expected
-        version = store.promote(ctx.project, artifact_version, digest, size, material.fields)
+            tickets = [(ref, self._ticket(db, ctx, task, attempt, ref)) for ref in artifacts]
+        versions = {
+            ref: store.promote(ctx.project, ref, sha, size, material.fields)
+            for ref, (sha, size, material, _expiry) in tickets
+        }
         with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
             if original := _replay(db, ctx, request, grant):
                 return original
             live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
-            if expected != self._ticket(db, ctx, task, attempt, artifact_version):
-                raise Rejected("material_scope")
             current_manifest(db, ctx, task, attempt)
             rule = task_transition(
                 live.state, "submit", {"live_lease", "artifact_verified", "receipt_unique"}
             )
-            db.execute(
-                """INSERT INTO artifact_version VALUES (%s,%s,%s,%s,%s,%s,'restricted',%s,%s)""",
-                (
-                    ctx.project,
-                    artifact_version,
-                    version,
-                    digest,
-                    size,
-                    MEDIA_TYPE,
-                    material.schema,
-                    attempt.run,
-                ),
-            )
+            for ref, expected in tickets:
+                if expected != self._ticket(db, ctx, task, attempt, ref):
+                    raise Rejected("material_scope")
+                sha, size, material, _expiry = expected
+                db.execute(
+                    """INSERT INTO artifact_version VALUES (%s,%s,%s,%s,%s,%s,'restricted',%s,%s)""",
+                    (
+                        ctx.project,
+                        ref,
+                        versions[ref],
+                        sha,
+                        size,
+                        MEDIA_TYPE,
+                        material.schema,
+                        attempt.run,
+                    ),
+                )
+                artifact_payload = {
+                    "task": task,
+                    "run": attempt.run,
+                    "artifact": ref,
+                    "sha256": sha,
+                }
+                source = _event(
+                    db,
+                    ctx,
+                    event_type="Artifact.Submitted",
+                    aggregate="artifact",
+                    entity=ref,
+                    version=1,
+                    policy=live.policy,
+                    payload=artifact_payload,
+                )
+                db.execute(
+                    """INSERT INTO source_edge SELECT project_id,%s,artifact_id,%s FROM context_item
+                           WHERE project_id=%s AND run_id=%s""",
+                    (ref, source, ctx.project, attempt.run),
+                )
             close_run(db, ctx, task, attempt, live.policy, "completed")
             db.execute(
                 "UPDATE task SET state=%s,row_version=row_version+1 WHERE project_id=%s AND id=%s",
                 (rule.target, ctx.project, task),
             )
-            payload = {
-                "task": task,
-                "run": attempt.run,
-                "artifact": artifact_version,
-                "sha256": digest,
-            }
-            source = _event(
-                db,
-                ctx,
-                event_type="Artifact.Submitted",
-                aggregate="artifact",
-                entity=artifact_version,
-                version=1,
-                policy=live.policy,
-                payload=payload,
-            )
-            db.execute(
-                """INSERT INTO source_edge SELECT project_id,%s,artifact_id,%s FROM context_item
-                WHERE project_id=%s AND run_id=%s""",
-                (artifact_version, source, ctx.project, attempt.run),
+            payload = (
+                {"task": task, "run": attempt.run, "artifacts": artifacts, **report}
+                if report is not None
+                else {
+                    "task": task,
+                    "run": attempt.run,
+                    "artifact": artifacts[0],
+                    "sha256": tickets[0][1][0],
+                }
             )
             event = _event(
                 db,
@@ -333,6 +395,6 @@ class PostgresExecution(PostgresLeaseRecovery):
                 (ctx.project, ctx.actor, ctx.command_id, request, attempt.run, event, live.expires),
             )
             _audit(db, ctx, "submit", request, "artifact_submitted", event)
-            if min(live.expires, ticket_deadline) <= _clock(db):
+            if min([live.expires, *(ticket[3] for _, ticket in tickets)]) <= _clock(db):
                 raise Rejected("deadline_elapsed")
             return event

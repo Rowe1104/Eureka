@@ -598,7 +598,18 @@ class PostgresAuthority:
             grants = _grants(db, ctx, target if kind == Denial.REVOKE else None)
             caller = grants[ctx.grant]
             self_revocation = kind == Denial.REVOKE and target == ctx.grant
-            _authorize(db, ctx, caller, Scope.READ if self_revocation else Scope.ADMIN)
+            owned_agent = (
+                kind == Denial.REVOKE
+                and db.execute(
+                    """SELECT FROM grant_record g JOIN agent a ON a.id=g.agent_id
+                   WHERE g.project_id=%s AND g.id=%s AND g.grantor_id=%s AND a.owner_id=%s""",
+                    (ctx.project, target, ctx.actor, ctx.actor),
+                ).fetchone()
+                is not None
+            )
+            _authorize(
+                db, ctx, caller, Scope.READ if self_revocation or owned_agent else Scope.ADMIN
+            )
             if kind == Denial.STOP_ALL and (
                 target != GLOBAL_GATE
                 or not _one(db.execute("SELECT may_stop_all FROM actor WHERE id=%s", (ctx.actor,)))[
