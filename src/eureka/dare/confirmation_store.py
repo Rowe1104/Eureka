@@ -127,6 +127,7 @@ def bind_session(
     bound = db.execute(
         """INSERT INTO sample_session SELECT e.project_id,s.id,%s,e.conditions,s.run_id
               FROM executor_profile e JOIN experiment_session s ON s.project_id=e.project_id AND s.id=%s
+              JOIN run_executor r ON (r.project_id,r.run_id,r.kind,r.attestation)=(s.project_id,s.run_id,e.kind,e.attestation)
               WHERE (e.project_id,e.grant_id,e.consent_version)=(%s,%s,%s)
               AND e.kind='controlled_program' RETURNING session_id""",
         (sample, sid, ctx.project, ctx.grant, ctx.consent_version),

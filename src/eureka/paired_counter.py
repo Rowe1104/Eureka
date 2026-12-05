@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import math
+import platform
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -27,6 +28,7 @@ PROFILE_REFS = {
 EXTRA_REFS = {"subject", "conditions", "generator", "scorer", "environment", "plugin"}
 IMPLEMENTATION = Path(__file__).read_text(encoding="utf-8")
 IMPLEMENTATION_SHA256 = hashlib.sha256(IMPLEMENTATION.encode()).hexdigest()
+ANALYSIS_ENVIRONMENT = f"{platform.python_implementation()}@{platform.python_version()}/{platform.system()}/{platform.machine()}"
 
 
 def validate(archive: dict[str, Any], package: dict[str, Any]) -> None:
@@ -52,6 +54,7 @@ def validate(archive: dict[str, Any], package: dict[str, Any]) -> None:
             and objects[extra["plugin"]] == "paired-counter@1"
             and archive["implementation_sha256"] == IMPLEMENTATION_SHA256
             and archive["implementation"] == IMPLEMENTATION
+            and objects[extra["environment"]] == ANALYSIS_ENVIRONMENT
         )
         rule = objects[plan["effect_rule_ref"]]
         error = objects[plan["error_control_ref"]]
@@ -108,8 +111,11 @@ def validate(archive: dict[str, Any], package: dict[str, Any]) -> None:
             and isinstance(conditions["independent"], list)
             and 0 < len(conditions["independent"]) <= len(conditions)
             and all(
-                isinstance(conditions[k], str) and conditions[k] for k in conditions["independent"]
+                isinstance(v, str) and v.strip() and v.casefold() != "unknown"
+                for k, v in conditions.items()
+                if k != "independent"
             )
+            and set(conditions["independent"]) <= conditions.keys() - {"independent"}
             and isinstance(archive["key_sha256"], str)
             and len(bytes.fromhex(archive["key_sha256"])) == 32
         )
@@ -156,5 +162,8 @@ def analyze(inputs: list[dict[str, Any]], archive: dict[str, Any]) -> dict[str, 
         effect=effect,
         interval=interval,
         verdict=verdict,
-        environment=objects[archive["bindings"]["environment"]],
+        environment=ANALYSIS_ENVIRONMENT,
+        execution_environments=sorted(
+            {v for r in inputs if isinstance(v := r.get("factors", {}).get("environment"), str)}
+        ),
     )

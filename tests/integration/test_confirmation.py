@@ -66,7 +66,7 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
             refs["scorer"]: "first-counter-action-hit@1",
             refs["generator"]: "keyed-world-bit@1",
             refs["plugin"]: "paired-counter@1",
-            refs["environment"]: "controlled-python@1",
+            refs["environment"]: paired_counter.ANALYSIS_ENVIRONMENT,
             refs["conditions"]: {
                 **dict.fromkeys(
                     [
@@ -83,6 +83,8 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
                     "registered@1",
                 ),
                 "independent": ["team", "grader"],
+                "team": "testers",
+                "grader": paired_counter.IMPLEMENTATION_SHA256,
             },
         }
     )
@@ -110,6 +112,10 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
         ("reclaim", "head"),
         ("withdrawn", "head"),
         ("replication", "head"),
+        ("missing_environment", "head"),
+        ("changed_model", "head"),
+        ("quarantined_before_score", "head"),
+        ("unchecked_before_analysis", "head"),
     ],
     indirect=["database"],
 )
@@ -160,10 +166,31 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
             array_append(capabilities,'isolated_validation'),true,material_policy,destination,schema_id,domain_ref FROM decision_template WHERE project_id=%s""",
             (tpl, ctx.project),
         )
+        measured = {
+            **dict.fromkeys(
+                (
+                    "environment",
+                    "model",
+                    "tools",
+                    "prompt",
+                    "memory",
+                    "network",
+                    "human_assistance",
+                ),
+                "registered@1",
+            ),
+            "team": "testers",
+            "input": "fixed",
+            "grader": "fresh",
+        }
+        if scenario == "missing_environment":
+            del measured["environment"]
+        if scenario == "changed_model":
+            measured["model"] = "different-version"
         db.execute(
             """UPDATE executor_profile SET kind='controlled_program',conditions=%s,
             verified=array_append(verified,'isolated_validation'),authorized=array_append(authorized,'isolated_validation')""",
-            (Jsonb({"team": "testers", "input": "fixed", "grader": "fresh"}),),
+            (Jsonb(measured),),
         )
         db.execute(
             "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,2)",
@@ -296,7 +323,27 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
         sessions.close(next_command(ctx, 0), session.session_id, "complete")
     with pytest.raises(Rejected, match="scoring_authority"):
         host.score(roles["score"], batch, truth_key=secrets.token_bytes(32))
+
+    def late_report() -> UUID:
+        with psycopg.connect(database) as db:
+            action_id = db.execute(
+                """INSERT INTO world_report SELECT project_id,%s,id,attempt,false,true,
+                       before_version,NULL,0 FROM experiment_action WHERE session_id=%s RETURNING action_id""",
+                (uuid4(), session.session_id),
+            ).fetchall()[0][0]
+            assert isinstance(action_id, UUID)
+            return action_id
+
+    if scenario == "quarantined_before_score":
+        assert sessions.reconcile(ctx, late_report(), 1) == "QUARANTINED"
     assert host.score(roles["score"], batch, truth_key=key) == batch
+    if scenario == "unchecked_before_analysis":
+        late_report()
+        with psycopg.connect(database) as db:
+            assert not db.execute(
+                "SELECT id FROM world_report r JOIN world_report_checked c ON c.report_id=r.id WHERE NOT r.executed"
+            ).fetchall()
+            assert not db.execute("SELECT session_id FROM world_dispute").fetchall()
     with ThreadPoolExecutor(2) as pool:
         results = list(
             pool.map(lambda _: host.analyze(next_command(roles["analyze"], 0), batch), range(2))
@@ -328,6 +375,14 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
                 previous_session.session_id
             )
         assert report["cost"]["action"]["settled"] == report["received"]
+        if scenario in ("missing_environment", "changed_model"):
+            field = "environment" if scenario == "missing_environment" else "model"
+            actual = None if scenario == "missing_environment" else "different-version"
+            assert all(
+                r["condition_differences"]
+                == {field: {"expected": "registered@1", "observed": actual}}
+                for r in inputs
+            )
         if not valid:
             reason = {
                 "selection": "exposed",
@@ -335,6 +390,10 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
                 "unknown": "unverified_source",
                 "incomplete": "incomplete",
                 "repeat": "reused_unit",
+                "missing_environment": "frozen_condition_unmet",
+                "changed_model": "frozen_condition_unmet",
+                "quarantined_before_score": "world_quarantined",
+                "unchecked_before_analysis": "world_quarantined",
             }[scenario]
             assert reason in {r["reason"] for r in inputs} and report["verdict"] == "insufficient"
         repeated = db.execute(

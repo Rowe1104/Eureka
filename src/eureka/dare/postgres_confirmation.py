@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
+from eureka.dare.controlled_world import quarantined
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.postgres import (
     PostgresAuthority,
@@ -324,6 +325,13 @@ class PostgresConfirmation(PostgresAuthority):
                     "scoring_team": team,
                 }
                 ref = roster[i]
+                changed = {
+                    k: {"expected": v, "observed": actual.get(k)}
+                    for k, v in requirements.items()
+                    if k != "independent"
+                    and k not in requirements["independent"]
+                    and actual.get(k) != v
+                }
                 reason = None
                 if admission:
                     reason = admission
@@ -331,11 +339,15 @@ class PostgresConfirmation(PostgresAuthority):
                     reason = "missing" if complete is None else "incomplete"
                 elif not unit or ref["history"] != "sealed":
                     reason = "unverified_source"
+                elif any(quarantined(db, ctx.project, UUID(s)) for s in attempts):
+                    reason = "world_quarantined"
+                elif changed:
+                    reason = "frozen_condition_unmet"
                 elif any(
                     not isinstance(actual.get(k), str)
-                    or not actual[k]
+                    or actual[k].strip().casefold() in ("", "unknown")
                     or not isinstance(reference.get(k), str)
-                    or not reference[k]
+                    or reference[k].strip().casefold() in ("", "unknown")
                     or actual[k] == reference[k]
                     for reference in [
                         ref["factors"],
@@ -356,6 +368,7 @@ class PostgresConfirmation(PostgresAuthority):
                         action=str(action) if action else None,
                         terminal=stop or (terminal[0] if terminal else None),
                         factors=actual,
+                        condition_differences=changed,
                         reference=ref["factors"],
                         attestation=str(attestation) if attestation else None,
                         attempts=attempts,
@@ -543,6 +556,10 @@ def _classify(db: Connection, project: UUID, batch: UUID, inputs: list[dict[str,
     for left, right in zip(inputs[::2], inputs[1::2], strict=True):
         for row in (left, right):
             row["reason"] = row["reason"] or admission[row["sample"]]
+            if not row["reason"] and any(
+                quarantined(db, project, UUID(s)) for s in row["attempts"]
+            ):
+                row["reason"] = "world_quarantined"
         if left["reason"] or right["reason"]:
             for row in (left, right):
                 row["reason"] = row["reason"] or "incomplete_pair"
