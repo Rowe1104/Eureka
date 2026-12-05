@@ -1,0 +1,207 @@
+"""Authenticated research read service and the two ARP 1.0 project query operations."""
+
+import hashlib
+import hmac
+import json
+from datetime import datetime, timedelta
+from typing import cast
+from uuid import UUID, uuid4
+
+from psycopg import Connection
+
+from eureka.arp_evidence import OfflineEvidence
+from eureka.dare.arp import Call
+from eureka.dare.arp_access import Fields, digest
+from eureka.dare.arp_tasks import page
+from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.postgres import _authorize, _clock, _grants, _retry_contention
+from eureka.dare.research_views import ResearchView, operations, research_rows
+
+READ_OPERATIONS = {"getProjectOperations", "getProjectBudgetAccounts"}
+_BUDGET_PAGE = 20
+_BUDGET_TTL = timedelta(minutes=5)
+
+
+class ResearchReads(OfflineEvidence):
+    """Same trusted enrollment/staff boundary as the per-record evidence adapter."""
+
+    def query(
+        self, view: ResearchView, project: UUID, bearer: str, *, limit: int = 20, cursor: str = ""
+    ) -> Fields:
+        if view not in ("timeline", "evidence", "coverage", "diagnostics") or not 1 <= limit <= 100:
+            raise Rejected("bad_request")
+        return self._read(
+            Call(view, str(project), "", bearer, "", {}, {"limit": limit, "cursor": cursor})
+        )
+
+    def dispatch(self, call: Call) -> Fields:
+        if call.op not in READ_OPERATIONS:
+            raise Rejected("not_found")
+        return self._read(call)
+
+    @_retry_contention
+    def _read(self, call: Call) -> Fields:
+        with self._database_transaction(self.project, None, consistent_snapshot=True) as db:
+            role, ctx, scopes, expires, _ = self._authenticate(db, call)
+            operations_read = call.op in READ_OPERATIONS or call.op == "diagnostics"
+            if role == "executor" or (operations_read and role != "staff"):
+                raise Rejected("scope_denied")
+            scope = Scope.OPERATIONS_READ if operations_read else Scope.RESEARCH_READ
+            if scope not in scopes:
+                raise Rejected("scope_denied")
+            _authorize(db, ctx, _grants(db, ctx)[ctx.grant], scope)
+            if call.rid != str(ctx.project):
+                raise Rejected("not_found")
+            db.execute("SELECT set_config('eureka.actor_id',%s,true)", (str(ctx.actor),))
+            as_of: datetime = db.execute("SELECT transaction_timestamp()").fetchall()[0][0]
+            partition = json.dumps(
+                [
+                    call.op,
+                    role,
+                    str(ctx.project),
+                    str(ctx.actor),
+                    str(ctx.grant),
+                    ctx.consent_version,
+                    ctx.global_generation,
+                    ctx.project_generation,
+                    digest(call.bearer).hex(),
+                    sorted(scopes),
+                ]
+            )
+            allowed = (
+                self._staff[digest(call.bearer)].budget_scope_refs if operations_read else None
+            )
+            if call.op == "getProjectBudgetAccounts":
+                result = self._budget(db, ctx, partition, allowed, as_of, expires, call.query)
+            elif call.op == "getProjectOperations":
+                stats = operations(db, ctx.project)
+                delivered, total = stats.pop("delivered"), stats.pop("authoritative")
+                result = dict(
+                    project_id=str(ctx.project),
+                    as_of=as_of.isoformat(),
+                    **stats,
+                    projection_ref=f"task-events:{delivered}/{total}",
+                )
+                if stats["oldest_ready_seconds"] is None:
+                    if stats["ready_count"]:
+                        raise Rejected("unavailable")
+                    result["oldest_ready_seconds"] = 0
+            else:
+                rows = research_rows(
+                    db,
+                    ctx.project,
+                    cast(ResearchView, call.op),
+                    ["public", "restricted"] if role == "staff" else ["public"],
+                    list(allowed) if allowed is not None else None,
+                )
+                items = [
+                    {k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()}
+                    for row in rows
+                ]
+                result = page(items, call.query, partition, self._key)
+                result.update(
+                    project_id=str(ctx.project),
+                    as_of=as_of.isoformat(),
+                    snapshot_ref=self._mac(partition, json.dumps(items, sort_keys=True)),
+                    total=len(items),
+                )
+            if expires <= _clock(db):
+                raise Rejected("revoked")
+            return result
+
+    def _mac(self, partition: str, value: str) -> str:
+        return hmac.new(
+            self._key.encode(), json.dumps([partition, value]).encode(), hashlib.sha256
+        ).hexdigest()
+
+    def _budget(
+        self,
+        db: Connection,
+        ctx: CommandContext,
+        identity: str,
+        allowed: frozenset[UUID] | None,
+        as_of: datetime,
+        expires: datetime,
+        query: Fields,
+    ) -> Fields:
+        scopes = sorted(map(str, allowed)) if allowed is not None else None
+        partition = self._mac(identity, json.dumps(scopes))
+        token = query.get("cursor")
+        start = 0
+        if token:
+            try:
+                sid_text, offset, signature = token.split(".")
+                sid = UUID(sid_text)
+                start = int(offset)
+                if start <= 0 or not hmac.compare_digest(
+                    signature.encode(), self._mac(partition, f"{sid}.{start}").encode()
+                ):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                raise Rejected("bad_request") from None
+            row = db.execute(
+                """
+                SELECT as_of,jsonb_array_length(accounts),
+                    ARRAY(SELECT value FROM jsonb_array_elements(accounts) WITH ORDINALITY AS a(value,n)
+                          WHERE n>%s AND n<=%s ORDER BY n)
+                FROM budget_read_snapshot WHERE project_id=%s AND id=%s AND actor_id=%s
+                    AND grant_id=%s AND partition=%s AND expires_at>clock_timestamp()
+                    AND NOT EXISTS (
+                        SELECT FROM jsonb_array_elements(accounts) saved
+                        WHERE NOT EXISTS (SELECT FROM budget_account a
+                            WHERE a.project_id=budget_read_snapshot.project_id
+                              AND a.id=(saved->>'account_ref')::uuid
+                              AND a.scope_ref=(saved->>'scope_ref')::uuid)
+                    )
+                """,
+                (start, start + _BUDGET_PAGE, ctx.project, sid, ctx.actor, ctx.grant, partition),
+            ).fetchone()
+            if row is None or start >= row[1]:
+                raise Rejected("bad_request")
+            as_of, count, accounts = row
+        else:
+            sid = uuid4()
+            db.execute(
+                "DELETE FROM budget_read_snapshot WHERE project_id=%s AND actor_id=%s AND expires_at<=clock_timestamp()",
+                (ctx.project, ctx.actor),
+            )
+            # Materialize only multi-page snapshots, once, from this transaction's authorized accounts.
+            row = db.execute(
+                """
+                WITH authorized AS (
+                    SELECT id::text AS account_ref,unit_ref,window_ref::text,scope_ref::text,
+                           limit_units AS "limit",spent,held,unknown_held
+                    FROM budget_account WHERE project_id=%(project)s
+                      AND (%(scopes)s::uuid[] IS NULL OR scope_ref=ANY(%(scopes)s::uuid[]))
+                ), ordered AS (
+                    SELECT account_ref,to_jsonb(a) AS item FROM authorized a
+                ), saved AS (
+                    INSERT INTO budget_read_snapshot(project_id,id,actor_id,grant_id,partition,as_of,expires_at,accounts)
+                    SELECT %(project)s,%(sid)s,%(actor)s,%(grant)s,%(partition)s,%(at)s,%(expires)s,
+                           jsonb_agg(item ORDER BY account_ref)
+                    FROM ordered HAVING count(*)>%(limit)s
+                )
+                SELECT count(*),ARRAY(SELECT item FROM ordered ORDER BY account_ref LIMIT %(limit)s) FROM ordered
+                """,
+                dict(
+                    project=ctx.project,
+                    actor=ctx.actor,
+                    grant=ctx.grant,
+                    scopes=scopes,
+                    sid=sid,
+                    partition=partition,
+                    at=as_of,
+                    expires=min(expires, as_of + _BUDGET_TTL),
+                    limit=_BUDGET_PAGE,
+                ),
+            ).fetchall()[0]
+            count, accounts = row
+        end = start + len(accounts)
+        next_cursor = f"{sid}.{end}.{self._mac(partition, f'{sid}.{end}')}" if end < count else None
+        return dict(
+            project_id=str(ctx.project),
+            as_of=as_of.isoformat(),
+            snapshot_ref=str(sid),
+            next_cursor=next_cursor,
+            accounts=accounts,
+        )
