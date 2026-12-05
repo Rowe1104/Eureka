@@ -60,25 +60,6 @@ CAPS = {"action": 2, "world_tick": 2}
 
 def configure(db: Connection, case: Case, arc: dict[str, Any]) -> UUID:
     ctx = case.ctx
-    source_schema = uuid4()
-    db.execute(
-        "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
-        (
-            ctx.project,
-            source_schema,
-            Jsonb(
-                dict(
-                    previous="integer",
-                    current="integer",
-                    previous_score="integer",
-                    current_score="integer",
-                    previous_config=["input@1", "unknown"],
-                    current_config=["input@1", "unknown"],
-                )
-            ),
-        ),
-    )
-    db.execute("UPDATE artifact_version SET schema_id=%s WHERE id=%s", (source_schema, case.source))
     policy = register_policy(db, case, 1)
     db.execute("UPDATE decision_policy SET primary_unit='action' WHERE id=%s", (policy,))
     db.execute("UPDATE research_pack SET caps=%s", (Jsonb(CAPS),))
@@ -384,7 +365,18 @@ def confirmation(
     assert report["received"] == report["planned"] == 2
     assert report["new_units"] == report["effective_units"] == 1
     assert report["verdict"] == "insufficient" and abs(report["effect"]) == 1
-    assert report["cost"]["action"]["settled"] == 2
+    assert report["cost"] == {unit_name: {"settled": 2, "unknown": 0} for unit_name in CAPS}
+    # Follow each scored action to its dispatch effect and both actual debit entries.
+    rows = cycle.db.execute(
+        """SELECT d.action_id,b.unit_ref,l.spent_delta,l.unknown_delta
+        FROM action_dispatch d JOIN budget_ledger l USING(project_id,effect_id)
+        JOIN budget_account b ON (b.project_id,b.id)=(l.project_id,l.account_id)
+        WHERE l.project_id=%s AND l.run_id=%s AND l.kind='settle'""",
+        (ctx.project, run.attempt.run),
+    ).fetchall()
+    assert sorted(rows) == sorted(
+        (UUID(r["action"]), u, 1, -1) for r in record["inputs"] for u in CAPS
+    )
     replica = host.analyze(next_command(roles["analyze"], 0), batch, prior=original)
     assert host.analysis_record(roles["analyze"], replica)["report"]["new_units"] == 0
     assert cycle.db.execute("""SELECT frozen_at<allocated_at AND allocated_at<scored_at
@@ -449,7 +441,17 @@ def test_blind_cycle(
         proxy.get_object(Bucket=HIDDEN, Key=world.ref, VersionId=world.version)
     assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
     case = setup_case(
-        database, limit=6, public_object=lambda project, ref: world.publish(admin, project, ref)
+        database,
+        limit=6,
+        public_fields={
+            "previous": "integer",
+            "current": "integer",
+            "previous_score": "integer",
+            "current_score": "integer",
+            "previous_config": ["input@1", "unknown"],
+            "current_config": ["input@1", "unknown"],
+        },
+        public_object=lambda project, ref: world.publish(admin, project, ref),
     )
     key, unit = world.confirmation_inputs(admin)
     arc = archive(key, [unit])
@@ -603,7 +605,11 @@ def test_blind_cycle(
                 "SELECT count(*) FROM research_permit WHERE state='ISSUED'"
             ).fetchone() == (0,)
         actual_family, comparable = world.reveal(admin)
-        assert comparable == (shared is not None)
+        assert actual_family == family
+        assert comparable == (shared is not None) == (family != "D" or not outage)
+        assert operation == (
+            "rescore" if family != "D" else "recover_configuration" if outage else "watch"
+        )
         assert (residual, bias) == (actual_family in ("A", "C"), actual_family in ("B", "C"))
         assert db.execute("SELECT count(*) FROM confirmed_unit").fetchone() == (int(residual),)
         assert db.execute(
@@ -613,6 +619,7 @@ def test_blind_cycle(
             "SELECT count(*) FROM evidence_judgment WHERE assessment='inconclusive'"
         ).fetchone() == (int(residual),)
         ledger = assert_replay(cycle)
+        assert all(held == unknown == 0 for _, _, _, _, held, unknown in ledger)
         spent = {unit: amount for kind, unit, _, amount, _, _ in ledger if kind == "resource"}
         assert spent == {
             "action": 1 + int(operation == "rescore") + 2 * int(residual),
