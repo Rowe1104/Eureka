@@ -111,6 +111,10 @@ docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUI
 
 复验入口为 `bash tools/check_compose.sh`。定向用例为 `pytest -v tests/integration/test_materials.py`。S1 测试管理员提供任务包、模式、材料 Schema、合成许可与能力匹配夹具。DEV-010 接入能力匹配与受控执行，DEV-013 接入真实许可，外部领交保持关闭。有材料历史时回退应用须保留 M004 迁移头和对象卷，向前修复。
 
+## DEV-011 租约回收与 S1 验收
+
+私有命令 `PostgresExecution.release` 核对当前租约身份与数据库截止时间后关闭本次尝试。`recover_one` 由受信任的项目治理调用方逐次扫描，实际关闭到期或已封止的租约，并在项目、工作流和原政策有效且退避到期后把任务转回 READY。关闭与释放未用预留、保留 UNKNOWN、事件、回执及审计一次提交。认领下一代仍需新的有效许可。运行场景、实库命令、回退与实测证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
+
 ## 隔离验收
 
 在有 Docker 和 Bash 的 Linux 或 WSL 环境，从根目录执行隔离验收。
