@@ -1,0 +1,73 @@
+{
+  "manifest": {
+    "kind": "manifest",
+    "schema_version": "1.0",
+    "api_version": "1.0",
+    "plugin_id": "esim-paired-analysis",
+    "plugin_version": "1.0.0",
+    "entrypoints": [
+      {
+        "method": "analyze",
+        "domain": "analyzer",
+        "input_schema_ref": "evp.analyze.in@1",
+        "output_schema_ref": "evp.analyze.out@1"
+      }
+    ],
+    "subscriptions": [],
+    "permissions": [
+      "observation.read",
+      "analysis.stage"
+    ],
+    "limits": {
+      "wall_ms": 3000,
+      "memory_bytes": 67108864,
+      "max_output_bytes": 131072,
+      "network": "none"
+    },
+    "image_sha256": "65b4ad792124ac2f56368ca4931f425f535f641001ea2d96000db55ef4dcf49b",
+    "signature": {
+      "algorithm": "Ed25519",
+      "key_id": "esim-offline",
+      "value": "54O_Wt_kBAHukoet219hrRR9jfxk1UDtytl5mSkO-jA0CnQC11zVz1GMLeDyGgbk4Fyn0Oz5JoyIv7P-_NBUBQ"
+    }
+  },
+  "recipe": {
+    "question": "Does the intervention change accuracy on the sealed binary response?",
+    "explanations": [
+      [
+        "Accuracy changes",
+        "Candidate hit rate differs from control"
+      ],
+      [
+        "Stable response",
+        "Both arms have the same hit rate"
+      ]
+    ],
+    "discriminator": "Compare correctness within matched stimulus pairs",
+    "prepare": [
+      [
+        "observe",
+        []
+      ]
+    ],
+    "confirm": [
+      [
+        "confirm",
+        []
+      ]
+    ],
+    "follow": [
+      [
+        "replicate",
+        []
+      ]
+    ],
+    "metric": "candidate-minus-control@1",
+    "points": [
+      0,
+      1,
+      -1,
+      0
+    ]
+  }
+}

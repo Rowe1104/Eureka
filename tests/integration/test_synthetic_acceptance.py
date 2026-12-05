@@ -58,11 +58,12 @@ EXPLANATIONS = (
 CAPS = {"action": 2, "world_tick": 2}
 
 
-def configure(db: Connection, case: Case, arc: dict[str, Any]) -> UUID:
+def configure(db: Connection, case: Case, arc: dict[str, Any], *, cap: int = 2) -> UUID:
+    caps = dict.fromkeys(CAPS, cap)
     ctx = case.ctx
     policy = register_policy(db, case, 1)
     db.execute("UPDATE decision_policy SET primary_unit='action' WHERE id=%s", (policy,))
-    db.execute("UPDATE research_pack SET caps=%s", (Jsonb(CAPS),))
+    db.execute("UPDATE research_pack SET caps=%s", (Jsonb(caps),))
     for name in (
         "observe",
         "rescore",
@@ -84,7 +85,7 @@ def configure(db: Connection, case: Case, arc: dict[str, Any]) -> UUID:
                 method=name != "recover_configuration",
             )[0]
         )
-        db.execute("UPDATE research_template SET caps=%s WHERE id=%s", (Jsonb(CAPS), tpl))
+        db.execute("UPDATE research_template SET caps=%s WHERE id=%s", (Jsonb(caps), tpl))
         db.execute(
             """INSERT INTO decision_template VALUES (%s,%s,false,%s,%s,%s,%s,
             'material@1','store@1',%s,NULL)""",
