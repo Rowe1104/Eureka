@@ -1139,7 +1139,9 @@ class PostgresClaims(PostgresAuthority):
                 ),
             ).fetchone()
             if existing is not None:
-                return cast(UUID, existing[0]), cast(UUID, existing[1])
+                existing_id, existing_event = cast(UUID, existing[0]), cast(UUID, existing[1])
+                _save_receipt(db, ctx, request, existing_id, existing_event)
+                return existing_id, existing_event
             if spec.kind in ANCESTRY_RELATIONS:
                 ancestry_rows = db.execute(
                     """SELECT from_lead_id,to_lead_id FROM claim_relation
@@ -1621,6 +1623,120 @@ class PostgresClaims(PostgresAuthority):
         )
 
     @_retry_contention
+    def record_condition_verification(
+        self,
+        ctx: CommandContext,
+        *,
+        claim_id: UUID,
+        condition: str,
+        source_refs: tuple[UUID, ...],
+        reason: str,
+        visibility: Visibility = Visibility.PUBLIC,
+    ) -> tuple[UUID, UUID]:
+        """Record an immutable, claim-bound condition verification record (kind='condition')."""
+        cond_norm = condition.strip()
+        reason_norm = reason.strip()
+        if (
+            not 0 < len(cond_norm) <= 256
+            or not 0 < len(reason_norm) <= 4096
+            or not 1 <= len(source_refs) <= 100
+            or len(set(source_refs)) != len(source_refs)
+            or visibility not in tuple(Visibility)
+        ):
+            raise Rejected("invalid_claim")
+        request = _request(
+            ctx,
+            "record_condition_verification",
+            [claim_id, cond_norm, list(source_refs), reason_norm, str(visibility)],
+        )
+        with self._authorized(ctx, Scope.JUDGMENT_APPEND, write_project=True) as (
+            db,
+            project,
+            grant,
+        ):
+            if prior := _claim_replay(db, ctx, request, grant):
+                return prior
+            cur_rev, claim_vis = _one(
+                db.execute(
+                    """SELECT current_rev,visibility FROM claim_head
+                    WHERE project_id=%s AND id=%s FOR SHARE""",
+                    (ctx.project, claim_id),
+                )
+            )
+            claim_ver_ref, rev_vis = _one(
+                db.execute(
+                    """SELECT version_ref,visibility FROM claim_revision
+                    WHERE project_id=%s AND lead_id=%s AND rev=%s""",
+                    (ctx.project, claim_id, cur_rev),
+                )
+            )
+            eff_vis = _edge_visibility(str(visibility), _edge_visibility(claim_vis, rev_vis))
+            src_map = _verify_versions(
+                db,
+                ctx.project,
+                source_refs,
+                allowed_visibility=("public", "restricted"),
+                reject_hidden_for_public=eff_vis == "public",
+            )
+            cond_id = uuid4()
+            event = _event(
+                db,
+                ctx,
+                event_type="Knowledge.Updated",
+                aggregate="condition",
+                entity=cond_id,
+                version=1,
+                policy=project.policy_id,
+                payload={
+                    "condition_record": cond_id,
+                    "claim": claim_id,
+                    "condition": cond_norm,
+                    "verified": True,
+                },
+            )
+            _insert_entity_version(
+                db,
+                ctx.project,
+                cond_id,
+                RecordKind.CONDITION,
+                cond_id,
+                "1",
+                _digest([claim_id, cond_norm, source_refs, reason_norm]),
+                eff_vis,
+                owner_actor_id=ctx.actor,
+                summary=f"condition={cond_norm} verified=true reason={reason_norm}",
+                metadata={
+                    "claim_id": str(claim_id),
+                    "condition": cond_norm,
+                    "verified": True,
+                },
+            )
+            for sref in source_refs:
+                _insert_edge(
+                    db,
+                    ctx.project,
+                    cond_id,
+                    ProvenanceKind.DERIVED_FROM,
+                    sref,
+                    event,
+                    ctx.actor,
+                    _edge_visibility(eff_vis, src_map[sref][1]),
+                )
+            _insert_edge(
+                db,
+                ctx.project,
+                cond_id,
+                ProvenanceKind.EVIDENCE_FOR,
+                claim_ver_ref,
+                event,
+                ctx.actor,
+                eff_vis,
+            )
+            _save_receipt(db, ctx, request, cond_id, event)
+            _audit(db, ctx, "record_condition_verification", request, "condition_verified", event)
+            return cond_id, event
+
+    @_retry_contention
     def append_judgment(self, ctx: CommandContext, spec: JudgmentSpec) -> JudgmentView:
         spec.validate()
         request = _request(ctx, "append_judgment", asdict(spec))
@@ -1694,17 +1810,32 @@ class PostgresClaims(PostgresAuthority):
 
             disp = LeadDisposition(str(spec.disposition))
             reopens_rev = int(cur_rev) if disp == LeadDisposition.REOPEN else None
-            has_new_sources = any(str(s) not in set(prev_sources) for s in spec.source_refs)
+            prev_source_set = set(prev_sources)
+            has_new_sources = any(
+                str(s) not in prev_source_set and src_map[s][0] != "condition"
+                for s in spec.source_refs
+            )
             reopen_conds = (
                 spec.missing_conditions or (spec.next_question[:256],)
                 if disp == LeadDisposition.DEFER
                 else ()
             )
+            condition_records_satisfied = [
+                str(meta["condition"]).strip()
+                for _ref, (kind, _vis, meta) in src_map.items()
+                if kind == "condition"
+                and meta.get("verified") is True
+                and meta.get("claim_id") == str(spec.claim_ref)
+                and isinstance(meta.get("condition"), str)
+                and meta["condition"].strip()
+            ]
             missing_set = {c.strip() for c in spec.missing_conditions if c.strip()}
             verified_satisfied = tuple(
-                c
-                for c in spec.satisfied_reopen_conditions
-                if c.strip() and c.strip() not in missing_set
+                dict.fromkeys(
+                    c.strip()
+                    for c in (*spec.satisfied_reopen_conditions, *condition_records_satisfied)
+                    if c.strip() and c.strip() not in missing_set
+                )
             )
             next_state = lead_transition(
                 LeadState(cur_state),
@@ -2187,7 +2318,9 @@ class PostgresClaims(PostgresAuthority):
                 (ctx.project, revision_id),
             ).fetchone()
             if existing is not None:
-                return cast(UUID, existing[0])
+                existing_event = cast(UUID, existing[0])
+                _save_receipt(db, ctx, request, revision_id, existing_event)
+                return existing_event
             (next_ver,) = _one(
                 db.execute(
                     """SELECT COALESCE(max(aggregate_version),0)+1 FROM domain_event

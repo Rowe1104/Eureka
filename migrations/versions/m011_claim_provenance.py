@@ -365,7 +365,13 @@ def upgrade() -> None:
                    'hex'
                ),
                'public',
-               left(jsonb_build_object('kind', ms.kind, 'fields', ms.fields)::text, 4096),
+               CASE
+                   WHEN char_length(
+                       jsonb_build_object('kind', ms.kind, 'fields', ms.fields)::text
+                   ) <= 4096
+                   THEN jsonb_build_object('kind', ms.kind, 'fields', ms.fields)::text
+                   ELSE NULL
+               END,
                jsonb_build_object('schema_kind', ms.kind, 'fields', ms.fields),
                clock_timestamp()
         FROM material_schema ms
@@ -628,16 +634,21 @@ def upgrade() -> None:
         CREATE FUNCTION register_material_schema_entity_version() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
             payload jsonb;
+            payload_text text;
         BEGIN
             payload := jsonb_build_object('kind', NEW.kind, 'fields', NEW.fields);
+            payload_text := payload::text;
+            IF char_length(payload_text) > 4096 THEN
+                RAISE EXCEPTION 'material_schema definition exceeds 4096-character RecordView limit';
+            END IF;
             INSERT INTO entity_version(
                 project_id, id, kind, entity_id, version, sha256, visibility,
                 summary, metadata, recorded_at
             ) VALUES (
                 NEW.project_id, NEW.id, 'schema', NEW.id, '1',
-                encode(public.digest(convert_to(payload::text, 'UTF8'), 'sha256'), 'hex'),
+                encode(public.digest(convert_to(payload_text, 'UTF8'), 'sha256'), 'hex'),
                 'public',
-                left(payload::text, 4096),
+                payload_text,
                 jsonb_build_object('schema_kind', NEW.kind, 'fields', NEW.fields),
                 clock_timestamp()
             ) ON CONFLICT DO NOTHING;

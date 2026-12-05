@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -2146,7 +2147,20 @@ async def test_codex_review_regression_guards(
             )
             assert schema_rec["kind"] == "schema"
             assert schema_rec["ref"] == schema_ref
-            assert "structured_observation" in schema_rec["authorized_content"]
+            parsed_schema = json.loads(schema_rec["authorized_content"])
+            assert parsed_schema["kind"] == "structured_observation"
+            assert isinstance(parsed_schema["fields"], dict)
+        # Oversized material_schema (>4096 serialized chars) is rejected rather than silently truncated.
+        oversized_fields = {f"field_{i:03d}": "string_value_placeholder" for i in range(200)}
+        with pytest.raises(
+            psycopg.errors.RaiseException,
+            match="material_schema definition exceeds 4096-character RecordView limit",
+        ):
+            with psycopg.connect(database) as db:
+                db.execute(
+                    "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+                    (ctx.project, uuid4(), psycopg.types.json.Jsonb(oversized_fields)),
+                )
         # Unoffered schema is still denied for AgentBearer without research:read.
         assert (
             check_arp(
@@ -2159,6 +2173,173 @@ async def test_codex_review_regression_guards(
             )["code"]
             == "SCOPE_DENIED"
         )
+
+        # HTTP P2: Reopening a deferred claim via POST /v1/judgments requires verified
+        # claim-bound condition records (kind='condition') plus a genuine new source.
+        arp_defer_claim, _ = claims.register_claim(
+            next_command(staff_ctx, 0),
+            ClaimDraft(
+                goal_id=t.research.goal.id,
+                family_ref=t.research.goal.id,
+                statement="Deferred claim for ARP reopen path",
+                prediction="Effect persists under fresh blinded batch",
+                scope="pilot-1",
+                alternative="Noise",
+                discriminator="Independent check",
+                reason="Seed ARP deferred claim",
+                source_refs=(t.research.source,),
+                visibility=Visibility.PUBLIC,
+            ),
+        )
+        defer_j = check_arp(
+            await client.post(
+                "/v1/judgments",
+                headers={"Authorization": "Bearer " + staff_tok, "Idempotency-Key": str(uuid4())},
+                json={
+                    "claim_ref": str(arp_defer_claim),
+                    "analysis_ref": str(formal_id),
+                    "snapshot_ref": str(snap_id),
+                    "criteria_ref": "crit@1",
+                    "source_refs": [str(t.research.source)],
+                    "base_version": 0,
+                    "assessment": "inconclusive",
+                    "disposition": "defer",
+                    "analysis_mode": "post_hoc",
+                    "reason": "Defer until independent source and budget restored",
+                    "alternative": "Noise",
+                    "next_question": "Recheck after budget and source arrive",
+                    "scope": "pilot-1",
+                    "independent_units": 0,
+                    "unit_definition_ref": "paired-world@1",
+                    "cost_units": 1,
+                    "missing_conditions": ["independent_source", "budget_restored"],
+                },
+            ),
+            201,
+            "Judgment",
+        )
+        cond_ind, _ = claims.record_condition_verification(
+            next_command(staff_ctx, 0),
+            claim_id=arp_defer_claim,
+            condition="independent_source",
+            source_refs=(new_source,),
+            reason="Independent source verified",
+        )
+        wrong_claim_cond, _ = claims.record_condition_verification(
+            next_command(staff_ctx, 0),
+            claim_id=peer_claim,
+            condition="budget_restored",
+            source_refs=(new_source,),
+            reason="Budget verified for a different claim",
+        )
+        cond_budget, _ = claims.record_condition_verification(
+            next_command(staff_ctx, 0),
+            claim_id=arp_defer_claim,
+            condition="budget_restored",
+            source_refs=(new_source,),
+            reason="Budget window restored for target claim",
+        )
+
+        def _reopen_payload(refs: list[UUID]) -> dict[str, object]:
+            return {
+                "claim_ref": str(arp_defer_claim),
+                "analysis_ref": str(formal_id),
+                "snapshot_ref": str(snap_id),
+                "criteria_ref": "crit@1",
+                "source_refs": [str(r) for r in refs],
+                "base_version": 1,
+                "previous_judgment_ref": str(defer_j["judgment_ref"]),
+                "assessment": "inconclusive",
+                "disposition": "reopen",
+                "analysis_mode": "post_hoc",
+                "reason": "Reopen with verified conditions and new source",
+                "alternative": "Noise",
+                "next_question": "Run independent check",
+                "scope": "pilot-2",
+                "independent_units": 1,
+                "unit_definition_ref": "paired-world@1",
+                "cost_units": 1,
+                "missing_conditions": [],
+            }
+
+        # Missing condition records, partial conditions, wrong-claim condition, and no new non-condition source all fail!
+        for bad_refs in (
+            [new_source],
+            [new_source, cond_ind],
+            [new_source, cond_ind, wrong_claim_cond],
+            [cond_ind, cond_budget],
+        ):
+            assert (
+                check_arp(
+                    await client.post(
+                        "/v1/judgments",
+                        headers={
+                            "Authorization": "Bearer " + staff_tok,
+                            "Idempotency-Key": str(uuid4()),
+                        },
+                        json=_reopen_payload(bad_refs),
+                    ),
+                    409,
+                    "Error",
+                )["code"]
+                == "INDEPENDENCE_UNMET"
+            )
+        # All claim-bound condition records + genuine new source -> 201 and claim reopens!
+        reopen_j = check_arp(
+            await client.post(
+                "/v1/judgments",
+                headers={"Authorization": "Bearer " + staff_tok, "Idempotency-Key": str(uuid4())},
+                json=_reopen_payload([new_source, cond_ind, cond_budget]),
+            ),
+            201,
+            "Judgment",
+        )
+        assert reopen_j["version"] == 2
+        assert (
+            claims.claim_history(staff_ctx, arp_defer_claim).current_state
+            == LeadState.INVESTIGATING
+        )
+        cond_rec = check_arp(
+            await client.get(
+                f"/v1/records/{cond_ind}",
+                headers={"Authorization": "Bearer " + agent_read_tok},
+            ),
+            200,
+            "RecordView",
+        )
+        assert cond_rec["kind"] == "condition"
+
+    # P2: Retracting an already-retracted knowledge revision with a new command_id saves its receipt,
+    #     so reusing that command_id against a different revision raises command_conflict.
+    k1 = claims.record_knowledge(
+        next_command(staff_ctx, 0),
+        KnowledgeSpec(
+            claim_id=peer_claim,
+            summary="Knowledge R1",
+            scope="pilot-1",
+            source_refs=(t.research.source,),
+            visibility=Visibility.PUBLIC,
+        ),
+    )
+    k2 = claims.record_knowledge(
+        next_command(staff_ctx, 0),
+        KnowledgeSpec(
+            claim_id=peer_claim,
+            summary="Knowledge R2",
+            scope="pilot-1",
+            source_refs=(t.research.source,),
+            visibility=Visibility.PUBLIC,
+        ),
+    )
+    ev1 = claims.retract_knowledge(next_command(staff_ctx, 0), k1.revision_ref, "initial retract")
+    cmd_b = next_command(staff_ctx, 0)
+    assert claims.retract_knowledge(cmd_b, k1.revision_ref, "duplicate retract with cmd_b") == ev1
+    with pytest.raises(Rejected, match="command_conflict"):
+        claims.retract_knowledge(cmd_b, k2.revision_ref, "reuse cmd_b on R2")
+    assert [
+        k.revision_ref
+        for k in claims.query_knowledge(staff_ctx, candidate_ids=(k1.revision_ref, k2.revision_ref))
+    ] == [k2.revision_ref]
 
     # HTTP P2: Concurrent AgentBearer evidence reads MUST NOT hit FOR SHARE -> FOR UPDATE deadlock!
     def _concurrent_agent_read(index: int) -> int:
