@@ -17,7 +17,14 @@ from eureka.dare.domain.authority import Denial, Rejected
 from eureka.dare.postgres import _bytes, _one
 from eureka.dare.postgres_events import _validate
 from eureka.deny_ledger import Entry, IndependentLedger, reconcile_inventory
-from eureka.paired_backup import Pair, load_database, references, restore_objects, watermark
+from eureka.paired_backup import (
+    Pair,
+    load_database,
+    references,
+    restore_objects,
+    verify_object_access,
+    watermark,
+)
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
@@ -59,6 +66,54 @@ def control_history(db: Connection) -> dict[str, list[dict[str, object]]]:
     return result
 
 
+def control_identities(db: Connection) -> dict[str, list[dict[str, object]]]:
+    """Capture foreign-key provenance for control commands issued after the backup."""
+    grant_ids = """SELECT grant_id FROM deny_pending UNION SELECT grant_id FROM publication_withdrawal
+        UNION SELECT grant_id FROM resume_approval UNION SELECT grant_id FROM audit
+        WHERE operation IN ('deny_pending','deny_confirmed','resume_all','resume_project')"""
+    grants = sql.SQL("SELECT * FROM grant_record WHERE id IN ({})").format(sql.SQL(grant_ids))
+    agents = sql.SQL("SELECT * FROM agent WHERE id IN (SELECT agent_id FROM grants)")
+    actors = sql.SQL("""SELECT * FROM actor WHERE id IN (SELECT actor_id FROM grants UNION
+        SELECT grantor_id FROM grants UNION SELECT owner_id FROM agents UNION
+        SELECT actor_ref FROM domain_event WHERE {})""").format(
+        sql.SQL(_CONTROL_TABLES["domain_event"])
+    )
+    result = {}
+    for table, query in (
+        ("actor", actors),
+        ("agent", sql.SQL("SELECT * FROM agents")),
+        ("grant_record", sql.SQL("SELECT * FROM grants")),
+    ):
+        statement = sql.SQL(
+            "WITH grants AS ({}), agents AS ({}) SELECT to_jsonb(t) FROM ({}) t ORDER BY t.id"
+        ).format(grants, agents, query)
+        result[table] = [record for (record,) in db.execute(statement)]
+    return result
+
+
+def restore_control_identities(db: Connection, records: object, at: str) -> None:
+    if not isinstance(records, dict) or records.keys() != {"actor", "agent", "grant_record"}:
+        raise Rejected("incident_mismatch")
+    projects = {str(row[0]) for row in db.execute("SELECT id FROM project")}
+    for table in ("actor", "agent", "grant_record"):
+        rows = records[table]
+        if table == "actor":
+            rows = [dict(row, may_create_project=False, may_stop_all=False) for row in rows]
+        if table == "grant_record":
+            rows = [
+                dict(row, revoked_at=row["revoked_at"] or at)
+                for row in rows
+                if row["project_id"] in projects
+            ]
+        name = sql.Identifier(table)
+        db.execute(
+            sql.SQL(
+                "INSERT INTO {} SELECT * FROM jsonb_populate_recordset(NULL::{},%s) ON CONFLICT (id) DO NOTHING"
+            ).format(name, name),
+            (Jsonb(rows),),
+        )
+
+
 def import_controls(db: Connection, records: object) -> None:
     if not isinstance(records, dict) or records.keys() != _CONTROL_TABLES.keys():
         raise Rejected("incident_mismatch")
@@ -79,6 +134,20 @@ def import_controls(db: Connection, records: object) -> None:
             and row.get("id") not in absent | omitted
             and row.get("event_id") not in omitted
         ]
+        if table == "outbox":
+            rows = [
+                dict(
+                    row,
+                    attempts=0,
+                    delivered_at=None,
+                    leased_until=None,
+                    lease_token=None,
+                    last_error=None,
+                    terminal_reason=None,
+                    available_at="epoch",
+                )
+                for row in rows
+            ]
         name = sql.Identifier(table)
         db.execute(
             sql.SQL(
@@ -131,6 +200,10 @@ def retire(source: str, ledger: IndependentLedger) -> UUID:
             restrictions=restrictions(db),
             policies=dict(db.execute("SELECT id::text,policy_id::text FROM project").fetchall()),
             controls=control_history(db),
+            identities=control_identities(db),
+            project_generations=dict(
+                db.execute("SELECT id::text,generation FROM project").fetchall()
+            ),
             at=at.isoformat(),
         )
     ledger.seal_incident(incident, epoch, packet)
@@ -222,7 +295,13 @@ def rebuild(db: Connection, epoch: UUID) -> None:
 
 
 def recover(
-    pair: Pair, target: str, objects: S3Client, ledger: IndependentLedger, incident: UUID
+    pair: Pair,
+    target: str,
+    objects: S3Client,
+    ledger: IndependentLedger,
+    incident: UUID,
+    *,
+    material_reader: S3Client,
 ) -> dict[str, object]:
     manifest = json.loads(pair.read("manifest"))
     history = ledger.history()
@@ -264,7 +343,7 @@ def recover(
         ):
             raise Rejected("snapshot_policy_mismatch")
         if (
-            [asdict(obj) for obj in refs] != manifest["objects"]
+            [obj.manifest_fields() for obj in refs] != manifest["objects"]
             or watermark(db) != manifest["checks"]
             or restrictions(db) != seal["restrictions"]
         ):
@@ -274,6 +353,7 @@ def recover(
              FROM budget_ledger l WHERE (l.project_id,l.account_id)=(a.project_id,a.id)) LIMIT 1""").fetchone():
             raise Rejected("ledger_balance_mismatch")
     mappings = restore_objects(pair, objects, refs)
+    verify_object_access(objects, material_reader, refs, mappings)
     new_keys = ledger.activate_target(incident, epoch, history.tip)
     with psycopg.connect(target) as db:
         _one(db.execute("SELECT FROM global_gate WHERE state='stopped' FOR UPDATE"))
@@ -283,9 +363,18 @@ def recover(
                 (pair.id, epoch),
             )
         )
+        restore_control_identities(db, seal["identities"], str(seal["at"]))
         for entry in history.entries[count:]:
             reapply(db, entry)
         import_controls(db, seal["controls"])
+        project_generations = seal["project_generations"]
+        if not isinstance(project_generations, dict):
+            raise Rejected("incident_mismatch")
+        with db.cursor() as cursor:
+            cursor.executemany(
+                "UPDATE project SET generation=greatest(generation,%s) WHERE id=%s",
+                [(value, project) for project, value in project_generations.items()],
+            )
         reconcile_inventory(db, history)
         with db.cursor() as cursor:
             cursor.executemany(
@@ -295,9 +384,6 @@ def recover(
             )
         # Invalidate restored bearer proofs and outstanding delivery leases. Immutable receipts,
         # evidence and UNKNOWN balances survive. Restored runtime roles are initially NOLOGIN.
-        db.execute(
-            "UPDATE arp_receipt SET archived_epoch=%s WHERE archived_epoch IS NULL", (epoch,)
-        )
         db.execute("DELETE FROM arp_token")
         db.execute("DELETE FROM arp_attempt")
         db.execute(
@@ -325,6 +411,19 @@ def recover(
             snapshot=manifest["checks"],
             lsn=manifest["lsn"],
             objects=len(mappings),
+            verified_objects=[
+                dict(
+                    bucket=o.bucket,
+                    key=o.key,
+                    visibility=o.visibility,
+                    length=o.length,
+                    sha256=o.sha256,
+                    source_version=o.version,
+                    logical_version=o.logical,
+                    restored_version=physical,
+                )
+                for o, (_, _, physical) in zip(refs, mappings, strict=True)
+            ],
             denials=len(history.entries) - count,
             verified_at=at.isoformat(),
             rpo_seconds=(cut - datetime.fromisoformat(manifest["at"])).total_seconds(),

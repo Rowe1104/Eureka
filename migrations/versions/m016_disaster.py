@@ -10,7 +10,6 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("""
-        ALTER TABLE arp_receipt ADD COLUMN archived_epoch uuid;
         CREATE TABLE recovery_control (
           singleton boolean PRIMARY KEY CHECK(singleton), lineage uuid NOT NULL,
           phase text NOT NULL CHECK(phase IN ('live','retired','loading','verified')),
@@ -93,7 +92,6 @@ def downgrade() -> None:
            OR EXISTS(SELECT FROM recovery_control WHERE phase<>'live' OR incident IS NOT NULL)
            OR EXISTS(SELECT FROM global_gate WHERE generation<>0 OR state<>'open')
            THEN RAISE EXCEPTION 'retain disaster recovery history and forward-fix'; END IF; END $$;
-        ALTER TABLE arp_receipt DROP COLUMN archived_epoch;
         DROP TRIGGER finish_disaster_window ON global_gate;
         DROP FUNCTION finish_disaster_window();
         DROP VIEW recovery_risk;

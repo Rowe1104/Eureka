@@ -225,6 +225,15 @@ def test_old_pair_keeps_denials(
         closing(
             boto3.client("s3", endpoint_url="http://restore-objects:8333", region_name="us-east-1")
         ) as restored,
+        closing(
+            boto3.client(
+                "s3",
+                endpoint_url="http://restore-objects:8333",
+                region_name="us-east-1",
+                aws_access_key_id=environ["MATERIAL_ACCESS_KEY"],
+                aws_secret_access_key=environ["MATERIAL_SECRET_KEY"],
+            )
+        ) as material_reader,
     ):
         provision(restored)
         key = Fernet.generate_key()
@@ -264,23 +273,50 @@ def test_old_pair_keeps_denials(
         PostgresPublications(database).withdraw(
             next_command(replace(publisher, global_generation=2), 2), ref, "withdrawn", ledger
         )
-        ops.stop_all(next_command(replace(operator, global_generation=2), 2), ledger)
+        active_work = replace(work, global_generation=2)
+        deny(ops, ledger, next_command(active_work, 0), Denial.PAUSE, work.project)
+        ops.resume_project(next_command(replace(active_work, project_generation=1), 1))
+        late_operator = replace(operator, grant=uuid4(), global_generation=2)
+        late_auth = consent(late_operator)
+        ops.issue_grant(
+            next_command(replace(operator, global_generation=2), 0),
+            replace(late_auth, expires_at=late_auth.expires_at - timedelta(days=1)),
+        )
+        ops.stop_all(next_command(late_operator, 2), ledger)
+        drain(EventWorker(database))
+        with psycopg.connect(database) as db:
+            victim_event = db.execute(
+                """SELECT e.id FROM domain_event e JOIN outbox o ON e.id=o.event_id
+                WHERE e.event_type='Authorization.Revoked' AND e.aggregate_id=%s
+                AND o.delivered_at IS NOT NULL""",
+                (victim.grant,),
+            ).fetchall()[0][0]
+            original_consumers = db.execute(
+                "SELECT consumer FROM event_inbox WHERE namespace='domain' AND event_id=%s ORDER BY consumer",
+                (victim_event,),
+            ).fetchall()
+            assert original_consumers
         incident = retire(database, ledger)
         with pytest.raises(Rejected):
             reopen(database, operator, reviewer, 3, ledger)
         with pytest.raises(InvalidToken):
             recover(
-                Pair(tmp_path, pair.id, Fernet.generate_key()), target, restored, ledger, incident
+                Pair(tmp_path, pair.id, Fernet.generate_key()),
+                target,
+                restored,
+                ledger,
+                incident,
+                material_reader=material_reader,
             )
         with pytest.raises(psycopg.OperationalError):
-            recover(pair, target, restored, bad, incident)
+            recover(pair, target, restored, bad, incident, material_reader=material_reader)
         with psycopg.connect(database) as db:
             reference = next(references(db))
         item = pair.directory / f"{reference.project}-{reference.id}"
         saved = item.read_bytes()
         item.unlink()
         with pytest.raises(FileNotFoundError):
-            recover(pair, target, restored, ledger, incident)
+            recover(pair, target, restored, ledger, incident, material_reader=material_reader)
         with psycopg.connect(target) as db:
             assert db.execute(
                 "SELECT state,phase FROM global_gate,recovery_control"
@@ -293,11 +329,15 @@ def test_old_pair_keeps_denials(
         archived = archive.read_bytes()
         archive.write_bytes((other.directory / "database").read_bytes())
         with pytest.raises(Rejected, match="pair_mismatch"):
-            recover(pair, target, restored, ledger, incident)
+            recover(pair, target, restored, ledger, incident, material_reader=material_reader)
         archive.write_bytes(archived)
-        report = recover(pair, target, restored, ledger, incident)
-        assert report == recover(pair, target, restored, ledger, incident)
-        assert report["objects"] == 3 and report["denials"] == 4 and report["residual_unknown"] == 1
+        with pytest.raises(Rejected, match="object_access_exposed"):
+            recover(pair, target, restored, ledger, incident, material_reader=restored)
+        report = recover(pair, target, restored, ledger, incident, material_reader=material_reader)
+        assert report == recover(
+            pair, target, restored, ledger, incident, material_reader=material_reader
+        )
+        assert report["objects"] == 3 and report["denials"] == 5 and report["residual_unknown"] == 1
         generation = int(str(report["generation"]))
         with psycopg.connect(target) as db:
             for obj in references(db):
@@ -368,8 +408,23 @@ def test_old_pair_keeps_denials(
             Governance(target, ctx.project, "a" * 32, roster).dispatch(read)
         with pytest.raises(Rejected, match="not_found"):
             Governance(target, ctx.project, keys.evidence, roster).dispatch(read)
+        restored_work = replace(work, global_generation=generation + 1, project_generation=2)
+        with pytest.raises(Rejected, match="gate_closed"):
+            GlobalOperations(target).current_policy(restored_work)
+        GlobalOperations(target).resume_project(next_command(restored_work, 2))
+        with pytest.raises(Rejected, match="forbidden"):
+            GlobalOperations(target).current_policy(
+                replace(late_operator, global_generation=generation + 1)
+            )
         drain(EventWorker(target))
         with psycopg.connect(target) as db:
+            assert (
+                db.execute(
+                    "SELECT consumer FROM event_inbox WHERE namespace='domain' AND event_id=%s ORDER BY consumer",
+                    (victim_event,),
+                ).fetchall()
+                == original_consumers
+            )
             assert db.execute("""SELECT array_agg(e.aggregate_version ORDER BY e.aggregate_version),
                   bool_and(o.delivered_at IS NOT NULL AND o.terminal_reason IS NULL)
                   FROM domain_event e JOIN outbox o ON o.event_id=e.id AND o.destination='domain'

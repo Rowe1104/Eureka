@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+import boto3
 import psycopg
 from alembic import command
 from alembic.config import Config
+from botocore import UNSIGNED
+from botocore.config import Config as ClientConfig
 from botocore.exceptions import ClientError
 from cryptography.fernet import Fernet
 from psycopg import Connection, sql
@@ -41,6 +44,9 @@ class ObjectRef:
     length: int
     media: str
     visibility: str
+
+    def manifest_fields(self) -> dict[str, object]:
+        return {**asdict(self), "bucket": self.bucket, "key": self.key}
 
     @property
     def bucket(self) -> str:
@@ -191,7 +197,7 @@ class Pair:
                     lsn=lsn,
                     checks=checks,
                     database_sha256=hashlib.sha256(dump).hexdigest(),
-                    objects=[asdict(o) for o in refs],
+                    objects=[o.manifest_fields() for o in refs],
                 )
             ),
         )
@@ -201,7 +207,15 @@ def new_target(admin: str, config: Config) -> str:
     """Allocate an empty database with its own runtime roles. Never load into an existing project."""
     name = "eureka_restore_" + uuid4().hex
     with psycopg.connect(admin, autocommit=True) as db:
-        db.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
+        db.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE template0 ALLOW_CONNECTIONS false").format(
+                sql.Identifier(name)
+            )
+        )
+        db.execute(
+            sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name))
+        )
+        db.execute(sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(sql.Identifier(name)))
     dsn = make_conninfo(admin, dbname=name)
     params = {k: str(v) for k, v in conninfo_to_dict(dsn).items() if v is not None}
     config.attributes["recovery_url"] = URL.create(
@@ -299,3 +313,37 @@ def restore_objects(
         read_version(client, obj, version)
         restored.append((obj.project, obj.id, version))
     return restored
+
+
+def _must_deny_object(reader: S3Client, obj: ObjectRef, version: str) -> None:
+    try:
+        reader.head_object(Bucket=obj.bucket, Key=obj.key, VersionId=version)
+    except ClientError as error:
+        if error.response["ResponseMetadata"]["HTTPStatusCode"] == 403:
+            return
+        raise
+    raise Rejected("object_access_exposed")
+
+
+def verify_object_access(
+    admin: S3Client,
+    material_reader: S3Client,
+    refs: list[ObjectRef],
+    mappings: list[tuple[str, str, str]],
+) -> None:
+    if material_reader.meta.endpoint_url != admin.meta.endpoint_url:
+        raise Rejected("object_endpoint_mismatch")
+    with closing(
+        boto3.client(
+            "s3",
+            endpoint_url=admin.meta.endpoint_url,
+            region_name=admin.meta.region_name,
+            config=ClientConfig(signature_version=UNSIGNED),
+        )
+    ) as anonymous:
+        for obj, (_, _, physical) in zip(refs, mappings, strict=True):
+            _must_deny_object(anonymous, obj, physical)
+            if obj.visibility == "hidden":
+                _must_deny_object(material_reader, obj, physical)
+            else:
+                read_version(material_reader, obj, physical)
