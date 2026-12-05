@@ -117,7 +117,7 @@ docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUI
 
 Compose 服务 `recovery` 运行私有 DARE 命令宿主 `python -m eureka.recovery`。它只加入数据库内部网络。将新的 `RECOVERY_PASSWORD` 放入本地 Compose 环境，与迁移和事件 Worker 的凭据分开。开发迁移容器为该库设置单独的 NOINHERIT 登录；仅此私有宿主可在事务内切换为内核角色。事件 Worker 继续使用独立事件身份。
 
-测试管理员用 `recovery_binding` 显式绑定一个已获准的治理身份。每行保存项目、主体、grant、同意版次、全局代次和项目代次；初始为空。每轮按项目分页，每次调用重新检查实际权限、到期、停止闸门和代次。授权过期或代次变化后须由管理员重新核对绑定。切换应用版本时先停止 `recovery`，保留已有事实、数据库和对象卷。场景、实库命令与证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
+测试管理员用 `recovery_binding` 显式绑定一个已获准的治理身份。每行保存项目、主体、grant、同意版次、全局代次和项目代次；初始为空。每轮按项目分页，每次调用重新检查实际权限、到期、停止闸门和代次。授权过期或代次变化后须由管理员重新核对绑定。若单项目事务失败，从该项目绑定的 `failures`、`last_error`、`retry_at` 查看连续失败次数、拒绝码或 SQLSTATE、下次扫描时间。其他项目继续运行。连续五次失败后，故障项目每分钟复试一次，成功后自动清除故障进度。切换应用版本时先停止 `recovery`，保留已有事实、数据库和对象卷。场景、实库命令与证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
 
 
 ## 隔离验收
