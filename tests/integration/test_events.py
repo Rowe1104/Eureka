@@ -54,6 +54,41 @@ def projection(db: Connection, project: UUID, namespace: str) -> list[tuple[obje
     ).fetchall()
 
 
+def assert_closed_run_delivery(database: str, project: UUID, run: UUID) -> None:
+    worker = EventWorker(database)
+    with psycopg.connect(database, autocommit=True) as db:
+        [(event, version)] = db.execute(
+            """SELECT e.id,e.aggregate_version FROM domain_event e
+                  JOIN outbox o ON o.event_id=e.id AND o.destination='domain'
+                  WHERE e.project_id=%s AND e.aggregate_type='run' AND e.aggregate_id=%s
+                    AND e.event_type='Run.Closed'""",
+            (project, run),
+        ).fetchall()
+        assert version == 1
+        drain(worker)
+        effects = db.execute(
+            "SELECT * FROM event_followup WHERE event_id=%s ORDER BY consumer", (event,)
+        ).fetchall()
+        assert db.execute(
+            "SELECT count(*) FROM event_followup WHERE event_id=%s AND consumer='Recovery'",
+            (event,),
+        ).fetchone() == (1,)
+        assert worker.repair(project, event)
+        namespace = uuid4()
+        worker.rebuild(project, namespace)
+        drain(worker)
+        assert db.execute(
+            "SELECT namespace,version FROM event_projection WHERE event_id=%s ORDER BY namespace",
+            (event,),
+        ).fetchall() == [("domain", 1), ("projection:" + namespace.hex, 1)]
+        assert (
+            db.execute(
+                "SELECT * FROM event_followup WHERE event_id=%s ORDER BY consumer", (event,)
+            ).fetchall()
+            == effects
+        )
+
+
 def test_real_claim_reorder_dedup_and_snapshot(
     database: str, ready: tuple[CommandContext, Claim], synthetic_admission: None
 ) -> None:

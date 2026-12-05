@@ -27,6 +27,38 @@ from eureka.dare.postgres_workflow import _lock_head
 CloseReason = Literal["released", "expired", "revoked"]
 
 
+def close_run(
+    db: Connection,
+    ctx: CommandContext,
+    task: UUID,
+    attempt: Attempt,
+    policy: UUID,
+    reason: Literal["completed", "released", "expired", "revoked"],
+) -> None:
+    """Lifecycle, release accounting and canonical Run fact share the enclosing transaction."""
+    db.execute(
+        "UPDATE lease SET closed_at=clock_timestamp(),close_reason=%s WHERE project_id=%s AND id=%s",
+        (reason, ctx.project, attempt.lease),
+    )
+    db.execute(
+        "UPDATE run SET state='closed' WHERE project_id=%s AND id=%s", (ctx.project, attempt.run)
+    )
+    close_reservations(db, ctx, attempt.run, policy)
+    _event(
+        db,
+        ctx,
+        event_type="Run.Closed",
+        aggregate="run",
+        entity=attempt.run,
+        version=1,
+        policy=policy,
+        payload={"task": task, **asdict(attempt), "reason": reason},
+    )
+
+
+CANCEL_GUARDS = {"authorized_cancel", "fence_any_live_lease", "preserve_material", "retain_unknown"}
+
+
 def _close(
     db: Connection,
     ctx: CommandContext,
@@ -37,6 +69,8 @@ def _close(
     expires: datetime,
     reason: CloseReason,
     request: str,
+    *,
+    superseded: bool = False,
 ) -> UUID:
     limit, base = _one(
         db.execute(
@@ -52,7 +86,11 @@ def _close(
     ]
     facts = {"close_lease", "settle_known", "retain_unknown"}
     due = None
-    if attempt.generation < limit:
+    if superseded:
+        category = "policy_changed"
+        command = "cancel_task"
+        facts = CANCEL_GUARDS
+    elif attempt.generation < limit:
         command = "expire_retry" if reason == "expired" else "release_retry"
         facts.add("retry_allowed")
         if reason == "expired":
@@ -64,14 +102,7 @@ def _close(
         command = "fail_attempt"
         facts.add("terminal_failure")
     rule = task_transition(state, command, facts)
-    db.execute(
-        "UPDATE lease SET closed_at=%s,close_reason=%s WHERE project_id=%s AND id=%s",
-        (now, reason, ctx.project, attempt.lease),
-    )
-    db.execute(
-        "UPDATE run SET state='closed' WHERE project_id=%s AND id=%s", (ctx.project, attempt.run)
-    )
-    close_reservations(db, ctx, attempt.run, policy)
+    close_run(db, ctx, task, attempt, policy, reason)
     db.execute(
         "UPDATE task SET state=%s,retry_at=%s,row_version=row_version+1 WHERE project_id=%s AND id=%s",
         (rule.target, due, ctx.project, task),
@@ -107,7 +138,14 @@ def _close(
         "INSERT INTO receipt VALUES (%s,%s,%s,%s,%s,%s,%s)",
         (ctx.project, ctx.actor, ctx.command_id, request, attempt.run, event, expires),
     )
-    _audit(db, ctx, command, request, category if due else "attempt_limit_reached", event)
+    _audit(
+        db,
+        ctx,
+        command,
+        request,
+        "attempt_limit_reached" if command == "fail_attempt" else category,
+        event,
+    )
     return event
 
 
@@ -173,6 +211,7 @@ class PostgresLeaseRecovery(PostgresMaterials):
                     expires,
                     "expired" if expired else "revoked",
                     request,
+                    superseded=policy != project.policy_id,
                 )
             elif active:
                 event = self._ready_due(db, ctx, project.policy_id)
@@ -185,22 +224,25 @@ class PostgresLeaseRecovery(PostgresMaterials):
     def _ready_due(db: Connection, ctx: CommandContext, policy: UUID) -> UUID | None:
         row = db.execute(
             """
-            SELECT t.workflow_id,t.id,t.row_version FROM task t
+            SELECT t.workflow_id,t.id,t.row_version,t.policy_id FROM task t
             JOIN workflow w ON (w.project_id,w.id)=(t.project_id,t.workflow_id)
             JOIN policy_version p ON (p.project_id,p.id)=(t.project_id,t.policy_id)
-            WHERE t.project_id=%s AND t.policy_id=%s AND t.state='RETRY' AND w.state='active'
-                AND t.generation<p.attempt_limit AND t.retry_at<=statement_timestamp()
+            WHERE t.project_id=%s AND t.state='RETRY' AND (t.policy_id<>%s OR (w.state='active'
+                AND t.generation<p.attempt_limit AND t.retry_at<=statement_timestamp()))
             ORDER BY t.retry_at,t.id LIMIT 1""",
             (ctx.project, policy),
         ).fetchone()
         if row is None:
             return None
-        workflow, task, version = row
+        workflow, task, version, original_policy = row
         _lock_head(db, ctx.project, workflow)
         command = replace(ctx, expected_version=version, command_id=uuid5(task, f"retry:{version}"))
-        rule = task_transition(
-            TaskState.RETRY, "retry_ready", {"backoff_due", "authorized_project", "retry_allowed"}
-        )
+        if original_policy != policy:
+            operation, reason, facts = "cancel_task", "policy_changed", CANCEL_GUARDS
+        else:
+            operation, reason = "retry_ready", "backoff_due"
+            facts = {"backoff_due", "authorized_project", "retry_allowed"}
+        rule = task_transition(TaskState.RETRY, operation, facts)
         db.execute(
             "UPDATE task SET state=%s,retry_at=NULL,row_version=row_version+1 WHERE project_id=%s AND id=%s",
             (rule.target, ctx.project, task),
@@ -212,10 +254,8 @@ class PostgresLeaseRecovery(PostgresMaterials):
             aggregate="task",
             entity=task,
             version=version + 1,
-            policy=policy,
-            payload={"task": task, "reason": "backoff_due"},
+            policy=original_policy,
+            payload={"task": task, "reason": reason},
         )
-        _audit(
-            db, command, "retry_ready", _request(command, "retry_ready", task), "backoff_due", event
-        )
+        _audit(db, command, operation, _request(command, operation, task), reason, event)
         return event

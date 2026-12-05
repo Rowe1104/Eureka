@@ -3,20 +3,24 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from eureka.dare.domain.authority import CommandContext, Denial, Rejected, VerifiedReceipt
+from eureka.dare.domain.authority import CommandContext, Denial, Rejected, Scope, VerifiedReceipt
 from eureka.dare.domain.execution import Claim
 from eureka.dare.postgres_budget import PostgresBudget
+from eureka.dare.postgres_events import worker_role
 from eureka.dare.postgres_execution import PostgresExecution
+from eureka.recovery import scanner_role
 
 from .authority_support import actor, consent, manifest, new_context, next_command, wait_for_block
-from .execution_support import COST, issue, offer, plan, profile, stage_ready, state
+from .execution_support import COST, offer, plan, profile, stage_ready, state
 from .test_budget import assert_balanced, evidence
+from .test_events import assert_closed_run_delivery
 
 
 @pytest.mark.parametrize("cause", ["released", "expired"])
@@ -84,15 +88,19 @@ def test_recover_replay_and_new_generation(
         )
         assert not service.get_task(ctx, claim.task).resources.claimable
         assert service.claim(ctx, claim) == first
+        assert_closed_run_delivery(database, ctx.project, first.attempt.run)
         # DEV-013 owns issuance. Bind a new synthetic permit to this same frozen plan/intent.
         second = replace(claim, permit=uuid4())
-        issue(db, ctx, second, 5)
+        frozen_plan = db.execute("SELECT * FROM execution_plan").fetchall()
         db.execute(
-            """UPDATE execution_plan p SET intent_ref=r.intent_ref,cap_id=r.cost_cap_ref
-                      FROM research_permit r WHERE p.task_id=r.task_id AND r.id=%s""",
-            (second.permit,),
+            """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
+               global_generation,project_generation,policy_id,task_version,version,expires_at,state)
+               SELECT project_id,%s,task_id,%s,intent_ref,cost_cap_ref,global_generation,project_generation,
+                      policy_id,5,1,clock_timestamp()+interval '1 hour','ISSUED' FROM research_permit WHERE id=%s""",
+            (second.permit, uuid4(), claim.permit),
         )
         second_attempt = service.claim(next_command(ctx, 5), second).attempt
+        assert db.execute("SELECT * FROM execution_plan").fetchall() == frozen_plan
         assert second_attempt.generation == 2 and second_attempt.run != first.attempt.run
         with pytest.raises(Rejected, match="stale_attempt"):
             service.context(next_command(ctx, 6), *args)
@@ -196,31 +204,127 @@ def test_recover_lease_after_database_restart(postgres: str, phase: str) -> None
             plan(db, ctx, claim)
             profile(db, ctx, "simulated")
             offer(db, ctx, claim)
-            service.claim(ctx, claim)
+            attempt = service.claim(ctx, claim).attempt
+            PostgresBudget(postgres).hold_effect(
+                next_command(ctx, 3), attempt.run, COST, uuid4(), 5
+            )
             db.execute(
                 """UPDATE lease SET issued_at=clock_timestamp()-interval '2 minutes',
                        expires_at=clock_timestamp()-interval '1 minute' WHERE project_id=%s""",
                 (project,),
             )
-        who, grant, run = db.execute(
-            """SELECT l.actor_id,l.grant_id,r.id FROM lease l JOIN run r
-                  ON (r.project_id,r.lease_id)=(l.project_id,l.id)
-                  WHERE l.project_id=%s AND l.closed_at IS NULL AND r.state='allocated'""",
-            (project,),
-        ).fetchall()[0]
-        assert db.execute(
+            admin = replace(
+                next_command(owner, 0), actor=actor(postgres, governance=True), grant=uuid4()
+            )
+            service.issue_grant(
+                next_command(owner, 0),
+                replace(
+                    consent(admin),
+                    scopes=(Scope.READ, Scope.ADMIN),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                ),
+            )
+            db.execute(
+                "INSERT INTO recovery_binding VALUES (%s,%s,%s,%s,%s,%s)",
+                (
+                    project,
+                    admin.actor,
+                    admin.grant,
+                    admin.consent_version,
+                    admin.global_generation,
+                    admin.project_generation,
+                ),
+            )
+            assert db.execute(
+                "SELECT state,row_version FROM task WHERE project_id=%s", (project,)
+            ).fetchone() == ("LEASED", 3)
+            return
+        # Observe only: both transitions must be committed by the restarted private service.
+        deadline = monotonic() + 15
+        while db.execute(
             "SELECT state,row_version FROM task WHERE project_id=%s", (project,)
-        ).fetchone() == ("LEASED", 3)
-        if phase == "persisted":
-            admin = replace(new_context(), project=project, actor=who, grant=grant)
-            assert service.recover_one(admin)
-            assert db.execute(
-                "SELECT state, row_version FROM task WHERE project_id=%s", (project,)
-            ).fetchone() == ("RETRY", 4)
-            assert db.execute(
-                "SELECT state FROM run WHERE id=%s AND project_id=%s", (run, project)
-            ).fetchone() == ("closed",)
-            assert db.execute(
-                "SELECT count(*) FROM receipt WHERE run_id=%s AND project_id=%s", (run, project)
-            ).fetchone() == (2,)
-            assert_balanced(db)
+        ).fetchone() != ("READY", 5):
+            if monotonic() >= deadline:
+                pytest.fail("private recovery process did not reclaim and advance the due retry")
+            sleep(0.1)
+        assert db.execute(
+            """SELECT r.state,l.close_reason FROM run r JOIN lease l ON
+             (r.project_id,r.lease_id)=(l.project_id,l.id) WHERE r.project_id=%s""",
+            (project,),
+        ).fetchall() == [("closed", "expired")]
+        assert db.execute(
+            """SELECT a.operation,a.actor_id=b.actor_id AND a.grant_id=b.grant_id AND a.actor_id<>l.actor_id
+                   FROM audit a JOIN recovery_binding b ON a.project_id=b.project_id
+                   JOIN lease l ON l.project_id=a.project_id WHERE a.project_id=%s
+                   AND a.operation IN ('expire_retry','retry_ready') ORDER BY a.recorded_at""",
+            (project,),
+        ).fetchall() == [("expire_retry", True), ("retry_ready", True)]
+        assert db.execute(
+            """SELECT ready.occurred_at >=
+                   (convert_from(retry.payload_bytes,'UTF8')::jsonb->>'retry_at')::timestamptz
+               FROM domain_event retry JOIN domain_event ready ON
+               (ready.project_id,ready.aggregate_id,ready.aggregate_version)=
+               (retry.project_id,retry.aggregate_id,retry.aggregate_version+1)
+               WHERE retry.project_id=%s AND retry.event_type='Task.RetryScheduled'
+               AND ready.event_type='Task.Ready'""",
+            (project,),
+        ).fetchall() == [(True,)]
+        assert db.execute(
+            "SELECT count(*) FROM receipt WHERE project_id=%s", (project,)
+        ).fetchone() == (2,)
+        assert db.execute(
+            """SELECT spent,held,unknown_held FROM budget_account WHERE project_id=%s AND id=%s""",
+            (project, COST),
+        ).fetchone() == (0, 5, 5)
+        assert db.execute(
+            """SELECT count(*) FROM reservation WHERE project_id=%s AND (NOT closed OR remaining<>unknown_held)""",
+            (project,),
+        ).fetchone() == (0,)
+        assert db.execute(
+            """SELECT has_table_privilege(%s,'recovery_binding','SELECT'),
+            pg_has_role(%s,'eureka_kernel_' || oid,'SET'),
+            has_table_privilege(%s,'recovery_binding','INSERT')
+            FROM pg_database WHERE datname=current_database()""",
+            (
+                worker_role(db.info.dbname),
+                worker_role(db.info.dbname),
+                scanner_role(db.info.dbname),
+            ),
+        ).fetchone() == (False, False, False)
+        assert_balanced(db)
+
+
+@pytest.mark.parametrize("phase", ["leased", "backoff"])
+def test_superseded_policy_cancels_original_task(
+    database: str, matched: tuple[CommandContext, Claim], phase: str
+) -> None:
+    owner, claim = matched
+    service = PostgresExecution(database)
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute("UPDATE policy_version SET attempt_limit=2,retry_seconds=60")
+        attempt = service.claim(owner, claim).attempt
+        PostgresBudget(database).hold_effect(next_command(owner, 3), attempt.run, COST, uuid4(), 5)
+        if phase == "backoff":
+            service.release(next_command(owner, 3), claim.workflow, claim.task, attempt)
+        service.update_policy(next_command(owner, 1), manifest())
+        assert service.recover_one(owner)
+        assert service.recover_one(owner) is None
+        assert db.execute("SELECT state,policy_id,retry_at FROM task").fetchone() == (
+            "CANCELLED",
+            claim.policy,
+            None,
+        )
+        assert db.execute(
+            "SELECT state,consumed_run,policy_id FROM research_permit"
+        ).fetchone() == ("CONSUMED", attempt.run, claim.policy)
+        assert db.execute("SELECT reason FROM audit WHERE operation='cancel_task'").fetchone() == (
+            "policy_changed",
+        )
+        assert db.execute(
+            "SELECT count(*) FROM domain_event WHERE event_type='Task.Cancelled' AND policy_version=%s",
+            (claim.policy,),
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT held,unknown_held FROM budget_account WHERE id=%s", (COST,)
+        ).fetchone() == (5, 5)
+        assert_balanced(db)

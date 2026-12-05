@@ -19,7 +19,7 @@ from eureka.dare.postgres import (
     _request,
     _retry_contention,
 )
-from eureka.dare.postgres_budget import close_reservations, reserve_claim
+from eureka.dare.postgres_budget import reserve_claim
 from eureka.dare.postgres_matching import admit_attempt as _admit_attempt
 from eureka.dare.postgres_matching import task_match
 from eureka.dare.postgres_materials import (
@@ -28,7 +28,7 @@ from eureka.dare.postgres_materials import (
     live_attempt,
     material_policy,
 )
-from eureka.dare.postgres_recovery import PostgresLeaseRecovery
+from eureka.dare.postgres_recovery import PostgresLeaseRecovery, close_run
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
 
 
@@ -262,16 +262,7 @@ class PostgresExecution(PostgresLeaseRecovery):
                     attempt.run,
                 ),
             )
-            db.execute(
-                """UPDATE lease SET closed_at=clock_timestamp(),close_reason='completed'
-                WHERE project_id=%s AND id=%s""",
-                (ctx.project, attempt.lease),
-            )
-            db.execute(
-                "UPDATE run SET state='closed' WHERE project_id=%s AND id=%s",
-                (ctx.project, attempt.run),
-            )
-            close_reservations(db, ctx, attempt.run, live.policy)
+            close_run(db, ctx, task, attempt, live.policy, "completed")
             db.execute(
                 "UPDATE task SET state=%s,row_version=row_version+1 WHERE project_id=%s AND id=%s",
                 (rule.target, ctx.project, task),

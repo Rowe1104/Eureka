@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY COMPOSE_PROFILES
+unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "eureka-s0-test-$suffix")
 dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "eureka-s0-dev-$suffix")
@@ -41,6 +41,8 @@ for service in api web postgres objects; do
 done
 "${test_stack[@]}" run --rm verify python tools/check_contracts.py
 "${test_stack[@]}" run --rm verify alembic current --check-heads
+# Preserve due work across a real private scanner outage. The recreated service must drain it.
+"${test_stack[@]}" stop recovery
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=write verify
 
 echo "Verify a separate development stack cannot see the test markers"

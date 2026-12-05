@@ -20,6 +20,7 @@ from eureka.material_buckets import MATERIALS, QUARANTINE
 
 from .authority_support import actor, inspect_as_kernel, next_command, wait_for_block
 from .execution_support import offer, plan, profile, stage_ready, state
+from .test_events import assert_closed_run_delivery
 from .test_materials import add_input
 
 
@@ -119,6 +120,7 @@ def test_executor_lifecycle(
             True,
         )
         assert db.execute("SELECT count(*) FROM receipt").fetchone() == (2,)
+    assert_closed_run_delivery(database, ctx.project, receipt.attempt.run)
     with pytest.raises(Rejected, match="stale_attempt"):
         service.context(work, *args)
 
