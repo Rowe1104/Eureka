@@ -9,6 +9,7 @@ from psycopg import Connection
 from eureka.dare.confirmation_store import blind_executor, formal_package
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.decision import Candidate, Snapshot
+from eureka.dare.method_store import permitted
 from eureka.dare.postgres import _one
 from eureka.dare.postgres_events import REGISTRY
 from eureka.dare.postgres_matching import capable
@@ -222,7 +223,8 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
         )
     )
     rows = db.execute(
-        """SELECT i.id,i.signature,i.status,i.package,i.recorded_at,i.proposal_id,g.workflow_id,w.state,
+        """SELECT i.id,i.signature,i.status,i.package,i.recorded_at,
+        COALESCE(gap.proposal_id,i.proposal_id),g.workflow_id,w.state,
         w.head_revision,d.task_id,t.state,t.row_version,
         to_jsonb(b) || jsonb_build_object('kind',ms.kind),to_jsonb(obs),
         (SELECT jsonb_build_object('permit',p.id,'until',p.expires_at+%s*interval '1 second',
@@ -234,6 +236,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
             AND clock_timestamp()<p.expires_at+%s*interval '1 second' ORDER BY p.expires_at DESC LIMIT 1),
         ARRAY(SELECT ps.proposal_id FROM proposal_step ps WHERE ps.project_id=i.project_id AND ps.intent_id=i.id ORDER BY ps.proposal_id)
         FROM research_intent i JOIN research_goal g ON (g.project_id,g.id)=(i.project_id,i.goal_id)
+        LEFT JOIN research_intent gap ON (gap.project_id,gap.id)=(i.project_id,(i.package->>'method_gap')::uuid)
         JOIN workflow w ON (w.project_id,w.id)=(g.project_id,g.workflow_id)
         LEFT JOIN decision_task d ON (d.project_id,d.intent_id)=(i.project_id,i.id)
         LEFT JOIN task t ON (t.project_id,t.id)=(d.project_id,d.task_id)
@@ -274,6 +277,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
             blocked = "missing_input"
         elif (
             pkg["policy"] != str(policy)
+            or not permitted(db, ctx.project, pkg)
             or wstate != "active"
             or (
                 pkg["phase"] == "formal"

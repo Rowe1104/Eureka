@@ -9,6 +9,8 @@ from psycopg import Connection
 from eureka.dare.confirmation_store import blind_executor, task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt, Claim, ResourceBound, TaskOffer, TaskResources
+from eureka.dare.method_store import permitted as method_permitted
+from eureka.dare.method_store import task_package
 from eureka.dare.postgres import _clock
 from eureka.dare.postgres_budget import reservation_plan
 from eureka.dare.postgres_materials import authorized_manifest
@@ -162,9 +164,13 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
                 if str(exc) != "freeze_required":
                     raise
                 reason = "policy_blocked"
-        if task_policy != policy or (
-            formal
-            and (kind != "controlled_program" or not blind_executor(db, ctx.project, ctx.actor))
+        if (
+            task_policy != policy
+            or not method_permitted(db, ctx.project, task_package(db, ctx.project, task))
+            or (
+                formal
+                and (kind != "controlled_program" or not blind_executor(db, ctx.project, ctx.actor))
+            )
         ):
             reason = "policy_blocked"
         elif (

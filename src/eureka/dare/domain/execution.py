@@ -60,3 +60,4 @@ class ExecutorAssignment:
     artifact_kind: str
     destination: str
     schema: UUID
+    private_method: bool = False

@@ -48,9 +48,13 @@ def stage_result(
 ) -> UUID:
     """Host side of the port. Only an issued context crosses into the fixed executor."""
     assignment = service.executor_assignment(ctx, workflow, task, attempt)
-    context = service.context(ctx, workflow, task, attempt)
-    executor = isolated_executor(assignment.executor_kind, correlation_id=ctx.correlation_id)
-    result = executor.execute(context)
+    if assignment.private_method:
+        count = service.execute_private_method(ctx, workflow, task, attempt)
+        result = json.dumps({"count": count}).encode()
+    else:
+        context = service.context(ctx, workflow, task, attempt)
+        executor = isolated_executor(assignment.executor_kind, correlation_id=ctx.correlation_id)
+        result = executor.execute(context)
     spec = Upload(
         assignment.artifact_kind,
         assignment.destination,

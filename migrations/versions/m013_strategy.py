@@ -76,12 +76,19 @@ def downgrade() -> None:
         DO $$ BEGIN IF EXISTS(SELECT FROM strategy_plan) OR EXISTS(SELECT FROM strategy_activation)
             OR EXISTS(SELECT FROM decision_policy WHERE ranker<>'score@1') THEN
             RAISE EXCEPTION 'Strategy history exists; retain it and forward-fix'; END IF; END $$;
-        DO $$ DECLARE expression text; BEGIN
-            SELECT pg_get_expr(conbin,conrelid) INTO STRICT expression FROM pg_constraint
+        DO $$ DECLARE expression text; previous text; BEGIN
+            SELECT pg_get_expr(conbin,conrelid),obj_description(oid,'pg_constraint')
+                INTO STRICT expression,previous FROM pg_constraint
                 WHERE conrelid='domain_event'::regclass AND conname='domain_event_event_type_check';
             ALTER TABLE domain_event DROP CONSTRAINT domain_event_event_type_check;
             EXECUTE format('ALTER TABLE domain_event ADD CONSTRAINT domain_event_event_type_check CHECK (%s)',
                 replace(expression, '(event_type = ''Strategy.ActivationChanged''::text)', 'false'));
+            -- The remaining method sibling uses this predicate when it is later
+            -- downgraded. Replacing a PostgreSQL constraint discards its comment.
+            IF previous IS NOT NULL THEN
+                EXECUTE format('COMMENT ON CONSTRAINT domain_event_event_type_check ON domain_event IS %L',
+                    replace(previous, '(event_type = ''Strategy.ActivationChanged''::text)', 'false'));
+            END IF;
         END $$;
         DO $$ DECLARE r text := quote_ident('eureka_kernel_' ||
             (SELECT oid FROM pg_database WHERE datname=current_database())); BEGIN
