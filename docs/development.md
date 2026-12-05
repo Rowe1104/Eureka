@@ -111,6 +111,15 @@ docker compose exec worker python -m eureka.worker repair PROJECT_UUID EVENT_UUI
 
 复验入口为 `bash tools/check_compose.sh`。定向用例为 `pytest -v tests/integration/test_materials.py`。S1 测试管理员提供任务包、模式、材料 Schema、合成许可与能力匹配夹具。DEV-010 接入能力匹配与受控执行，DEV-013 接入真实许可，外部领交保持关闭。有材料历史时回退应用须保留 M004 迁移头和对象卷，向前修复。
 
+## DEV-011 租约回收与 S1 验收
+
+私有命令 `PostgresExecution.release` 核对当前租约身份与数据库截止时间。提交、交还、回收均在关闭事务内追加唯一 `Run.Closed` 和 Outbox，释放普通预留并保留 UNKNOWN。重试使用原政策、冻结计划和全新许可。原政策被替换时，治理扫描以 `policy_changed` 取消仍在租约或退避中的旧任务，保留原 Run、许可和账本。
+
+Compose 服务 `recovery` 运行私有 DARE 命令宿主 `python -m eureka.recovery`。它只加入数据库内部网络。将新的 `RECOVERY_PASSWORD` 放入本地 Compose 环境，与迁移和事件 Worker 的凭据分开。开发迁移容器为该库设置单独的 NOINHERIT 登录；仅此私有宿主可在事务内切换为内核角色。事件 Worker 继续使用独立事件身份。
+
+测试管理员用 `recovery_binding` 显式绑定一个已获准的治理身份。每行保存项目、主体、grant、同意版次、全局代次和项目代次；初始为空。每轮按项目分页，每次调用重新检查实际权限、到期、停止闸门和代次。授权过期或代次变化后须由管理员重新核对绑定。若单项目事务失败，从该项目绑定的 `failures`、`last_error`、`retry_at` 查看连续失败次数、拒绝码或 SQLSTATE、下次扫描时间。其他项目继续运行。连续五次失败后，故障项目每分钟复试一次，成功后自动清除故障进度。切换应用版本时先停止 `recovery`，保留已有事实、数据库和对象卷。场景、实库命令与证据见 [DEV-011 S1 验收记录](验收/DEV-011-S1.md)。
+
+
 ## 隔离验收
 
 在有 Docker 和 Bash 的 Linux 或 WSL 环境，从根目录执行隔离验收。

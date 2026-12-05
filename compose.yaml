@@ -60,6 +60,7 @@ services:
       <<: *postgres-environment
       POSTGRES_HOST: postgres
       EVENT_WORKER_PASSWORD: ${EVENT_WORKER_PASSWORD:?set the local worker password}
+      RECOVERY_PASSWORD: ${RECOVERY_PASSWORD:?set the private recovery credential}
     networks: [database]
     depends_on:
       postgres:
@@ -91,6 +92,18 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
       EVENT_WORKER_PASSWORD: ${EVENT_WORKER_PASSWORD:?set the local worker password}
+
+  recovery:
+    <<: *python
+    command: ["python", "-m", "eureka.recovery"]
+    networks: [database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      RECOVERY_PASSWORD: ${RECOVERY_PASSWORD:?set the private recovery credential}
 
   web:
     image: ${COMPOSE_PROJECT_NAME}-web:dev

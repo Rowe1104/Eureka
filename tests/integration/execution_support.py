@@ -121,3 +121,38 @@ def stage_ready(
             (ctx.grant,),
         )
     return next_command(ctx, 2), claim
+
+
+def plan(db: Connection, ctx: CommandContext, claim: Claim) -> None:
+    db.execute(
+        """INSERT INTO execution_plan SELECT project_id,task_id,intent_ref,cost_cap_ref,'words@1',
+           120,90,ARRAY['observe'],ARRAY['observe'],false,
+           '{"tool":"fixed"}','{"sample":"training"}' FROM research_permit WHERE id=%s""",
+        (claim.permit,),
+    )
+    db.execute(
+        """INSERT INTO plan_bound SELECT %s,%s,unit_ref,maximum,maximum,NULL
+        FROM cost_bound b JOIN budget_account a ON (a.project_id,a.id)=(b.project_id,b.account_id)
+        JOIN execution_plan p ON (p.project_id,p.cap_id)=(b.project_id,b.cap_id) WHERE p.task_id=%s""",
+        (ctx.project, claim.task, claim.task),
+    )
+
+
+def profile(db: Connection, ctx: CommandContext, kind: str) -> None:
+    db.execute(
+        """INSERT INTO executor_profile VALUES (%s,%s,%s,%s,%s,true,ARRAY['observe'],
+                   ARRAY['observe'],'{"tool":"fixed","sample":"fresh"}',110)""",
+        (ctx.project, ctx.grant, ctx.consent_version, kind, uuid4()),
+    )
+    db.execute(
+        """INSERT INTO executor_limit SELECT DISTINCT %s,%s,%s,unit_ref,100 FROM budget_account
+                  WHERE project_id=%s AND kind='resource'""",
+        (ctx.project, ctx.grant, ctx.consent_version, ctx.project),
+    )
+
+
+def offer(db: Connection, ctx: CommandContext, claim: Claim) -> None:
+    db.execute(
+        "INSERT INTO executor_offer VALUES (%s,%s,%s,%s)",
+        (ctx.project, ctx.grant, ctx.consent_version, claim.task),
+    )

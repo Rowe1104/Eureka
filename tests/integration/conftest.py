@@ -19,9 +19,10 @@ from eureka.dare.domain.authority import CommandContext
 from eureka.dare.domain.execution import Attempt, Claim
 from eureka.dare.postgres_events import worker_role
 from eureka.material_buckets import provision
+from eureka.recovery import scanner_role
 
 from .authority_support import create
-from .execution_support import stage_ready
+from .execution_support import offer, plan, profile, stage_ready
 
 
 @pytest.fixture
@@ -61,14 +62,23 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
         existing_event_role = admin.execute(
             "SELECT FROM pg_roles WHERE rolname=%s", (event_role,)
         ).fetchone()
+        recovery_role = scanner_role(name)
+        existing_recovery_role = admin.execute(
+            "SELECT FROM pg_roles WHERE rolname=%s", (recovery_role,)
+        ).fetchone()
         try:
             assert preexisting_role is None
             assert existing_event_role is None
+            assert existing_recovery_role is None
             monkeypatch.setenv("POSTGRES_DB", name)
             command.upgrade(Config("alembic.ini"), "head")
             yield make_conninfo(postgres, dbname=name)
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+            if existing_recovery_role is None:
+                admin.execute(
+                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(recovery_role))
+                )
             if preexisting_role is None:
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
             if existing_event_role is None:
@@ -78,6 +88,16 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
 @pytest.fixture
 def ready(database: str) -> tuple[CommandContext, Claim]:
     return stage_ready(database, create(database).ctx)
+
+
+@pytest.fixture
+def matched(database: str, ready: tuple[CommandContext, Claim]) -> tuple[CommandContext, Claim]:
+    ctx, claim = ready
+    with psycopg.connect(database) as db:
+        plan(db, ctx, claim)
+        profile(db, ctx, "simulated")
+        offer(db, ctx, claim)
+    return ctx, claim
 
 
 @pytest.fixture
