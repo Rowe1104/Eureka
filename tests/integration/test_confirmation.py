@@ -24,6 +24,7 @@ from eureka.dare.postgres_decisions import PostgresDecisions
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_sessions import PostgresSessions
+from eureka.research_sdk.study import OfflineStudy
 
 from .authority_support import actor, inspect_as_kernel, next_command
 from .test_decisions import discover, trial
@@ -398,6 +399,13 @@ def test_confirmation_transactions(
         assert not db.execute("SELECT inputs FROM confirmation_scores").fetchall()
         assert not db.execute("SELECT report FROM confirmation_analysis").fetchall()
     replica = host.analyze(roles["analyze"], batch, prior=original)
+    if scenario == "paired":
+        historical_analysis = OfflineStudy(database, "mechanism").analyze(
+            next_command(roles["analyze"], 0), batch, prior=original
+        )
+        replay = host.analysis_record(roles["analyze"], historical_analysis)
+        native = host.analysis_record(roles["analyze"], replica)
+        assert replay == native and replay["snapshot"] == sid and replay["report"]["new_units"] == 0
     with psycopg.connect(database) as db:
         report, inputs = db.execute(
             "SELECT report,inputs FROM confirmation_analysis WHERE id=%s", (original,)
