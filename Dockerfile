@@ -1,4 +1,10 @@
 FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 AS pg-client
+# Match the supported server major. Keep the private recovery toolchain out of the API image.
+RUN mkdir -p /client/bin /client/lib && \
+    cp /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/psql /client/bin/ && \
+    ldd /client/bin/* | awk '/=> \// {print $3}' | sort -u | xargs -I{} cp -L {} /client/lib/
+
 FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS python-base
 
 FROM python-base AS build
@@ -20,7 +26,11 @@ COPY migrations ./migrations
 COPY tools/enable_dev_worker.py ./tools/enable_dev_worker.py
 USER 65532:65532
 
+FROM runtime AS disaster-recovery
+COPY --from=pg-client /client /opt/eureka-pg
+
 FROM build AS verify
+COPY --from=pg-client /client /opt/eureka-pg
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
 RUN uv sync --locked --no-editable --group contracts --group integration
 COPY alembic.ini AGENTS.md README.md ./

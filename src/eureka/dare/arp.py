@@ -99,6 +99,8 @@ class OfflineARP(PostgresAuthority):
         if who.kind not in kinds.get(op, {"agent"}):
             raise Rejected("scope_denied")
         project = _project(db, member.owner.project)
+        if op == "getProjectPolicy" and _global(db).state != "open":
+            raise Rejected("gate_closed")
         if op not in ("revokeAuthorization", "getProjectPolicy"):
             if _global(db).state != "open" or project.state != "open":
                 raise Rejected("gate_closed")

@@ -9,7 +9,7 @@ from sqlalchemy.pool import NullPool
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
-url = URL.create(
+url = context.config.attributes.get("recovery_url") or URL.create(
     "postgresql+psycopg",
     username=environ["POSTGRES_USER"],
     password=environ["POSTGRES_PASSWORD"],

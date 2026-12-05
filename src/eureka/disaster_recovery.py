@@ -1,0 +1,225 @@
+"""Retire the old writer, restore a paired snapshot in isolation and reconcile refusals."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg import Connection, sql
+from psycopg.types.json import Jsonb
+
+from eureka.dare.domain.authority import Denial, Rejected, VerifiedReceipt
+from eureka.dare.postgres import _bytes, _one
+from eureka.dare.postgres_events import _validate
+from eureka.dare.postgres_publications import PostgresPublications
+from eureka.deny_ledger import Entry, IndependentLedger, reconcile_inventory
+from eureka.paired_backup import Pair, load_database, references, restore_objects, watermark
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3 import S3Client
+
+
+def restrictions(db: Connection) -> str:
+    """A restriction outside the journal's supported commands requires manual reconciliation."""
+    rows = db.execute("""SELECT to_jsonb(k)::text FROM knowledge_retraction k
+        UNION ALL SELECT to_jsonb(w)::text FROM confirmation_withdrawal w
+        UNION ALL SELECT to_jsonb(h)::text FROM method_history h WHERE state IN ('REVOKED','REJECTED')
+        UNION ALL SELECT to_jsonb(r)::text FROM publication_release r WHERE replaces IS NOT NULL
+        UNION ALL SELECT jsonb_build_array(id,policy_id)::text FROM project ORDER BY 1""").fetchall()
+    return hashlib.sha256(_bytes(rows)).hexdigest()
+
+
+def retire(source: str, ledger: IndependentLedger) -> UUID:
+    """Use the closed primary or its final WAL-recovered copy, never infer missing refusals."""
+    history = ledger.history()
+    with psycopg.connect(source) as db:
+        state, generation = _one(db.execute("SELECT state,generation FROM global_gate FOR UPDATE"))
+        lineage, epoch, phase, incident = _one(
+            db.execute("SELECT lineage,epoch,phase,incident FROM recovery_control FOR UPDATE")
+        )
+        if (
+            state != "stopped"
+            or lineage != history.lineage
+            or phase not in ("live", "verified", "retired")
+        ):
+            raise Rejected("retirement_requires_stop")
+        reconcile_inventory(db, history)
+        if phase != "retired":
+            incident = uuid4()
+            db.execute(
+                """UPDATE recovery_control SET phase='retired',incident=%s,
+                verified_at=clock_timestamp()""",
+                (incident,),
+            )
+        (at,) = _one(db.execute("SELECT verified_at FROM recovery_control"))
+        packet = dict(
+            incident=incident,
+            lineage=lineage,
+            tip=history.tip,
+            generation=generation,
+            restrictions=restrictions(db),
+            at=at.isoformat(),
+        )
+    ledger.seal_incident(incident, epoch, packet)
+    return UUID(str(incident))
+
+
+class _Reconcile(PostgresPublications):
+    def __init__(self, db: Connection):
+        self.db = db
+
+    @contextmanager
+    def _transaction(self, project: UUID, actor: UUID | None) -> Iterator[Connection]:
+        yield self.db
+
+
+def reapply(db: Connection, entry: Entry) -> None:
+    kernel = _Reconcile(db)
+    receipt = VerifiedReceipt(entry.id, entry.digest, entry.receipt)
+    publication = entry.kind == Denial.WITHDRAW_PUBLICATION
+    table = sql.Identifier("publication_withdrawal" if publication else "deny_pending")
+    db.execute(
+        sql.SQL("INSERT INTO {} SELECT * FROM jsonb_populate_record(NULL::{},%s)").format(
+            table, table
+        ),
+        (Jsonb(entry.record),),
+    )
+    if publication:
+        kernel.confirm_withdrawal(kernel.pending_withdrawal(entry.project, entry.id), receipt)
+        return
+    if entry.kind == Denial.REVOKE:
+        db.execute(
+            "UPDATE grant_record SET pending=true WHERE project_id=%s AND id=%s",
+            (entry.project, entry.target),
+        )
+    elif entry.kind == Denial.PAUSE:
+        db.execute(
+            "UPDATE project SET state='pending',generation=%s WHERE id=%s",
+            (entry.version - 1, entry.project),
+        )
+    else:
+        db.execute("UPDATE global_gate SET state='pending',generation=%s", (entry.version - 1,))
+    kernel.confirm_denial(kernel.pending_fact(entry.project, entry.id), receipt)
+
+
+def rebuild(db: Connection, epoch: UUID) -> None:
+    """Recreate read heads from the exact frozen event set without dispatching business work."""
+    namespace = "projection:" + epoch.hex
+    db.execute("INSERT INTO projection_rebuild SELECT id,%s FROM project", (epoch,))
+    for (envelope,) in db.execute("SELECT envelope FROM event_envelope"):
+        _validate(envelope)
+    db.execute(
+        """INSERT INTO event_inbox(project_id,namespace,consumer,event_id)
+      SELECT project_id,%s,'Projection',id FROM domain_event""",
+        (namespace,),
+    )
+    db.execute(
+        """INSERT INTO event_projection(project_id,namespace,aggregate_type,aggregate_id,version,event_id)
+      SELECT DISTINCT ON (project_id,aggregate_type,aggregate_id) project_id,%s,aggregate_type,aggregate_id,
+        aggregate_version,id FROM domain_event ORDER BY project_id,aggregate_type,aggregate_id,aggregate_version DESC""",
+        (namespace,),
+    )
+
+
+def recover(
+    pair: Pair, target: str, objects: S3Client, ledger: IndependentLedger, incident: UUID
+) -> dict[str, object]:
+    manifest = json.loads(pair.read("manifest"))
+    history = ledger.history()
+    with psycopg.connect(ledger.vault) as vault:
+        seal = ledger.incident_packet(vault, incident)
+    count = manifest["entries"]
+    if (
+        manifest["pair"] != str(pair.id)
+        or manifest["lineage"] != str(history.lineage)
+        or not 0 <= count <= len(history.entries)
+        or seal["tip"] != history.tip
+        or manifest["tip"] != (history.entries[count - 1].tip if count else str(history.lineage))
+    ):
+        raise Rejected("pair_ledger_mismatch")
+    dump = pair.read("database")
+    if hashlib.sha256(dump).hexdigest() != manifest["database_sha256"]:
+        raise Rejected("database_digest_mismatch")
+    with psycopg.connect(target) as db:
+        phase, loaded, epoch, previous = _one(
+            db.execute("SELECT phase,pair_id,epoch,incident FROM recovery_control")
+        )
+    if phase == "verified" and loaded == pair.id and previous == incident:
+        with psycopg.connect(target) as db:
+            report = _one(db.execute("SELECT report FROM recovery_control"))[0]
+            if not isinstance(report, dict):
+                raise Rejected("missing_recovery_report")
+            return report
+    if phase != "loading" or loaded not in (None, pair.id):
+        raise Rejected("fresh_target_required")
+    if loaded is None:
+        load_database(target, pair, dump, manifest["checks"]["head"])
+    with psycopg.connect(target) as db:
+        refs = list(references(db))
+        from dataclasses import asdict
+
+        if (
+            [asdict(obj) for obj in refs] != manifest["objects"]
+            or watermark(db) != manifest["checks"]
+            or restrictions(db) != seal["restrictions"]
+        ):
+            raise Rejected("snapshot_inventory_mismatch")
+        if db.execute("""SELECT FROM budget_account a WHERE (a.spent,a.held,a.unknown_held) <>
+            (SELECT coalesce(sum(spent_delta),0),coalesce(sum(held_delta),0),coalesce(sum(unknown_delta),0)
+             FROM budget_ledger l WHERE (l.project_id,l.account_id)=(a.project_id,a.id)) LIMIT 1""").fetchone():
+            raise Rejected("ledger_balance_mismatch")
+    mappings = restore_objects(pair, objects, refs)
+    ledger.activate_target(incident, epoch, history.tip)
+    with psycopg.connect(target) as db:
+        _one(db.execute("SELECT FROM global_gate WHERE state='stopped' FOR UPDATE"))
+        _one(
+            db.execute(
+                """SELECT FROM recovery_control WHERE phase='loading' AND pair_id=%s AND epoch=%s FOR UPDATE""",
+                (pair.id, epoch),
+            )
+        )
+        for entry in history.entries[count:]:
+            reapply(db, entry)
+        reconcile_inventory(db, history)
+        with db.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO restored_object VALUES (%s,%s,%s) ON CONFLICT(project_id,id)
+                DO UPDATE SET physical_version=excluded.physical_version""",
+                mappings,
+            )
+        # Invalidate restored bearer proofs and outstanding delivery leases. Immutable receipts,
+        # evidence and UNKNOWN balances survive. Restored runtime roles are initially NOLOGIN.
+        db.execute("DELETE FROM arp_token")
+        db.execute("DELETE FROM arp_attempt")
+        db.execute(
+            "UPDATE outbox SET lease_token=NULL,leased_until=NULL WHERE lease_token IS NOT NULL"
+        )
+        generation = int(str(seal["generation"])) + 1
+        db.execute("UPDATE global_gate SET state='stopped',generation=%s", (generation,))
+        rebuild(db, epoch)
+        (at,) = _one(db.execute("SELECT clock_timestamp()"))
+        cut = datetime.fromisoformat(str(seal["at"]))
+        report = dict(
+            pair=str(pair.id),
+            incident=str(incident),
+            generation=generation,
+            snapshot=manifest["checks"],
+            lsn=manifest["lsn"],
+            objects=len(mappings),
+            denials=len(history.entries) - count,
+            verified_at=at.isoformat(),
+            rpo_seconds=(cut - datetime.fromisoformat(manifest["at"])).total_seconds(),
+            verification_seconds=(at - cut).total_seconds(),
+            residual_unknown=manifest["checks"]["unknown_held"],
+        )
+        db.execute(
+            """UPDATE recovery_control SET phase='verified',incident=%s,verified_at=%s,report=%s""",
+            (incident, at, Jsonb(report)),
+        )
+        return report

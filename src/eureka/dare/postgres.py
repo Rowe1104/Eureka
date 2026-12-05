@@ -607,6 +607,11 @@ class PostgresAuthority:
         with self._transaction(ctx.project, ctx.actor) as db:
             gate = _global(db, exclusive=kind == Denial.STOP_ALL)
             project = _project(db, ctx.project, exclusive=kind == Denial.PAUSE)
+            if _one(db.execute("SELECT phase FROM recovery_control WHERE singleton"))[0] not in (
+                "live",
+                "verified",
+            ):
+                raise Rejected("recovery_locked")
             grants = _grants(db, ctx, target if kind == Denial.REVOKE else None)
             caller = grants[ctx.grant]
             self_revocation = kind == Denial.REVOKE and target == ctx.grant
