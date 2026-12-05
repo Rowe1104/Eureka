@@ -71,6 +71,7 @@ def _close(
     request: str,
     *,
     superseded: bool = False,
+    release_reason: str | None = None,
 ) -> UUID:
     limit, base = _one(
         db.execute(
@@ -111,6 +112,7 @@ def _close(
         "task": task,
         **asdict(attempt),
         "cause": category,
+        **({"release_reason": release_reason} if release_reason is not None else {}),
         "retry_at": due,
         "attempt_limit": limit,
     }
@@ -151,14 +153,35 @@ def _close(
 
 class PostgresLeaseRecovery(PostgresMaterials):
     @_retry_contention
-    def release(self, ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt) -> UUID:
-        request = _request(ctx, "release", [workflow, task, asdict(attempt)])
+    def release(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        *,
+        reason: str | None = None,
+    ) -> UUID:
+        if reason is not None and reason not in {"user_stop", "cannot_complete", "USER_EXIT"}:
+            raise Rejected("material_scope")
+        request = _request(
+            ctx, "release", [workflow, task, asdict(attempt), *([reason] if reason else [])]
+        )
         with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
             if original := _replay(db, ctx, request, grant):
                 return original
             live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
             event = _close(
-                db, ctx, task, attempt, live.policy, live.state, live.expires, "released", request
+                db,
+                ctx,
+                task,
+                attempt,
+                live.policy,
+                live.state,
+                live.expires,
+                "released",
+                request,
+                release_reason=reason,
             )
             if live.expires <= _clock(db):
                 raise Rejected("deadline_elapsed")

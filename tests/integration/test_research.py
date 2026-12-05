@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -81,7 +82,12 @@ def template(
     return tpl, m
 
 
-def setup_case(database: str, *, limit: int = 3) -> Case:
+def setup_case(
+    database: str,
+    *,
+    limit: int = 3,
+    public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
+) -> Case:
     project = create(database)
     ctx = project.ctx
     policy = project.authority.current_policy(ctx)
@@ -102,10 +108,15 @@ def setup_case(database: str, *, limit: int = 3) -> Case:
             (ctx.project, policy),
         )
         for ref, vis in ((source, "public"), (hidden, "hidden"), (restricted, "restricted")):
+            version, sha, size = (
+                public_object(ctx.project, ref)
+                if vis == "public" and public_object
+                else ("object-v1", "a" * 64, 8)
+            )
             db.execute(
                 """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,media_type,
-                visibility,schema_id) VALUES (%s,%s,'object-v1',%s,8,'application/json',%s,%s)""",
-                (ctx.project, ref, "a" * 64, vis, policy),
+                visibility,schema_id) VALUES (%s,%s,%s,%s,%s,'application/json',%s,%s)""",
+                (ctx.project, ref, version, sha, size, vis, policy),
             )
         db.execute(
             "INSERT INTO research_pack VALUES (%s,%s,%s,'protocol@1',%s,'observe','obs@1',90,%s,%s)",

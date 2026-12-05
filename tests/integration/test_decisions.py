@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -65,8 +65,9 @@ def trial(
     lanes: bool = False,
     ttl: int = 60,
     multiple_windows: bool = False,
+    public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
 ) -> Trial:
-    c = setup_case(database, limit=10)
+    c = setup_case(database, limit=10, public_object=public_object)
     svc = PostgresResearch(database)
     units = uuid4()
     names = [f"p{i + 1}" for i in range(len(costs))]
@@ -641,7 +642,7 @@ def test_existing_compiled_intent_from_merged_parent(empty_database: str) -> Non
     command.current(config, check_heads=True)
     with psycopg.connect(empty_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m007_decisions",)
+            (ScriptDirectory.from_config(config).get_current_head(),)
         ]
         assert (
             db.execute("SELECT id,signature,package,recorded_at FROM research_intent").fetchall()

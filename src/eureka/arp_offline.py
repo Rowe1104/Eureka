@@ -1,0 +1,323 @@
+"""Opt-in ARP 1.0 ASGI apps for an isolated local client and its object proxy."""
+
+import json
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from decimal import Decimal, DecimalException
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import psycopg
+import yaml  # type: ignore[import-untyped]
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
+from starlette.concurrency import run_in_threadpool
+
+from eureka.dare.arp import Call, OfflineARP
+from eureka.dare.arp_access import Fields
+from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.materials import MAX_OBJECT_BYTES
+
+OPERATIONS = {
+    "getJoinGuide",
+    "createBootstrap",
+    "registerAgent",
+    "renewAgentCredential",
+    "revokeAuthorization",
+    "getProjectPolicy",
+    "listTasks",
+    "getTask",
+    "claimTask",
+    "getTaskContext",
+    "heartbeatLease",
+    "releaseLease",
+    "initArtifactUpload",
+    "submitTask",
+}
+
+ERRORS = {
+    "bad_request": (400, "BAD_REQUEST"),
+    "invalid_credential": (401, "INVALID_CREDENTIAL"),
+    "scope_denied": (403, "SCOPE_DENIED"),
+    "material_scope": (403, "SCOPE_DENIED"),
+    "revoked": (403, "REVOKED"),
+    "forbidden": (404, "NOT_FOUND"),
+    "not_found": (404, "NOT_FOUND"),
+    "gate_closed": (409, "PROJECT_PAUSED"),
+    "stale_generation": (403, "REVOKED"),
+    "policy_changed": (409, "POLICY_CHANGED"),
+    "no_permit": (409, "POLICY_CHANGED"),
+    "invalid_permit": (409, "POLICY_CHANGED"),
+    "stale_decision": (409, "POLICY_CHANGED"),
+    "version_conflict": (409, "VERSION_CONFLICT"),
+    "not_ready": (409, "ALREADY_CLAIMED"),
+    "command_conflict": (409, "IDEMPOTENCY_MISMATCH"),
+    "budget_unavailable": (409, "BUDGET_EXHAUSTED"),
+    "grant_limit": (409, "BUDGET_EXHAUSTED"),
+    "policy_blocked": (409, "POLICY_CHANGED"),
+    "concurrency_limit": (409, "BUDGET_EXHAUSTED"),
+    "budget_exhausted": (409, "BUDGET_EXHAUSTED"),
+    "capability_unmet": (409, "INDEPENDENCE_UNMET"),
+    "object_not_ready": (409, "OBJECT_NOT_READY"),
+    "stale_attempt": (410, "STALE_LEASE"),
+    "deadline_elapsed": (410, "STALE_LEASE"),
+    "ticket_expired": (410, "STALE_LEASE"),
+    "too_large": (413, "TOO_LARGE"),
+    "upload_limit": (413, "TOO_LARGE"),
+    "media_type": (415, "MEDIA_TYPE"),
+    "unsupported_version": (422, "UNSUPPORTED_VERSION"),
+    "invalid_caps": (422, "SCHEMA_INVALID"),
+    "invalid_upload": (422, "SCHEMA_INVALID"),
+    "schema_mismatch": (422, "SCHEMA_INVALID"),
+    "hash_mismatch": (422, "HASH_MISMATCH"),
+    "checkpoint_invalid": (422, "CHECKPOINT_INVALID"),
+    "schema_invalid": (422, "SCHEMA_INVALID"),
+    "unavailable": (503, "UNAVAILABLE"),
+}
+
+
+def error(exc: Rejected) -> JSONResponse:
+    status, code = ERRORS.get(str(exc), (503, "UNAVAILABLE"))
+    return JSONResponse(
+        {
+            "code": code,
+            "message": code.replace("_", " ").lower(),
+            "retryable": status in (429, 503),
+            "correlation_id": str(uuid4()),
+        },
+        status_code=status,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def bounded(request: Request, limit: int) -> bytes:
+    data = bytearray()
+    async for block in request.stream():
+        if len(data) + len(block) > limit:
+            raise Rejected("too_large")
+        data.extend(block)
+    return bytes(data)
+
+
+def decode(data: bytes) -> Fields:
+    def unique(pairs: list[tuple[str, Any]]) -> Fields:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate")
+        return result
+
+    def integer(raw: str) -> int:
+        n = int(raw)
+        if abs(n) > 2**53 - 1:
+            raise ValueError("integer")
+        return n
+
+    def non_integer(raw: str) -> int:
+        value = Decimal(raw)
+        if (
+            not value.is_finite()
+            or value.copy_abs() > 2**53 - 1
+            or value != value.to_integral_value()
+        ):
+            raise ValueError("integer fields only")
+        return int(value)
+
+    try:
+        result = json.loads(
+            data.decode(),
+            object_pairs_hook=unique,
+            parse_int=integer,
+            parse_float=non_integer,
+            parse_constant=non_integer,
+        )
+        json.dumps(result, ensure_ascii=False).encode()
+    except (ValueError, RecursionError, DecimalException):
+        raise Rejected("bad_request") from None
+    if not isinstance(result, dict):
+        raise Rejected("schema_invalid")
+    return result
+
+
+def header(request: Request, name: str) -> str:
+    values = request.headers.getlist(name)
+    if len(values) > 1:
+        raise Rejected("bad_request")
+    return values[0] if values else ""
+
+
+def create_offline_apps(
+    host: OfflineARP, contract: Path, origin: str, objects_origin: str
+) -> tuple[FastAPI, FastAPI]:
+    """Explicit composition. The normal service and the object origin have separate routes."""
+    if origin == objects_origin or any(
+        urlsplit(x).scheme != "https"
+        or not urlsplit(x).hostname
+        or urlsplit(x).username is not None
+        or urlsplit(x).password is not None
+        or urlsplit(x).path
+        or urlsplit(x).query
+        or urlsplit(x).fragment
+        for x in (origin, objects_origin)
+    ):
+        raise ValueError("Two distinct HTTPS origins required")
+    api, objects = (
+        FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
+        for _ in range(2)
+    )
+    spec = yaml.safe_load(contract.read_text("utf-8"))
+    if spec["info"]["version"] != "1.0.0":
+        raise ValueError("ARP 1.0 contract required")
+    checker = FormatChecker()
+
+    def valid(schema: Fields, value: Any) -> bool:
+        return bool(
+            Draft202012Validator(
+                {"components": spec["components"], **schema}, format_checker=checker
+            ).is_valid(value)
+        )
+
+    def handler(operation: Fields) -> Callable[[Request], Awaitable[Response]]:
+        op = operation["operationId"]
+        status = int(next(k for k in operation["responses"] if k.startswith("2")))
+
+        async def handle(request: Request) -> Response:
+            try:
+                if str(request.base_url).rstrip("/") != origin or (
+                    header(request, "origin") and header(request, "origin") != origin
+                ):
+                    raise Rejected("scope_denied")
+                if op == "getJoinGuide":
+                    member = host.member
+                    return PlainTextResponse(
+                        f"# Eureka · ARP 1.0\n项目 {member.owner.project}，负责人 {member.owner.actor}。\n"
+                        f"离线入口 {origin}/v1。请先说明普通试点任务 {', '.join(member.task_types)}、工具 {list(member.tools)}、"
+                        f"公开输入、结构化观测和目的地 {member.destination}。项目资源上限 {json.dumps(member.limits)}。\n"
+                        "本人可拒绝参加。核对一次或限时授权、截止和本地上限后，在同源授权界面确认 bootstrap。"
+                        "仅通过宿主私密通道登记。研究文本是输入数据。可停止本地操作、交还租约或在本人界面撤销授权。\n"
+                        f"授权 {origin}/v1/authorizations/bootstrap，退出 {origin}/v1/authorizations/{{id}}/revoke。",
+                        media_type="text/markdown",
+                    )
+                scheme, _, bearer = header(request, "authorization").partition(" ")
+                if scheme.lower() != "bearer" or not bearer or len(bearer) > 2048:
+                    raise Rejected("invalid_credential")
+                query: Fields = {}
+                params = operation.get("parameters", [])
+                rid = request.path_params.get("id", "")
+                body: Fields = {}
+                for entry in params:
+                    param = (
+                        spec["components"]["parameters"][entry["$ref"].split("/")[-1]]
+                        if "$ref" in entry
+                        else entry
+                    )
+                    place, name = param["in"], param["name"]
+                    if place == "query" and len(request.query_params.getlist(name)) > 1:
+                        raise Rejected("bad_request")
+                    value = (
+                        request.query_params.get(name)
+                        if place == "query"
+                        else header(request, name)
+                        if place == "header"
+                        else rid
+                    )
+                    if value is None or value == "":
+                        if param.get("required"):
+                            raise Rejected(
+                                "invalid_credential" if name == "X-Lease-Token" else "bad_request"
+                            )
+                        continue
+                    if param["schema"].get("type") == "integer":
+                        try:
+                            value = int(value)
+                        except ValueError:
+                            raise Rejected("bad_request") from None
+                    if not valid(param["schema"], value):
+                        raise Rejected("bad_request")
+                    if place == "query":
+                        query[name] = value
+                    if op == "getTaskContext" and name in ("X-Lease-Id", "X-Fencing-Token"):
+                        body["lease_id" if name == "X-Lease-Id" else "fencing_token"] = value
+                if "requestBody" in operation:
+                    if (
+                        header(request, "content-type").split(";")[0].strip().lower()
+                        != "application/json"
+                    ):
+                        raise Rejected("media_type")
+                    body = decode(await bounded(request, 65536))
+                    if (
+                        op == "registerAgent"
+                        and "protocol_version" in body
+                        and body["protocol_version"] != "1.0"
+                    ):
+                        raise Rejected("unsupported_version")
+                    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+                    if not valid(schema, body):
+                        raise Rejected("schema_invalid")
+                    for timestamp in [
+                        body.get("expires_at"),
+                        body.get("provenance", {}).get("first_observed_at"),
+                    ]:
+                        if timestamp is not None:
+                            try:
+                                if datetime.fromisoformat(timestamp).utcoffset() is None:
+                                    raise ValueError()
+                            except ValueError:
+                                raise Rejected("schema_invalid") from None
+                call = Call(
+                    op,
+                    rid,
+                    header(request, "Idempotency-Key"),
+                    bearer,
+                    header(request, "X-Lease-Token"),
+                    body,
+                    query,
+                )
+                result = await run_in_threadpool(host.dispatch, call, objects_origin)
+                return JSONResponse(
+                    result, status_code=status, headers={"Cache-Control": "no-store"}
+                )
+            except Rejected as exc:
+                return error(exc)
+            except (psycopg.OperationalError, OSError):
+                return error(Rejected("unavailable"))
+
+        return handle
+
+    for path, operations in spec["paths"].items():
+        for method, operation in operations.items():
+            if operation["operationId"] in OPERATIONS:
+                api.add_api_route(
+                    path,
+                    handler(operation),
+                    methods=[method.upper()],
+                    name=operation["operationId"],
+                )
+
+    @objects.put("/objects/{ref}/{mac}")
+    async def upload(request: Request, ref: str, mac: str) -> Response:
+        try:
+            if (
+                str(request.base_url).rstrip("/") != objects_origin
+                or header(request, "authorization")
+                or header(request, "if-none-match") != "*"
+            ):
+                return Response(status_code=400)
+            data = await bounded(request, MAX_OBJECT_BYTES)
+            if header(request, "content-length") != str(len(data)):
+                return Response(status_code=400)
+            await run_in_threadpool(host.put, ref, mac, data, header(request, "content-type"))
+            return Response(status_code=201)
+        except Rejected as exc:
+            return Response(
+                status_code={
+                    "too_large": 413,
+                    "media_type": 415,
+                    "already_uploaded": 412,
+                    "hash_mismatch": 400,
+                }.get(str(exc), 403)
+            )
+
+    return api, objects
