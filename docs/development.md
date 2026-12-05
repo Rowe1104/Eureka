@@ -1,4 +1,6 @@
-# S0 开发环境
+# Eureka 开发环境（含 S0 历史实施记录）
+
+**当前状态（核查 main@024a082b）**：以下保留各 DEV 切片的原命令和历史验证边界。默认 Compose/API 仅提供基础进程与公共 Web 外观；已经存在的 ARP 和私有 Web 适配器目前可通过相应隔离 fixture 复验，不代表完整正常运行入口。DEV-028/M1 的目标及正常启动设计见 [26](开发基线/26-系统运行集成与持续科研设计.md)、[27](开发基线/27-后续开发任务与集成验收计划.md)，实施后补充实际命令、配置与测试。现有历史报告不改写。
 
 ## DEV-020 私有策略命令
 
@@ -20,7 +22,7 @@ docker compose -p eureka-dev up --build --detach --wait --wait-timeout 120
 docker compose -p eureka-dev ps --all
 ```
 
-默认 Web 为 `http://127.0.0.1:3000/`，API 进程健康检查为 `http://127.0.0.1:8000/healthz`。覆盖文件只在宿主回环发布这两个入口。PostgreSQL 16 和 SeaweedFS S3 在独立内部网络上运行。开发环境关闭 SeaweedFS 的遥测、WebDAV 和管理界面。API 与 Web 没有存储凭据。Worker 只加入数据库内部网络，使用本库独立的事件服务身份。已有开发栈须在本地 `.env` 配置 `EVENT_WORKER_PASSWORD`。真实模型调用和业务路由待后续开发。
+默认 Web 为 `http://127.0.0.1:3000/`，API 进程健康检查为 `http://127.0.0.1:8000/healthz`。覆盖文件只在宿主回环发布这两个入口。PostgreSQL 16 和 SeaweedFS S3 在独立内部网络上运行。开发环境关闭 SeaweedFS 的遥测、WebDAV 和管理界面。API 与 Web 没有存储凭据。Worker 只加入数据库内部网络，使用本库独立的事件服务身份。已有开发栈须在本地 `.env` 配置 `EVENT_WORKER_PASSWORD`。真实模型调用仍默认关闭；正常 API 业务装配和私有 Web 项目宿主配置待 DEV-028/M1 接通。ARP 与私有 Web 的当前隔离验证见 [DEV-022](验收/DEV-022-通用Agent离线接入.md)、[DEV-025 Essence](验收/DEV-025-Essence工作台.md)。
 
 SeaweedFS 是本地 S3 兼容实现。开发候选 MinIO 社区版上游已归档，SeaweedFS 按 Apache-2.0 许可提供可固定摘要的官方镜像。对象写入、读取、匿名拒绝和重建持久化由实际 S3 客户端检查；生产存储供应商和细分桶权限待相应 DEV 任务。
 

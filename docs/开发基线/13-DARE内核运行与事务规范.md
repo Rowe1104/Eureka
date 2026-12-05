@@ -163,3 +163,7 @@ S1/S2 使用冻结的合成场景（真变化、共享评分器偏差、纯空�
 
 ## 交互动作组合约束
 [DET-06](03-系统详细设计.md#det-06) 与 [kernel-state-machines.json](contracts/kernel-state-machines.json) 的 cross_aggregate_rules 是 Session、Action、Lease、授权、资源和事件的组合权威。UNKNOWN/NOT_EXECUTED 的挂起不等于终态；仅 resume_after_reconcile（已提交事实，无外发）或 retry_same_command（可信未执行，原身份和前态、旧尝试封止、原有效执行权与额度，原子登记下一 attempt）可重开。closed/expired 不复活，撤权后只对账。Task 重领的新 generation 不能复用旧动作；原 ID 重试是同一逻辑动作的外发尝试，非任务重领。Action.Committed 属 Action 聚合，Session.Stepped 或 Session.Resumed 属 Session 聚合；每聚合版本一事件。DEV-014 落地该组合与 TC-07/35，DEV-007 先测试通用敞口及分录语义，不要求提前实现实验会话。
+
+## DEV-028 持续运行装配
+
+[26 第 3 节](26-系统运行集成与持续科研设计.md#3-持续科研运行设计m2) 将本规范四循环接到已实现的 EventWorker、event_followup、Recovery、PostgresDecisions.run_pending 和领域命令。现有决策扫描和授权绑定必须复用；补齐缺失的实际科研消费者及持久进度，不另造平行事件、任务或预算系统。正常运行不能依赖 pytest fixture 逐项调用内部命令；外部效果未知、稳定命令 ID、独立确认、禁止无授权执行及版本化规则不变。实际多轮合成验收由 [27 M2/M4](27-后续开发任务与集成验收计划.md) 承担，不能将其视为真实智能有效性或科学结论。
