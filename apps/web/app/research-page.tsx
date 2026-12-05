@@ -1,0 +1,166 @@
+import { useEffect, useRef, useState } from "react";
+import { rowsFor, type Row, type Screen } from "./data";
+import { useEssence } from "./essence";
+import {
+  failure,
+  message,
+  type RequestView,
+  type WorkspaceError,
+} from "./messages";
+import { Equivalent, Fields } from "./presentation";
+import { View } from "./views";
+
+export type Position = {
+  cursor: string;
+  record: { view: "task" | "record"; ref: string } | null;
+};
+export function ResearchPage({
+  screen,
+  request,
+  position,
+  move,
+}: {
+  screen: Screen;
+  request: RequestView;
+  position: Position;
+  move: (pos: Position) => void;
+}) {
+  const { t } = useEssence(),
+    { cursor, record } = position,
+    [refresh, reload] = useState(0),
+    [reference, setReference] = useState(""),
+    [result, setResult] = useState<{ data: Row; rows: Row[] } | null>(null),
+    [error, setError] = useState<WorkspaceError | null>(null);
+  const detailHeading = useRef<HTMLHeadingElement>(null),
+    returnFocus = useRef(false),
+    tools = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    let current = true;
+    const controller = new AbortController();
+    request(
+      record?.view ?? screen,
+      record ? { ref: record.ref } : { cursor },
+      controller.signal,
+    )
+      .then((data) => {
+        const rows = record ? [data] : rowsFor(screen, data);
+        if (current) setResult({ data, rows });
+      })
+      .catch((e) => {
+        if (current) setError(failure(e));
+      });
+    return () => {
+      current = false;
+      controller.abort();
+    };
+  }, [request, screen, record, cursor, refresh]);
+  useEffect(() => {
+    if (result && record) detailHeading.current?.focus();
+    else if (result && returnFocus.current) {
+      tools.current?.focus();
+      returnFocus.current = false;
+    }
+  }, [result, record]);
+  function navigate(next: Position) {
+    setError(null);
+    setResult(null);
+    move(next);
+    reload((x) => x + 1);
+  }
+  function open(view: "task" | "record", ref: string) {
+    navigate({ cursor, record: { view, ref } });
+  }
+  const data = result?.data;
+  return (
+    <>
+      <div className="tools">
+        <button
+          ref={tools}
+          onClick={() => {
+            returnFocus.current = !!record;
+            navigate({ cursor: record ? cursor : "", record: null });
+          }}
+        >
+          {record
+            ? t("Back to this page", "返回本页列表")
+            : t("Refresh to latest", "刷新到最新")}
+        </button>
+        {screen === "evidence" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              open("record", reference);
+            }}
+          >
+            <label>
+              {t("Record / receipt reference", "记录 / 回执引用")}
+              <input
+                name="reference"
+                required
+                value={reference}
+                onChange={(e) => setReference(e.target.value)}
+              />
+            </label>
+            <button>{t("Look up record", "查询记录")}</button>
+          </form>
+        )}
+      </div>
+      {error ? (
+        <p role="alert">{message(error, t)}</p>
+      ) : !result ? (
+        <p role="status">
+          {t("Reading authorized data…", "正在读取授权数据…")}
+        </p>
+      ) : (
+        <>
+          {data &&
+            (typeof data.as_of === "string" ||
+              typeof data.snapshot_ref === "string") && (
+              <div className="meta">
+                {typeof data.as_of === "string" && (
+                  <span>
+                    {t("As of", "数据时间")} <time>{data.as_of}</time>
+                  </span>
+                )}
+                {typeof data.total === "number" && (
+                  <span>
+                    {t("Authorized records", "授权记录")} {data.total}
+                  </span>
+                )}
+                {typeof data.snapshot_ref === "string" && (
+                  <span>
+                    {t("Snapshot", "快照")} <code>{data.snapshot_ref}</code>
+                  </span>
+                )}
+              </div>
+            )}
+          {record ? (
+            <>
+              <h2 ref={detailHeading} tabIndex={-1}>
+                {record.view === "task"
+                  ? t("Task details", "任务详情")
+                  : t("Authorized record", "授权记录")}
+              </h2>
+              <Fields row={result.data} />
+            </>
+          ) : (
+            <>
+              <View screen={screen} rows={result.rows} open={open} />
+              <Equivalent rows={result.rows} />
+              {typeof data?.next_cursor === "string" && (
+                <button
+                  className="outline"
+                  onClick={() =>
+                    navigate({ cursor: String(data.next_cursor), record: null })
+                  }
+                >
+                  {t("Next page", "下一页")} →
+                </button>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </>
+  );
+}

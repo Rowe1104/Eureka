@@ -1,0 +1,123 @@
+"use client";
+import { useEssence } from "./essence";
+import { labels, type Row } from "./data";
+
+export function useFormat() {
+  const { t, language } = useEssence();
+  function field(k: string) {
+    const en = k.replaceAll("_", " ");
+    return language === "en"
+      ? en.charAt(0).toUpperCase() + en.slice(1)
+      : (labels[k] ?? extra[k] ?? k);
+  }
+  function value(v: unknown) {
+    if (v === null || v === undefined) return t("Not provided", "未提供");
+    if (Array.isArray(v) && !v.length) return t("None", "无");
+    return typeof v === "object" ? JSON.stringify(v, null, 2) : String(v);
+  }
+  return { field, value, t };
+}
+const extra: Record<string, string> = {
+  sha256: "SHA-256",
+  retraction_reason: "撤回原因",
+  analysis_ref: "分析引用",
+  reopen_conditions: "重新审查条件",
+  conditions_ref: "条件引用",
+  missing_conditions: "缺失条件",
+  first_seen_at: "首次观察时间",
+  discriminator: "区分依据",
+  prediction: "预测",
+  lead_reason: "线索依据",
+  lead_disposition: "线索处置",
+  due_event: "到期事件",
+  task_type: "任务类型",
+  required_capabilities: "所需能力",
+  allowed_tools: "允许的工具",
+  policy_version: "策略版本",
+  workflow_revision: "工作流版本",
+  resources: "资源",
+  output_schema_ref: "输出契约",
+  scope: "范围",
+  required_data_scope: "所需数据范围",
+  dependency_refs: "依赖引用",
+  prior_failure_refs: "历史失败引用",
+  keep_conditions: "须保持条件",
+  independent_conditions: "独立条件",
+  delivery: "交付要求",
+  validation: "验证要求",
+  phase: "阶段",
+  lease_required_for_context: "上下文需要租约",
+  evidence_sha256: "证据摘要",
+  analysis_sha256: "分析摘要",
+  snapshot_sha256: "快照摘要",
+  window_event: "窗口事件",
+  independent_review_ref: "独立审查引用",
+};
+export function Fields({ row, caption }: { row: Row; caption?: string }) {
+  const { field, value, t } = useFormat();
+  return (
+    <table className="fields">
+      <caption>{caption ?? t("Record fields", "记录字段")}</caption>
+      <tbody>
+        {Object.entries(row).map(([k, v]) => (
+          <tr key={k}>
+            <th scope="row">{field(k)}</th>
+            <td>{value(v)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+export function Grid({
+  rows,
+  keys,
+  caption,
+}: {
+  rows: Row[];
+  keys: string[];
+  caption: string;
+}) {
+  const { field, value } = useFormat();
+  return (
+    <div className="scroll" role="region" aria-label={caption} tabIndex={0}>
+      <table>
+        <caption>{caption}</caption>
+        <thead>
+          <tr>
+            {keys.map((k) => (
+              <th scope="col" key={k}>
+                {field(k)}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr key={i}>
+              {keys.map((k) => (
+                <td key={k}>{value(row[k])}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+export function Equivalent({ rows }: { rows: Row[] }) {
+  const { t } = useEssence();
+  return (
+    <details className="equivalent">
+      <summary>
+        {t("Equivalent table", "等价数据表")} ·{" "}
+        {t("Rows on this page", "本页条数")} {rows.length}
+      </summary>
+      <Grid
+        rows={rows}
+        keys={Array.from(new Set(rows.flatMap((r) => Object.keys(r))))}
+        caption={t("All fields in the current response", "本次响应的全部字段")}
+      />
+    </details>
+  );
+}
