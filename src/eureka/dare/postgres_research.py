@@ -18,6 +18,7 @@ from eureka.dare.postgres import (
     _audit,
     _authorize,
     _bytes,
+    _clock,
     _digest,
     _event,
     _one,
@@ -26,7 +27,7 @@ from eureka.dare.postgres import (
     _retry_contention,
 )
 from eureka.dare.postgres_materials import _allow_input, current_manifest, live_attempt
-from eureka.dare.postgres_workflow import _append_graph, _lock_head
+from eureka.dare.postgres_workflow import Head, _append_graph, _lock_head
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,7 @@ def _pack(db: Connection, project: UUID, pack_id: UUID, policy: UUID) -> Pack:
             isinstance(ref, str) and 0 < len(ref) <= 128 for ref in pack.profile["source_refs"]
         )
         or len(set(pack.profile["source_refs"])) != len(pack.profile["source_refs"])
+        or (pack.caps != {} and not _valid_caps(pack.caps))
     ):
         raise Rejected("invalid_pack")
     return pack
@@ -106,9 +108,7 @@ def _sources(db: Connection, ctx: CommandContext, refs: tuple[UUID, ...]) -> lis
     return [versions[ref] for ref in refs]
 
 
-def _goal(
-    db: Connection, ctx: CommandContext, goal: UUID, policy: UUID
-) -> tuple[UUID, str, Pack, UUID, int]:
+def _goal(db: Connection, ctx: CommandContext, goal: UUID) -> tuple[UUID, str, UUID, UUID, Head]:
     workflow, question, pack_id, created = _one(
         db.execute(
             "SELECT workflow_id,question,pack_id,created_event FROM research_goal WHERE project_id=%s AND id=%s",
@@ -116,9 +116,16 @@ def _goal(
         )
     )
     head = _lock_head(db, ctx.project, workflow)
-    if head is None or head.state != "active":
+    if head is None:
+        raise Rejected("forbidden")
+    return workflow, question, pack_id, created, head
+
+
+def _check_base(head: Head, ctx: CommandContext) -> None:
+    if head.state != "active":
         raise Rejected("workflow_inactive")
-    return workflow, question, _pack(db, ctx.project, pack_id, policy), created, head.head_revision
+    if ctx.expected_version != head.head_revision:
+        raise Rejected("version_conflict")
 
 
 def _valid_caps(caps: object) -> bool:
@@ -223,7 +230,7 @@ def _compile(
 ) -> None:
     compiled: dict[str, tuple[UUID, str]] = {}
     for step in steps:
-        deps = sorted((compiled[key] for key in step.depends_on), key=lambda item: item[0])
+        deps = sorted({compiled[key] for key in step.depends_on})
         status, binding = _binding(db, ctx.project, pack, step)
         if binding:
             mode = binding["required_data_scope"]
@@ -337,8 +344,8 @@ def _compile(
                 ),
             )
         db.execute(
-            "INSERT INTO proposal_step VALUES (%s,%s,%s,%s)",
-            (ctx.project, proposal_id, step.local_id, intent),
+            "INSERT INTO proposal_step VALUES (%s,%s,%s,%s,%s)",
+            (ctx.project, proposal_id, step.local_id, intent, goal),
         )
         compiled[step.local_id] = intent, status
 
@@ -355,7 +362,7 @@ def _record(
     trigger: UUID | None = None,
     run: UUID | None = None,
 ) -> UUID:
-    steps = proposal.ordered_steps()
+    steps = proposal.ordered_steps(baseline=trigger is not None)
     body = asdict(proposal)
     signature = _digest([ctx.expected_version, body, sources, trigger, run])
     previous = db.execute(
@@ -445,9 +452,9 @@ class PostgresResearch(PostgresAuthority):
     ) -> tuple[tuple[str, str], ...]:
         """Discover pending cells from the sealed goal plan using the authoritative clock."""
         with self._authorized(ctx, Scope.ADMIN) as (db, project, _grant):
-            _, _, _, created, revision = _goal(db, ctx, goal, project.policy_id)
-            if ctx.expected_version != revision:
-                raise Rejected("version_conflict")
+            _, _, pack_id, created, head = _goal(db, ctx, goal)
+            _check_base(head, ctx)
+            _pack(db, ctx.project, pack_id, project.policy_id)
             if created != source_event:
                 raise Rejected("source_conflict")
             rows = db.execute(
@@ -485,6 +492,11 @@ class PostgresResearch(PostgresAuthority):
             ):
                 raise Rejected("version_conflict")
             workflow = uuid4()
+            db.execute(
+                """INSERT INTO research_decision_head(project_id) VALUES (%s)
+                ON CONFLICT(project_id) DO NOTHING""",
+                (ctx.project,),
+            )
             db.execute("INSERT INTO workflow VALUES (%s,%s,1,1,'active')", (ctx.project, workflow))
             _append_graph(db, ctx, project.policy_id, workflow, 1, Revision("goal_created"))
             event = _event(
@@ -539,6 +551,7 @@ class PostgresResearch(PostgresAuthority):
                     ),
                 )
             _audit(db, ctx, "create_goal", request, "goal_created", event)
+            _authorize(db, ctx, grant, Scope.ADMIN)
             return event
 
     @_retry_contention
@@ -547,7 +560,7 @@ class PostgresResearch(PostgresAuthority):
     ) -> UUID:
         request = _request(ctx, "mark_window_due", [goal, subject_config, window, source_event])
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
-            workflow, question, pack, created, revision = _goal(db, ctx, goal, project.policy_id)
+            workflow, question, pack_id, created, head = _goal(db, ctx, goal)
             key = (ctx.project, goal, subject_config, window)
             source, subject_version, due = _one(
                 db.execute(
@@ -566,8 +579,8 @@ class PostgresResearch(PostgresAuthority):
                 raise Rejected("source_conflict")
             if event := _replay(db, ctx, request, grant):
                 return event
-            if ctx.expected_version != revision:
-                raise Rejected("version_conflict")
+            _check_base(head, ctx)
+            pack = _pack(db, ctx.project, pack_id, project.policy_id)
             if not due:
                 raise Rejected("window_not_due")
             if prior:
@@ -611,6 +624,7 @@ class PostgresResearch(PostgresAuthority):
                     trigger=event,
                 )
             _audit(db, ctx, "mark_window_due", request, "coverage_due", event)
+            _authorize(db, ctx, grant, Scope.ADMIN)
             return cast(UUID, event)
 
     @_retry_contention
@@ -622,23 +636,24 @@ class PostgresResearch(PostgresAuthority):
         )
         scope = Scope.READ if origin else Scope.ADMIN
         with self._authorized(ctx, scope, write_project=True) as (db, project, grant):
-            workflow, _, pack, _, revision = _goal(db, ctx, goal, project.policy_id)
+            workflow, _, pack_id, _, head = _goal(db, ctx, goal)
             proposal.ordered_steps()
             if origin:
                 _authorize(db, ctx, grant, "proposals:write")
             sources = _sources(db, ctx, proposal.sources)
             if event := _replay(db, ctx, request, grant):
                 return event
+            _check_base(head, ctx)
+            pack = _pack(db, ctx.project, pack_id, project.policy_id)
+            live = None
             if origin:
                 task_ctx = replace(ctx, expected_version=origin.version)
-                live_attempt(
+                live = live_attempt(
                     db, task_ctx, project.policy_id, grant, workflow, origin.task, origin.attempt
                 )
                 _, manifest = current_manifest(db, ctx, origin.task, origin.attempt)
                 if set(proposal.sources) - {item.id for item in manifest}:
                     raise Rejected("material_scope")
-            if ctx.expected_version != revision:
-                raise Rejected("version_conflict")
             event = _record(
                 db,
                 ctx,
@@ -650,6 +665,9 @@ class PostgresResearch(PostgresAuthority):
                 run=origin.attempt.run if origin else None,
             )
             _audit(db, ctx, "record_proposal", request, "proposal_recorded", event)
+            if live is not None and live.expires <= _clock(db):
+                raise Rejected("stale_attempt")
+            _authorize(db, ctx, grant, scope)
             return event
 
     def proposal_receipt(self, ctx: CommandContext, event: UUID) -> ProposalReceipt:

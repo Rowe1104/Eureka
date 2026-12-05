@@ -56,7 +56,7 @@ class Proposal:
     requested_tasks: tuple[Step, ...] = ()
     reason: str = "unexpected_observation"
 
-    def ordered_steps(self) -> tuple[Step, ...]:
+    def ordered_steps(self, *, baseline: bool = False) -> tuple[Step, ...]:
         if not (0 < len(self.question.strip()) <= 4096 and 0 < len(self.reason.strip()) <= 4096):
             raise Rejected("invalid_proposal")
         if not 1 <= len(self.sources) <= 100 or len(set(self.sources)) != len(self.sources):
@@ -88,7 +88,8 @@ class Proposal:
                 or s.phase not in ("pilot", "formal")
                 or type(s.max_runtime_seconds) is not int
                 or s.max_runtime_seconds < 1
-                or not 1 <= len(s.resource_caps) <= 128
+                or len(s.resource_caps) > 128
+                or (not s.resource_caps and not baseline)
                 or any(type(n) is not int or n < 0 for n in s.resource_caps.values())
                 or any(
                     len(values) > 100 or len(set(values)) != len(values)

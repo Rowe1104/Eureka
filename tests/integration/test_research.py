@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from eureka.dare.domain.authority import CommandContext, Consent, Rejected, Scope
 from eureka.dare.domain.execution import Claim
 from eureka.dare.domain.research import Coverage, Explanation, Goal, Proposal, Step, TaskOrigin
-from eureka.dare.domain.workflow import NewNode, Revision
+from eureka.dare.domain.workflow import NewNode, Revision, WorkflowState
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_events import EventWorker
 from eureka.dare.postgres_execution import PostgresExecution
@@ -159,7 +159,7 @@ def test_cold_start_racing_event_and_scan(database: str) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(database) as db:
         assert counts(db) == (0, 0, 0, 0, 0, 0, 0)
         assert db.execute("SELECT revision,parent FROM workflow_revision").fetchall() == [(1, None)]
-        assert db.execute("SELECT decision_version FROM research_goal").fetchone() == (0,)
+        assert db.execute("SELECT version FROM research_decision_head").fetchone() == (0,)
         db.execute("SELECT FROM project WHERE id=%s FOR UPDATE", (ctx.project,))
         calls = []
         blocker = db.info.backend_pid
@@ -238,6 +238,15 @@ def test_unexpected_observation_and_compilation(database: str) -> None:
     child = replace(first, local_id="verify", task_type="verify", depends_on=("observe",))
     both = replace(clue, requested_tasks=(child, first))
     event = service.record_proposal(next_command(ctx, 1), c.goal.id, both)
+    alias = replace(first, local_id="alias")
+    via_alias = replace(
+        clue,
+        requested_tasks=(first, alias, replace(child, depends_on=(first.local_id, alias.local_id))),
+    )
+    alias_receipt = service.proposal_receipt(
+        ctx, service.record_proposal(next_command(ctx, 1), c.goal.id, via_alias)
+    )
+    assert len({key for _, key, _ in alias_receipt.steps}) == 2
     with psycopg.connect(database) as db:
         records = db.execute(
             "SELECT id,status,package FROM research_intent ORDER BY package->>'task_type'"
@@ -300,6 +309,12 @@ def test_unexpected_observation_and_compilation(database: str) -> None:
         pytest.raises(psycopg.errors.InsufficientPrivilege),
     ):
         db.execute("UPDATE research_intent SET package='{}'")
+    with (
+        inspect_as_kernel(database, c.ctx.project) as db,
+        pytest.raises(psycopg.errors.RaiseException, match="sealed research parent"),
+    ):
+        db.execute("""INSERT INTO proposal_step SELECT project_id,proposal_id,'late',intent_id,goal_id
+            FROM proposal_step LIMIT 1""")
 
 
 def test_participant_can_only_propose_from_issued_context(database: str) -> None:
@@ -367,6 +382,33 @@ def test_participant_can_only_propose_from_issued_context(database: str) -> None
         assert db.execute(
             "SELECT run_id,actor_id,grant_id,decided FROM research_proposal"
         ).fetchone() == (attempt.run, ctx.actor, ctx.grant, event)
+    # The command reaches its last audit insert while the lease is still open.
+    # Wait at that write until the actual database deadline, then require a full rollback.
+    with psycopg.connect(database) as db:
+        db.execute("""CREATE SEQUENCE reached_proposal_audit;
+            CREATE FUNCTION wait_past_deadline() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN
+                IF NEW.operation='record_proposal' THEN
+                    PERFORM nextval('reached_proposal_audit');
+                    PERFORM pg_sleep_until((SELECT expires_at FROM lease WHERE closed_at IS NULL));
+                END IF; RETURN NEW; END $$;
+            CREATE TRIGGER wait_past_deadline BEFORE INSERT ON audit FOR EACH ROW
+            EXECUTE FUNCTION wait_past_deadline()""")
+        original = db.execute(
+            "SELECT expires_at FROM lease WHERE id=%s", (attempt.lease,)
+        ).fetchall()[0][0]
+        db.execute(
+            "UPDATE lease SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=%s",
+            (attempt.lease,),
+        )
+        before = counts(db)
+    with pytest.raises(Rejected, match="stale_attempt"):
+        research.record_proposal(next_command(ctx, 2), c.goal.id, probe(c), origin)
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT is_called FROM reached_proposal_audit").fetchone() == (True,)
+        assert counts(db) == before
+        db.execute("DROP TRIGGER wait_past_deadline ON audit")
+        db.execute("UPDATE lease SET expires_at=%s WHERE id=%s", (original, attempt.lease))
     exec_service.release(next_command(participant, 3), workflow, node.task, attempt)
     assert research.proposal_receipt(ctx, event) == receipt
     assert research.record_proposal(ctx, c.goal.id, proposal, origin) == event
@@ -454,6 +496,33 @@ def test_unknown_configuration_and_changed_workflow(database: str) -> None:
     with pytest.raises(Rejected, match="version_conflict"):
         service.record_proposal(next_command(ctx, 1), goal.id, probe(c))
     assert service.mark_window_due(next_command(ctx, 2), *args) == due
+    proposal_ctx = next_command(ctx, 2)
+    event = service.record_proposal(proposal_ctx, goal.id, probe(c))
+    PostgresWorkflow(database).control(next_command(ctx, 2), workflow, WorkflowState.PAUSED)
+    assert service.mark_window_due(ctx, *args) == due
+    assert service.record_proposal(proposal_ctx, goal.id, probe(c)) == event
+    with pytest.raises(Rejected, match="workflow_inactive"):
+        service.record_proposal(next_command(ctx, 2), goal.id, probe(c))
+
+    # A second goal shares the project decision head. An unresolved budget can
+    # retain a baseline candidate, but grants no derivation slot or Run credit.
+    pack = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute(
+            """INSERT INTO research_pack SELECT project_id,%s,policy_id,protocol,profile,
+            baseline_type,output_schema,max_seconds,'{}',derivation_limit FROM research_pack WHERE id=%s""",
+            (pack, goal.pack),
+        )
+    other = replace(goal, id=uuid4(), pack=pack)
+    second = service.create_goal(next_command(ctx, 0), other)
+    service.mark_window_due(
+        next_command(ctx, 1), other.id, cell.subject_config, cell.window, second
+    )
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT version FROM research_decision_head").fetchall() == [(0,)]
+        assert db.execute(
+            "SELECT status FROM research_intent WHERE goal_id=%s", (other.id,)
+        ).fetchone() == ("missing_budget",)
 
 
 def test_rollback_and_migration_boundary(database: str) -> None:
