@@ -2,6 +2,7 @@
 
 import hashlib
 import secrets
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -127,8 +128,19 @@ def test_confirmation_transactions(
     run_confirmation(database, scenario, monkeypatch)
 
 
-def run_confirmation(database: str, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    t = trial(database, (1,), budget=8, units_for_step=("action", "world_tick"))
+def run_confirmation(
+    database: str,
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+    material_object: Callable[[UUID, UUID, str], tuple[str, str, int]] | None = None,
+) -> None:
+    t = trial(
+        database,
+        (1,),
+        budget=8,
+        units_for_step=("action", "world_tick"),
+        material_object=material_object,
+    )
     ctx = t.ctx
     host = PostgresConfirmation(database, paired_counter)
     research = PostgresResearch(database)
@@ -471,7 +483,7 @@ def run_confirmation(database: str, scenario: str, monkeypatch: pytest.MonkeyPat
         with psycopg.connect(database) as db:
             assert db.execute(
                 "SELECT version_num,to_regclass('arp_consent') IS NOT NULL FROM alembic_version"
-            ).fetchone() == ("m015_publications", True)
+            ).fetchone() == ("m016_disaster", True)
         arc["objects"][arc["plan"]["effect_rule_ref"]]["effect_bp"] = 9999
         arc["miss_credit_bp"] = 5000
         new = uuid4()

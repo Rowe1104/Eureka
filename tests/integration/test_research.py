@@ -87,6 +87,7 @@ def setup_case(
     *,
     limit: int = 3,
     public_fields: dict[str, object] | None = None,
+    material_object: Callable[[UUID, UUID, str], tuple[str, str, int]] | None = None,
     public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
 ) -> Case:
     project = create(database)
@@ -121,6 +122,8 @@ def setup_case(
                 if vis == "public" and public_object
                 else ("object-v1", "a" * 64, 8)
             )
+            if material_object is not None:
+                version, sha, size = material_object(ctx.project, ref, vis)
             db.execute(
                 """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,media_type,
                 visibility,schema_id) VALUES (%s,%s,%s,%s,%s,'application/json',%s,%s)""",

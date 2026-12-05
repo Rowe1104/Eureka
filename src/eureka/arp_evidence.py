@@ -70,7 +70,7 @@ class OfflineEvidence(PostgresAuthority):
         member: Enrollment | None = None,
         sessions: OfflineSessions | None = None,
     ) -> None:
-        super().__init__(conninfo)
+        super().__init__(conninfo, runtime_key=("evidence", receipt_key.encode()))
         self.project = project
         self._db = conninfo
         self._key = receipt_key

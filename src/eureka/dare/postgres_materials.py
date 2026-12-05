@@ -187,10 +187,11 @@ def current_manifest(
         )
     )
     rows = db.execute(
-        """SELECT a.id,a.object_version,a.sha256,a.byte_length,a.media_type,a.schema_id,
+        """SELECT a.id,coalesce(ro.physical_version,a.object_version),a.sha256,a.byte_length,a.media_type,a.schema_id,
            a.visibility,EXISTS(SELECT FROM grant_input g WHERE g.project_id=a.project_id
               AND g.grant_id=%s AND g.consent_version=%s AND g.artifact_id=a.id)
         FROM context_item i JOIN artifact_version a ON (a.project_id,a.id)=(i.project_id,i.artifact_id)
+        LEFT JOIN restored_object ro ON (ro.project_id,ro.id)=(a.project_id,a.id)
         WHERE i.project_id=%s AND i.run_id=%s ORDER BY i.position""",
         (ctx.grant, ctx.consent_version, ctx.project, attempt.run),
     ).fetchall()

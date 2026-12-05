@@ -27,6 +27,36 @@ services:
       timeout: 3s
       retries: 30
 
+  deny-vault:
+    profiles: [verify]
+    image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    environment:
+      POSTGRES_USER: vault_provisioner
+      POSTGRES_PASSWORD: ${TEST_VAULT_PASSWORD:?set the isolated verification vault password}
+    networks: [vault]
+    volumes: [deny-vault:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "vault_provisioner"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  restore-objects:
+    profiles: [verify]
+    image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    command: ["mini", "-dir=/data", "-s3.config=/run/s3-identities.json", "-webdav=false", "-admin.ui=false", "-master.telemetry=false"]
+    configs:
+      - source: s3-identities
+        target: /run/s3-identities.json
+    environment: *s3-environment
+    volumes: [restore-objects:/data]
+    networks: [vault]
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   objects:
     image: chrislusf/seaweedfs:4.56@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
     command: ["mini", "-dir=/data", "-s3.config=/run/s3-identities.json", "-webdav=false", "-admin.ui=false", "-master.telemetry=false"]
@@ -122,17 +152,25 @@ services:
     build:
       context: .
       target: verify
-    networks: [database, storage, frontend]
+    networks: [database, storage, frontend, vault]
+    depends_on:
+      deny-vault:
+        condition: service_healthy
+      restore-objects:
+        condition: service_healthy
     environment:
       <<: [*postgres-environment, *s3-environment]
       POSTGRES_HOST: postgres
       S3_ENDPOINT: http://objects:8333
+      TEST_VAULT_PASSWORD: ${TEST_VAULT_PASSWORD:?set the isolated verification vault password}
       AWS_EC2_METADATA_DISABLED: "true"
       MATERIAL_ACCESS_KEY: ${MATERIAL_ACCESS_KEY:?set the private material proxy identity}
       MATERIAL_SECRET_KEY: ${MATERIAL_SECRET_KEY:?set the private material proxy credential}
     command: ["python", "tools/run_integration.py", "tests/integration"]
 
 networks:
+  vault:
+    internal: true
   frontend:
   database:
     internal: true
@@ -140,6 +178,8 @@ networks:
     internal: true
 
 volumes:
+  restore-objects:
+  deny-vault:
   postgres:
   objects:
 

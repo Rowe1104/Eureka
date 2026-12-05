@@ -65,10 +65,11 @@ def trial(
     lanes: bool = False,
     ttl: int = 60,
     multiple_windows: bool = False,
+    material_object: Callable[[UUID, UUID, str], tuple[str, str, int]] | None = None,
     public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
     units_for_step: tuple[str, str] = ("actions", "seconds"),
 ) -> Trial:
-    c = setup_case(database, limit=10, public_object=public_object)
+    c = setup_case(database, limit=10, public_object=public_object, material_object=material_object)
     svc = PostgresResearch(database)
     units = uuid4()
     names = [f"p{i + 1}" for i in range(len(costs))]

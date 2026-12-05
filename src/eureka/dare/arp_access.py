@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Connection
+from psycopg.errors import ExternalRoutineInvocationException
 from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import CommandContext, Consent, MaterialConsent, Rejected, Scope
@@ -321,16 +322,21 @@ def _signed_consent(ctx: CommandContext, signed: Fields) -> "Consent":
 def original(
     db: Connection, ctx: CommandContext, subject: UUID, key: str, fingerprint: bytes, secret: str
 ) -> Fields | None:
-    row = db.execute(
-        """SELECT fingerprint,CASE WHEN fingerprint=%s THEN pgp_sym_decrypt(encrypted,%s) END,expires_at FROM arp_receipt
-        WHERE project_id=%s AND subject=%s AND key=%s""",
-        (fingerprint, secret, ctx.project, subject, key),
-    ).fetchone()
+    try:
+        row = db.execute(
+            """SELECT fingerprint,CASE WHEN fingerprint=%s AND (expires_at IS NULL OR expires_at>clock_timestamp())
+                THEN pgp_sym_decrypt(encrypted,%s) END,expires_at FROM arp_receipt
+            WHERE project_id=%s AND subject=%s AND key=%s""",
+            (fingerprint, secret, ctx.project, subject, key),
+        ).fetchone()
+    except ExternalRoutineInvocationException as error:
+        # Historical receipts remain immutable after a disaster key rotation.
+        raise Rejected("invalid_credential") from error
     if not row:
         return None
     if bytes(row[0]) != fingerprint:
         raise Rejected("command_conflict")
-    if row[2] is not None and row[2] <= _clock(db):
+    if row[1] is None or (row[2] is not None and row[2] <= _clock(db)):
         raise Rejected("invalid_credential")
     result: Fields = json.loads(row[1])
     return result
