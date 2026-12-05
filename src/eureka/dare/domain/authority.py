@@ -9,6 +9,8 @@ from uuid import UUID
 class Rejected(Exception):
     """Stable reason code. Never attach private records to an authorization failure."""
 
+    correlation_id: UUID | None = None
+
 
 class Scope(StrEnum):
     READ = "project:read"
@@ -16,11 +18,14 @@ class Scope(StrEnum):
     RESEARCH_READ = "research:read"
     OPERATIONS_READ = "operations:read"
     JUDGMENT_APPEND = "judgment:append"
+    PUBLICATION_REVIEW = "publication:review"
+    PUBLICATION_APPROVE = "publication:approve"
     POLICY = "policy:write"
     ADMIN = "project:admin"
 
 
 class Denial(StrEnum):
+    WITHDRAW_PUBLICATION = "withdraw_publication"
     PAUSE = "pause"
     REVOKE = "revoke"
     STOP_ALL = "stop_all"

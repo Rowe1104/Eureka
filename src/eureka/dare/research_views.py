@@ -16,6 +16,8 @@ _VISIBLE = """
 WITH visible AS MATERIALIZED (
     SELECT e.* FROM entity_version e
     WHERE e.project_id=%(project)s AND e.visibility=ANY(%(levels)s)
+      AND ('restricted'=ANY(%(levels)s) OR NOT EXISTS (SELECT FROM publication_blocked b
+          WHERE (b.project_id,b.id)=(e.project_id,e.id)))
       AND NOT EXISTS (
         SELECT FROM knowledge_revision k JOIN provenance_edge p
           ON (p.project_id,p.from_version_id)=(k.project_id,k.revision_id)
@@ -28,6 +30,19 @@ WITH visible AS MATERIALIZED (
 
 _TIMELINE = """
 SELECT e.id::text AS version_ref,e.entity_id::text AS entity_ref,e.kind,e.version,e.sha256,
+    CASE WHEN EXISTS (SELECT FROM publication_withdrawal w JOIN publication_review r
+        ON (r.project_id,r.id)=(w.project_id,w.review_id) WHERE (r.project_id,r.judgment_id)=(e.project_id,e.id))
+        THEN CASE WHEN EXISTS (SELECT FROM publication_confirmation c JOIN publication_withdrawal w
+          ON (w.project_id,w.id)=(c.project_id,c.id) JOIN publication_review r
+          ON (r.project_id,r.id)=(w.project_id,w.review_id) WHERE (r.project_id,r.judgment_id)=(e.project_id,e.id))
+          THEN 'WITHDRAWN' ELSE 'withdrawal_pending' END
+        WHEN EXISTS (SELECT FROM publication_release p JOIN publication_release n
+          ON (n.project_id,n.replaces)=(p.project_id,p.id) WHERE (p.project_id,p.judgment_id)=(e.project_id,e.id))
+          THEN 'SUPERSEDED'
+        WHEN EXISTS (SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(e.project_id,e.id))
+          THEN 'needs_review'
+        WHEN EXISTS (SELECT FROM publication_release p WHERE (p.project_id,p.judgment_id)=(e.project_id,e.id))
+          THEN 'PUBLISHED' END AS publication_state,
     e.recorded_at,e.summary,cr.state,cr.disposition AS lead_disposition,cr.discriminator,
     cr.reason AS lead_reason,cr.prediction,cr.reopen_conditions,
     coalesce(j.alternative,cr.alternative) AS alternative,j.assessment,j.disposition,j.reason,j.next_question,
