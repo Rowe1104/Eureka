@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import UUID
 
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Claim
@@ -92,11 +92,13 @@ def _post(
     return event
 
 
-def reserve_claim(db: Connection, ctx: CommandContext, claim: Claim, cap: UUID, run: UUID) -> None:
+def reservation_plan(
+    db: Connection, ctx: CommandContext, task: UUID, policy: UUID, cap: UUID, *, lock: bool
+) -> list[tuple[UUID, int]]:
     """Resolve the sealed permit cap and mandatory slots. No caller-supplied prices or accounts."""
     plan = db.execute(
         """SELECT domain_ref FROM cost_cap WHERE project_id=%s AND id=%s AND task_id=%s AND policy_id=%s""",
-        (ctx.project, cap, claim.task, claim.policy),
+        (ctx.project, cap, task, policy),
     ).fetchone()
     if plan is None:
         raise Rejected("budget_bounds_unknown")
@@ -105,12 +107,13 @@ def reserve_claim(db: Connection, ctx: CommandContext, claim: Claim, cap: UUID, 
     if domain is not None:
         slots.add("domain_slot")
     rows = db.execute(
-        """SELECT a.id,a.kind,b.maximum,a.limit_units-a.spent-a.held FROM budget_account a
+        sql.SQL("""SELECT a.id,a.kind,b.maximum,a.limit_units-a.spent-a.held FROM budget_account a
            LEFT JOIN cost_bound b ON (b.project_id,b.account_id)=(a.project_id,a.id) AND b.cap_id=%s
            WHERE a.project_id=%s AND (b.cap_id IS NOT NULL OR
              (a.kind='project_slot' AND a.scope_ref=a.project_id) OR
              (a.kind='actor_slot' AND a.scope_ref=%s) OR (a.kind='domain_slot' AND a.scope_ref=%s))
-           ORDER BY a.id FOR UPDATE OF a""",
+           ORDER BY a.id""")
+        + sql.SQL(" FOR UPDATE OF a" if lock else ""),
         (cap, ctx.project, ctx.actor, domain),
     ).fetchall()
     if {kind for _, kind, _, _ in rows} != {"resource", *slots}:
@@ -125,12 +128,19 @@ def reserve_claim(db: Connection, ctx: CommandContext, claim: Claim, cap: UUID, 
         is not None
     ):
         raise Rejected("budget_window_closed")
+    amounts = []
     for account, kind, maximum, available in rows:
         if kind != "resource" and maximum is not None:
             raise Rejected("invalid_cost_bound")
         amount = maximum if kind == "resource" else 1
         if amount > available:
             raise Rejected("budget_exhausted" if kind == "resource" else "concurrency_limit")
+        amounts.append((account, amount))
+    return amounts
+
+
+def reserve_claim(db: Connection, ctx: CommandContext, claim: Claim, cap: UUID, run: UUID) -> None:
+    for account, amount in reservation_plan(db, ctx, claim.task, claim.policy, cap, lock=True):
         db.execute(
             """INSERT INTO reservation(project_id,run_id,account_id,cap,remaining)
                VALUES (%s,%s,%s,%s,%s)""",

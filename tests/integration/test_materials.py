@@ -1,16 +1,12 @@
 """DEV-009 private commands, real versioned S3 and a fresh migrated PostgreSQL database."""
 
 import hashlib
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from os import environ
 from threading import Event
 from uuid import UUID, uuid4
 
-import boto3
 import psycopg
 import pytest
 from botocore.exceptions import ClientError
@@ -29,31 +25,12 @@ from eureka.dare.domain.materials import MaterialObject, Upload
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_execution import PostgresExecution
-from eureka.material_buckets import HIDDEN, MATERIALS, QUARANTINE, provision
+from eureka.material_buckets import HIDDEN, MATERIALS, QUARANTINE
 
 from .authority_support import create, inspect_as_kernel, next_command
 from .execution_support import COST, stage_ready, state
 
 OBSERVATION = b'{"count":2}'
-
-
-@pytest.fixture(scope="module")
-def objects() -> Iterator[tuple[S3Client, S3Client]]:
-    url = environ["S3_ENDPOINT"]
-    with (
-        closing(boto3.client("s3", endpoint_url=url, region_name="us-east-1")) as admin,
-        closing(
-            boto3.client(
-                "s3",
-                endpoint_url=url,
-                region_name="us-east-1",
-                aws_access_key_id=environ["MATERIAL_ACCESS_KEY"],
-                aws_secret_access_key=environ["MATERIAL_SECRET_KEY"],
-            )
-        ) as proxy,
-    ):
-        provision(admin)
-        yield admin, proxy
 
 
 def add_input(

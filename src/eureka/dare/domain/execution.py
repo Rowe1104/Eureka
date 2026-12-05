@@ -26,3 +26,36 @@ class ClaimReceipt:
     event: UUID
     attempt: Attempt
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class ResourceBound:
+    unit_ref: str
+    maximum: int | None
+    estimate: int | None
+    basis_ref: str
+
+
+@dataclass(frozen=True)
+class TaskResources:
+    as_of: datetime
+    claimable: bool
+    reason_code: str
+    max_runtime_seconds: int | None
+    bounds: tuple[ResourceBound, ...]
+
+
+@dataclass(frozen=True)
+class TaskOffer:
+    task_id: UUID
+    policy_version: UUID
+    row_version: int
+    resources: TaskResources
+
+
+@dataclass(frozen=True)
+class ExecutorAssignment:
+    executor_kind: str
+    artifact_kind: str
+    destination: str
+    schema: UUID

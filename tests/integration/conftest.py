@@ -1,13 +1,16 @@
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime
 from os import environ
 from typing import Literal
 from uuid import uuid4
 
+import boto3
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from mypy_boto3_s3 import S3Client
 from psycopg import Connection, sql
 from psycopg.conninfo import make_conninfo
 
@@ -15,6 +18,7 @@ from eureka.dare import postgres_execution
 from eureka.dare.domain.authority import CommandContext
 from eureka.dare.domain.execution import Attempt, Claim
 from eureka.dare.postgres_events import worker_role
+from eureka.material_buckets import provision
 
 from .authority_support import create
 from .execution_support import stage_ready
@@ -84,3 +88,22 @@ def synthetic_admission(monkeypatch: pytest.MonkeyPatch) -> None:
         return deadline
 
     monkeypatch.setattr(postgres_execution, "_admit_attempt", admit)
+
+
+@pytest.fixture(scope="module")
+def objects() -> Iterator[tuple[S3Client, S3Client]]:
+    url = environ["S3_ENDPOINT"]
+    with (
+        closing(boto3.client("s3", endpoint_url=url, region_name="us-east-1")) as admin,
+        closing(
+            boto3.client(
+                "s3",
+                endpoint_url=url,
+                region_name="us-east-1",
+                aws_access_key_id=environ["MATERIAL_ACCESS_KEY"],
+                aws_secret_access_key=environ["MATERIAL_SECRET_KEY"],
+            )
+        ) as proxy,
+    ):
+        provision(admin)
+        yield admin, proxy
