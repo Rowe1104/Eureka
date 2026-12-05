@@ -56,6 +56,10 @@ def _retry_contention[**P, T](operation: Callable[P, T]) -> Callable[P, T]:
             ) as error:
                 if attempt == 1:
                     raise Rejected("transaction_busy") from error
+            except psycopg.DatabaseError as error:
+                if error.sqlstate == "ER027":
+                    raise Rejected("recovered_denial") from error
+                raise
         raise AssertionError("unreachable")
 
     return retry
@@ -255,6 +259,16 @@ def _event(
     policy: UUID,
     payload: object,
 ) -> UUID:
+    if aggregate == "global_gate":
+        # The fencing generation spans all projects and may advance during offline recovery.
+        # Outbox consumers advance independently through each project's event stream.
+        version = _one(
+            db.execute(
+                """SELECT coalesce(max(aggregate_version),0)+1 FROM domain_event
+           WHERE project_id=%s AND aggregate_type='global_gate' AND aggregate_id=%s""",
+                (ctx.project, entity),
+            )
+        )[0]
     event = uuid4()
     content = _bytes(payload)
     db.execute(
@@ -390,8 +404,11 @@ def _insert_material_consent(
 
 
 class PostgresAuthority:
-    def __init__(self, conninfo: str) -> None:
+    def __init__(self, conninfo: str, *, runtime_key: tuple[str, bytes] | None = None) -> None:
         self._conninfo = conninfo
+        self._runtime_fingerprint = (
+            (runtime_key[0], hashlib.sha256(runtime_key[1]).hexdigest()) if runtime_key else None
+        )
 
     @contextmanager
     def _transaction(self, project: UUID, actor: UUID | None) -> Iterator[Connection]:
@@ -417,6 +434,13 @@ class PostgresAuthority:
                 "SELECT set_config('eureka.project_id',%s,true),set_config('eureka.actor_id',%s,true)",
                 (str(project), str(actor) if actor is not None else ""),
             )
+            if self._runtime_fingerprint:
+                purpose, digest = self._runtime_fingerprint
+                (expected,) = _one(
+                    db.execute("SELECT current_setting(%s,true)", ("eureka.key_" + purpose,))
+                )
+                if expected is not None and expected != digest:
+                    raise Rejected("invalid_credential")
             yield db
 
     @contextmanager
@@ -430,6 +454,10 @@ class PostgresAuthority:
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, Scope.ADMIN)
             _fence(ctx, gate, project)
+            if gate.state == "stopped" and _one(db.execute("SELECT phase FROM recovery_control"))[
+                0
+            ] in ("retired", "loading"):
+                raise Rejected("recovery_locked")
             if gate.state not in ("open", "stopped") or project.state not in ("open", "paused"):
                 raise Rejected("gate_closed")
             yield db, gate, project, grant

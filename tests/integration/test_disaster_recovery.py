@@ -5,7 +5,7 @@ import json
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -21,21 +21,28 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from eureka.dare.application import deny
-from eureka.dare.domain.authority import CommandContext, Denial, Rejected, Scope
+from eureka.dare.arp import Call
+from eureka.dare.domain.authority import CommandContext, Consent, Denial, Rejected, Scope
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
 from eureka.dare.global_operations import GlobalOperations
 from eureka.dare.postgres import GLOBAL_GATE
+from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_claims import PostgresClaims
-from eureka.dare.postgres_events import worker_role
+from eureka.dare.postgres_events import EventWorker, worker_role
+from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_publications import PostgresPublications
 from eureka.deny_ledger import IndependentLedger, provision_ledger
 from eureka.disaster_recovery import recover, retire
+from eureka.governance import Governance
 from eureka.material_buckets import HIDDEN, MATERIALS, provision
 from eureka.paired_backup import Pair, new_target, read_version, references
 from eureka.recovery import scanner_role
 
 from .authority_support import actor, consent, create, next_command
+from .execution_support import COST, offer, plan, profile, stage_ready
 from .test_confirmation import run_confirmation
+from .test_events import drain
+from .test_research_reads import credential
 from .test_strategy_versioning import grant
 
 
@@ -135,12 +142,24 @@ def publication(source: str) -> tuple[CommandContext, CommandContext, UUID]:
     review = service.record_review(
         next_command(reviewer, 0), judgment, projection, "approve", "verified evidence"
     )
-    released = service.publish(
-        next_command(publisher, 0),
-        judgment,
-        UUID(review["review_ref"]),
-        projection,
-        "reviewed exact version",
+    host = Governance(
+        source, project, "a" * 32, (credential(publisher, "fixture-publisher", tuple(Scope)),)
+    )
+    released = host.dispatch(
+        Call(
+            "publishReviewedJudgment",
+            "",
+            uuid4().hex,
+            "fixture-publisher",
+            "",
+            dict(
+                judgment_ref=str(judgment),
+                independent_review_ref=review["review_ref"],
+                public_projection_ref=projection,
+                reason="reviewed exact version",
+            ),
+            {},
+        )
     )
     ref = UUID(released["publication_ref"])
     assert service.released_projection(publisher, ref)
@@ -148,15 +167,19 @@ def publication(source: str) -> tuple[CommandContext, CommandContext, UUID]:
 
 
 def reopen(
-    source: str, operator: CommandContext, reviewer: CommandContext, generation: int
+    source: str,
+    operator: CommandContext,
+    reviewer: CommandContext,
+    generation: int,
+    ledger: IndependentLedger,
 ) -> None:
     ops = GlobalOperations(source)
     review = replace(next_command(reviewer, generation), global_generation=generation)
     apply = replace(next_command(operator, generation), global_generation=generation)
-    approval = ops.approve_resume(review, "isolated risk checks complete")
+    approval = ops.approve_resume(review, "isolated risk checks complete", ledger)
     with pytest.raises(Rejected):
-        ops.resume_all(replace(review, command_id=uuid4()), approval)
-    ops.resume_all(apply, approval)
+        ops.resume_all(replace(review, command_id=uuid4()), approval, ledger)
+    ops.resume_all(apply, approval, ledger)
 
 
 def test_old_pair_keeps_denials(
@@ -179,6 +202,14 @@ def test_old_pair_keeps_denials(
 
     run_confirmation(database, "reclaim", monkeypatch, material_object=seed)
     ctx, publisher, ref = publication(database)
+    work, claim = stage_ready(database, create(database).ctx)
+    with psycopg.connect(database) as db:
+        plan(db, work, claim)
+        profile(db, work, "simulated")
+        offer(db, work, claim)
+        original_receipt = db.execute("SELECT encrypted FROM arp_receipt").fetchall()
+    run = PostgresExecution(database).claim(work, claim).attempt.run
+    PostgresBudget(database).hold_effect(next_command(work, 3), run, COST, uuid4(), 1)
     victim = grant(database, ctx, Scope.RESEARCH_READ)
     operator = create(database, ops=True).ctx
     reviewer = replace(operator, actor=actor(database, governance=True, ops=True), grant=uuid4())
@@ -209,7 +240,7 @@ def test_old_pair_keeps_denials(
         with pytest.raises(psycopg.OperationalError):
             bad.append_and_verify(pending)
         with pytest.raises(Rejected):
-            ops.approve_resume(next_command(operator, 0), "pending")
+            ops.approve_resume(next_command(operator, 0), "pending", ledger)
         receipt = ledger.append_and_verify(pending)
         assert ledger.append_and_verify(pending) == receipt
         ops.confirm_denial(pending, receipt)
@@ -219,9 +250,16 @@ def test_old_pair_keeps_denials(
         ):
             writer.execute("DELETE FROM deny_vault.entry")
         pair.backup(database, original, ledger)
-        reopen(database, operator, reviewer, 1)
+        with pytest.raises(psycopg.OperationalError):
+            reopen(database, operator, reviewer, 1, bad)
+        reopen(database, operator, reviewer, 1, ledger)
         current = replace(ctx, global_generation=2)
         assert ops.current_policy(replace(victim, global_generation=2))
+        later = Consent(
+            uuid4(), victim.actor, 1, (Scope.READ,), datetime.now(UTC) + timedelta(minutes=5)
+        )
+        ops.issue_grant(next_command(current, 0), later)
+        deny(ops, ledger, next_command(current, 1), Denial.REVOKE, later.id)
         deny(ops, ledger, next_command(current, 1), Denial.REVOKE, victim.grant)
         PostgresPublications(database).withdraw(
             next_command(replace(publisher, global_generation=2), 2), ref, "withdrawn", ledger
@@ -229,7 +267,7 @@ def test_old_pair_keeps_denials(
         ops.stop_all(next_command(replace(operator, global_generation=2), 2), ledger)
         incident = retire(database, ledger)
         with pytest.raises(Rejected):
-            reopen(database, operator, reviewer, 3)
+            reopen(database, operator, reviewer, 3, ledger)
         with pytest.raises(InvalidToken):
             recover(
                 Pair(tmp_path, pair.id, Fernet.generate_key()), target, restored, ledger, incident
@@ -259,7 +297,7 @@ def test_old_pair_keeps_denials(
         archive.write_bytes(archived)
         report = recover(pair, target, restored, ledger, incident)
         assert report == recover(pair, target, restored, ledger, incident)
-        assert report["objects"] == 3 and report["denials"] == 3
+        assert report["objects"] == 3 and report["denials"] == 4 and report["residual_unknown"] == 1
         generation = int(str(report["generation"]))
         with psycopg.connect(target) as db:
             for obj in references(db):
@@ -276,7 +314,7 @@ def test_old_pair_keeps_denials(
             )
         with pytest.raises(Rejected):
             GlobalOperations(target).current_policy(replace(ctx, global_generation=generation))
-        reopen(target, operator, reviewer, generation)
+        reopen(target, operator, reviewer, generation, ledger)
         with pytest.raises(Rejected, match="stale_generation"):
             GlobalOperations(target).current_policy(current)
         fresh = replace(ctx, global_generation=generation + 1)
@@ -303,4 +341,54 @@ def test_old_pair_keeps_denials(
             with pytest.raises(ClientError) as denied:
                 read_version(proxy, hidden, hidden.version)
             assert denied.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+        with psycopg.connect(target) as db:
+            report = db.execute("SELECT report FROM recovery_control").fetchall()[0][0]
+            assert report["rto_seconds"] >= report["verification_seconds"] > 0
+            assert db.execute(
+                "SELECT pgp_sym_decrypt(pgp_sym_encrypt('restored','fixture'),'fixture')"
+            ).fetchone() == ("restored",)
+            assert (
+                db.execute("SELECT encrypted FROM arp_receipt").fetchall() == original_receipt
+                and original_receipt
+            )
+            epoch = db.execute("SELECT epoch FROM recovery_control").fetchall()[0][0]
+            assert db.execute("SELECT target FROM absent_denial").fetchall() == [(later.id,)]
+        with pytest.raises(Rejected, match="recovered_denial"):
+            GlobalOperations(target).issue_grant(next_command(fresh, 0), later)
+        keys = ledger.runtime_keys(incident, epoch)
+        roster = (
+            credential(
+                replace(publisher, global_generation=generation + 1), "fresh-operator", tuple(Scope)
+            ),
+        )
+        read = Call(
+            "readPublication", "", "", "fresh-operator", "", dict(publication_ref=str(ref)), {}
+        )
+        with pytest.raises(Rejected, match="invalid_credential"):
+            Governance(target, ctx.project, "a" * 32, roster).dispatch(read)
+        with pytest.raises(Rejected, match="not_found"):
+            Governance(target, ctx.project, keys.evidence, roster).dispatch(read)
+        drain(EventWorker(target))
+        with psycopg.connect(target) as db:
+            assert db.execute("""SELECT array_agg(e.aggregate_version ORDER BY e.aggregate_version),
+                  bool_and(o.delivered_at IS NOT NULL AND o.terminal_reason IS NULL)
+                  FROM domain_event e JOIN outbox o ON o.event_id=e.id AND o.destination='domain'
+                  WHERE e.aggregate_type='global_gate'""").fetchone() == ([1, 2, 3, 4], True)
         print(json.dumps(report, sort_keys=True))
+
+
+def test_paused_operator_project_can_reopen_global_gate(database: str) -> None:
+    operator = create(database, ops=True).ctx
+    peer = replace(operator, actor=actor(database, governance=True, ops=True), grant=uuid4())
+    ops = GlobalOperations(database)
+    auth = consent(peer)
+    ops.issue_grant(
+        next_command(operator, 0), replace(auth, expires_at=auth.expires_at - timedelta(days=1))
+    )
+    with vault(database) as ledger:
+        deny(ops, ledger, next_command(operator, 0), Denial.PAUSE, operator.project)
+        paused = replace(operator, project_generation=1)
+        ops.stop_all(next_command(paused, 0), ledger)
+        reopen(database, paused, replace(peer, project_generation=1), 1, ledger)
+        with pytest.raises(Rejected, match="gate_closed"):
+            ops.current_policy(replace(paused, global_generation=2))

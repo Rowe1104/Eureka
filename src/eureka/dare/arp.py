@@ -74,7 +74,7 @@ class OfflineARP(PostgresAuthority):
         receipt_key: str,
         provenance_refs: frozenset[str],
     ) -> None:
-        super().__init__(conninfo)
+        super().__init__(conninfo, runtime_key=("arp", receipt_key.encode()))
         if len(receipt_key) < 32 or len(member.owner_token_digest) != 32:
             raise ValueError("Offline host requires independent secret keys")
         self.member = member

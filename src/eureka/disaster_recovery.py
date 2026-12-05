@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -14,10 +13,9 @@ import psycopg
 from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
-from eureka.dare.domain.authority import Denial, Rejected, VerifiedReceipt
+from eureka.dare.domain.authority import Denial, Rejected
 from eureka.dare.postgres import _bytes, _one
 from eureka.dare.postgres_events import _validate
-from eureka.dare.postgres_publications import PostgresPublications
 from eureka.deny_ledger import Entry, IndependentLedger, reconcile_inventory
 from eureka.paired_backup import Pair, load_database, references, restore_objects, watermark
 
@@ -31,8 +29,75 @@ def restrictions(db: Connection) -> str:
         UNION ALL SELECT to_jsonb(w)::text FROM confirmation_withdrawal w
         UNION ALL SELECT to_jsonb(h)::text FROM method_history h WHERE state IN ('REVOKED','REJECTED')
         UNION ALL SELECT to_jsonb(r)::text FROM publication_release r WHERE replaces IS NOT NULL
-        UNION ALL SELECT jsonb_build_array(id,policy_id)::text FROM project ORDER BY 1""").fetchall()
+        UNION ALL SELECT to_jsonb(l)::text FROM budget_ledger l
+        UNION ALL SELECT to_jsonb(x)::text FROM experiment_action x
+        UNION ALL SELECT to_jsonb(d)::text FROM action_dispatch d
+        ORDER BY 1""").fetchall()
     return hashlib.sha256(_bytes(rows)).hexdigest()
+
+
+# Keep original identities, bytes and timestamps for restrictions confirmed after the snapshot.
+# Approval records remain evidence; applying a historical resume never opens the recovered gate.
+_CONTROL_TABLES = {
+    "domain_event": "event_type IN ('GlobalGate.Changed','Project.Paused','Project.Resumed','Authorization.Revoked','Publication.Withdrawn')",
+    "resume_approval": "true",
+    "deny_confirmation": "true",
+    "publication_confirmation": "true",
+    "audit": "operation IN ('deny_pending','deny_confirmed','resume_all','resume_project')",
+    "outbox": "destination='domain' AND event_id IN (SELECT id FROM domain_event WHERE "
+    "event_type IN ('GlobalGate.Changed','Project.Paused','Project.Resumed','Authorization.Revoked','Publication.Withdrawn'))",
+}
+
+
+def control_history(db: Connection) -> dict[str, list[dict[str, object]]]:
+    result = {}
+    for table, predicate in _CONTROL_TABLES.items():
+        query = sql.SQL("SELECT to_jsonb(t) FROM {} t WHERE {} ORDER BY to_jsonb(t)::text").format(
+            sql.Identifier(table), sql.SQL(predicate)
+        )
+        result[table] = [record for (record,) in db.execute(query)]
+    return result
+
+
+def import_controls(db: Connection, records: object) -> None:
+    if not isinstance(records, dict) or records.keys() != _CONTROL_TABLES.keys():
+        raise Rejected("incident_mismatch")
+    absent = {str(row[0]) for row in db.execute("SELECT id FROM absent_denial")}
+    projects = {str(row[0]) for row in db.execute("SELECT id FROM project")}
+    omitted = {
+        row["event_id"]
+        for row in records["audit"]
+        if row["command_id"] in absent and row["event_id"]
+    }
+    for table in _CONTROL_TABLES:
+        rows = [
+            row
+            for row in records[table]
+            if row["project_id"] in projects
+            and row.get("command_id") not in absent
+            and row.get("deny_id") not in absent
+            and row.get("id") not in absent | omitted
+            and row.get("event_id") not in omitted
+        ]
+        name = sql.Identifier(table)
+        db.execute(
+            sql.SQL(
+                "INSERT INTO {} SELECT * FROM jsonb_populate_recordset(NULL::{},%s) ON CONFLICT DO NOTHING"
+            ).format(name, name),
+            (Jsonb(rows),),
+        )
+        # Snapshot delivery status is deliberately retained for existing Outbox rows.
+        if (
+            table != "outbox"
+            and db.execute(
+                sql.SQL(
+                    "SELECT FROM jsonb_populate_recordset(NULL::{},%s) t "
+                    "WHERE NOT EXISTS (SELECT FROM {} h WHERE to_jsonb(h)=to_jsonb(t)) LIMIT 1"
+                ).format(name, name),
+                (Jsonb(rows),),
+            ).fetchone()
+        ):
+            raise Rejected("control_history_mismatch")
 
 
 def retire(source: str, ledger: IndependentLedger) -> UUID:
@@ -64,24 +129,45 @@ def retire(source: str, ledger: IndependentLedger) -> UUID:
             tip=history.tip,
             generation=generation,
             restrictions=restrictions(db),
+            policies=dict(db.execute("SELECT id::text,policy_id::text FROM project").fetchall()),
+            controls=control_history(db),
             at=at.isoformat(),
         )
     ledger.seal_incident(incident, epoch, packet)
     return UUID(str(incident))
 
 
-class _Reconcile(PostgresPublications):
-    def __init__(self, db: Connection):
-        self.db = db
-
-    @contextmanager
-    def _transaction(self, project: UUID, actor: UUID | None) -> Iterator[Connection]:
-        yield self.db
-
-
 def reapply(db: Connection, entry: Entry) -> None:
-    kernel = _Reconcile(db)
-    receipt = VerifiedReceipt(entry.id, entry.digest, entry.receipt)
+    missing_project = (
+        db.execute("SELECT id FROM project WHERE id=%s", (entry.project,)).fetchone() is None
+    )
+    missing_target = False
+    if entry.kind in (Denial.REVOKE, Denial.WITHDRAW_PUBLICATION):
+        relation = sql.Identifier(
+            "grant_record" if entry.kind == Denial.REVOKE else "publication_review"
+        )
+        missing_target = (
+            db.execute(
+                sql.SQL("SELECT FROM {} WHERE project_id=%s AND id=%s").format(relation),
+                (entry.project, entry.target),
+            ).fetchone()
+            is None
+        )
+    if missing_project or missing_target:
+        db.execute(
+            "INSERT INTO absent_denial VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                entry.id,
+                entry.project,
+                entry.kind,
+                entry.target,
+                entry.digest,
+                entry.receipt,
+                Jsonb(entry.record),
+                missing_project,
+            ),
+        )
+        return
     publication = entry.kind == Denial.WITHDRAW_PUBLICATION
     table = sql.Identifier("publication_withdrawal" if publication else "deny_pending")
     db.execute(
@@ -90,22 +176,30 @@ def reapply(db: Connection, entry: Entry) -> None:
         ),
         (Jsonb(entry.record),),
     )
-    if publication:
-        kernel.confirm_withdrawal(kernel.pending_withdrawal(entry.project, entry.id), receipt)
-        return
     if entry.kind == Denial.REVOKE:
-        db.execute(
-            "UPDATE grant_record SET pending=true WHERE project_id=%s AND id=%s",
-            (entry.project, entry.target),
+        _one(
+            db.execute(
+                """UPDATE grant_record SET pending=false,revoked_at=%s,row_version=%s
+            WHERE project_id=%s AND id=%s AND row_version<=%s RETURNING id""",
+                (
+                    entry.record["recorded_at"],
+                    entry.version,
+                    entry.project,
+                    entry.target,
+                    entry.version,
+                ),
+            )
         )
     elif entry.kind == Denial.PAUSE:
-        db.execute(
-            "UPDATE project SET state='pending',generation=%s WHERE id=%s",
-            (entry.version - 1, entry.project),
+        _one(
+            db.execute(
+                """UPDATE project SET state='paused',generation=greatest(generation,%s)
+            WHERE id=%s RETURNING id""",
+                (entry.version, entry.project),
+            )
         )
-    else:
-        db.execute("UPDATE global_gate SET state='pending',generation=%s", (entry.version - 1,))
-    kernel.confirm_denial(kernel.pending_fact(entry.project, entry.id), receipt)
+    # Withdrawal reads consult publication_withdrawal synchronously. The global gate remains
+    # closed throughout and receives a new generation above the terminal writer's generation.
 
 
 def rebuild(db: Connection, epoch: UUID) -> None:
@@ -162,8 +256,13 @@ def recover(
         load_database(target, pair, dump, manifest["checks"]["head"])
     with psycopg.connect(target) as db:
         refs = list(references(db))
-        from dataclasses import asdict
 
+        policies = seal["policies"]
+        if not isinstance(policies, dict) or any(
+            policies.get(p) != v
+            for p, v in db.execute("SELECT id::text,policy_id::text FROM project")
+        ):
+            raise Rejected("snapshot_policy_mismatch")
         if (
             [asdict(obj) for obj in refs] != manifest["objects"]
             or watermark(db) != manifest["checks"]
@@ -175,7 +274,7 @@ def recover(
              FROM budget_ledger l WHERE (l.project_id,l.account_id)=(a.project_id,a.id)) LIMIT 1""").fetchone():
             raise Rejected("ledger_balance_mismatch")
     mappings = restore_objects(pair, objects, refs)
-    ledger.activate_target(incident, epoch, history.tip)
+    new_keys = ledger.activate_target(incident, epoch, history.tip)
     with psycopg.connect(target) as db:
         _one(db.execute("SELECT FROM global_gate WHERE state='stopped' FOR UPDATE"))
         _one(
@@ -186,6 +285,7 @@ def recover(
         )
         for entry in history.entries[count:]:
             reapply(db, entry)
+        import_controls(db, seal["controls"])
         reconcile_inventory(db, history)
         with db.cursor() as cursor:
             cursor.executemany(
@@ -195,6 +295,9 @@ def recover(
             )
         # Invalidate restored bearer proofs and outstanding delivery leases. Immutable receipts,
         # evidence and UNKNOWN balances survive. Restored runtime roles are initially NOLOGIN.
+        db.execute(
+            "UPDATE arp_receipt SET archived_epoch=%s WHERE archived_epoch IS NULL", (epoch,)
+        )
         db.execute("DELETE FROM arp_token")
         db.execute("DELETE FROM arp_attempt")
         db.execute(
@@ -202,10 +305,20 @@ def recover(
         )
         generation = int(str(seal["generation"])) + 1
         db.execute("UPDATE global_gate SET state='stopped',generation=%s", (generation,))
+        for purpose, secret in asdict(new_keys).items():
+            fingerprint = hashlib.sha256(secret.encode()).hexdigest()
+            db.execute(
+                sql.SQL("ALTER DATABASE {} SET {} TO {}").format(
+                    sql.Identifier(db.info.dbname),
+                    sql.Identifier("eureka", "key_" + purpose),
+                    sql.Literal(fingerprint),
+                )
+            )
         rebuild(db, epoch)
         (at,) = _one(db.execute("SELECT clock_timestamp()"))
         cut = datetime.fromisoformat(str(seal["at"]))
         report = dict(
+            incident_at=cut.isoformat(),
             pair=str(pair.id),
             incident=str(incident),
             generation=generation,

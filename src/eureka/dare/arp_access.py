@@ -322,7 +322,8 @@ def original(
     db: Connection, ctx: CommandContext, subject: UUID, key: str, fingerprint: bytes, secret: str
 ) -> Fields | None:
     row = db.execute(
-        """SELECT fingerprint,CASE WHEN fingerprint=%s THEN pgp_sym_decrypt(encrypted,%s) END,expires_at FROM arp_receipt
+        """SELECT fingerprint,CASE WHEN fingerprint=%s AND coalesce(to_jsonb(r)->>'archived_epoch','')=''
+              THEN pgp_sym_decrypt(encrypted,%s) END,expires_at FROM arp_receipt r
         WHERE project_id=%s AND subject=%s AND key=%s""",
         (fingerprint, secret, ctx.project, subject, key),
     ).fetchone()
@@ -330,7 +331,7 @@ def original(
         return None
     if bytes(row[0]) != fingerprint:
         raise Rejected("command_conflict")
-    if row[2] is not None and row[2] <= _clock(db):
+    if row[1] is None or (row[2] is not None and row[2] <= _clock(db)):
         raise Rejected("invalid_credential")
     result: Fields = json.loads(row[1])
     return result

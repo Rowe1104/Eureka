@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+import secrets
+from dataclasses import asdict, dataclass, field
 from uuid import UUID, uuid4
 
 import psycopg
@@ -11,6 +12,13 @@ from psycopg import Connection, sql
 
 from eureka.dare.domain.authority import Denial, DenyFact, Rejected, VerifiedReceipt
 from eureka.dare.postgres import _bytes, _digest, _one
+
+
+@dataclass(frozen=True)
+class RuntimeKeys:
+    arp: str = field(repr=False)
+    evidence: str = field(repr=False)
+    sessions: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -39,7 +47,7 @@ def provision_ledger(db: Connection, lineage: UUID, writer: str) -> None:
       CREATE TABLE deny_vault.identity(lineage uuid PRIMARY KEY);
       CREATE TABLE deny_vault.entry(seq bigint PRIMARY KEY, id uuid UNIQUE NOT NULL, sealed bytea NOT NULL);
       CREATE TABLE deny_vault.incident(id uuid PRIMARY KEY,epoch uuid UNIQUE NOT NULL,sealed bytea NOT NULL);
-      CREATE TABLE deny_vault.activation(incident uuid PRIMARY KEY REFERENCES deny_vault.incident, epoch uuid UNIQUE NOT NULL);
+      CREATE TABLE deny_vault.activation(incident uuid PRIMARY KEY REFERENCES deny_vault.incident, epoch uuid UNIQUE NOT NULL, sealed bytea NOT NULL);
       REVOKE ALL ON SCHEMA deny_vault FROM PUBLIC;""")
     db.execute("INSERT INTO deny_vault.identity VALUES (%s)", (lineage,))
     role = sql.Identifier(writer)
@@ -56,7 +64,7 @@ def inventory(db: Connection) -> dict[UUID, tuple[str, UUID | None]]:
     rows = db.execute("""SELECT d.id,d.fact_sha256,c.receipt_ref FROM deny_pending d
         LEFT JOIN deny_confirmation c ON c.deny_id=d.id UNION ALL
         SELECT w.id,w.sha256,c.receipt FROM publication_withdrawal w
-        LEFT JOIN publication_confirmation c USING(project_id,id)""").fetchall()
+        LEFT JOIN publication_confirmation c USING(project_id,id) UNION ALL SELECT id,sha,receipt FROM absent_denial""").fetchall()
     result = {key: (sha, receipt) for key, sha, receipt in rows}
     if len(result) != len(rows):
         raise Rejected("deny_id_collision")
@@ -109,6 +117,13 @@ class IndependentLedger:
     def history(self) -> History:
         with psycopg.connect(self.vault, connect_timeout=5) as db:
             return self._read(db)
+
+    def checkpoint(self) -> tuple[UUID, str]:
+        history = self.history()
+        records = ",".join(
+            f"{e.id}:{e.digest}:{e.receipt}" for e in sorted(history.entries, key=lambda e: e.id)
+        )
+        return history.lineage, hashlib.sha256(records.encode()).hexdigest()
 
     def append_and_verify(self, fact: DenyFact) -> VerifiedReceipt:
         if (
@@ -194,17 +209,42 @@ class IndependentLedger:
             raise Rejected("incident_mismatch")
         return packet
 
-    def activate_target(self, incident: UUID, epoch: UUID, tip: str) -> None:
+    def runtime_keys(self, incident: UUID, epoch: UUID) -> RuntimeKeys:
+        """Private deployment host only. Never include key material in a recovery report."""
+        with psycopg.connect(self.vault, connect_timeout=5) as db:
+            (sealed,) = _one(
+                db.execute(
+                    "SELECT sealed FROM deny_vault.activation WHERE incident=%s AND epoch=%s",
+                    (incident, epoch),
+                )
+            )
+        packet = json.loads(self._cipher.decrypt(bytes(sealed)))
+        if (packet["incident"], packet["epoch"], packet["lineage"]) != (
+            str(incident),
+            str(epoch),
+            str(self.lineage),
+        ):
+            raise Rejected("activation_mismatch")
+        return RuntimeKeys(**packet["keys"])
+
+    def activate_target(self, incident: UUID, epoch: UUID, tip: str) -> RuntimeKeys:
         with psycopg.connect(self.vault, connect_timeout=5) as db:
             db.execute("SELECT pg_advisory_xact_lock(207027)")
             packet = self.incident_packet(db, incident)
             if packet["tip"] != tip or self._read(db).tip != tip:
                 raise Rejected("incident_mismatch")
+            keys = RuntimeKeys(*(secrets.token_hex(32) for _ in range(3)))
+            sealed = self._cipher.encrypt(
+                _bytes(
+                    dict(incident=incident, epoch=epoch, lineage=self.lineage, keys=asdict(keys))
+                )
+            )
             db.execute(
-                "INSERT INTO deny_vault.activation VALUES (%s,%s) ON CONFLICT (incident) DO NOTHING",
-                (incident, epoch),
+                "INSERT INTO deny_vault.activation VALUES (%s,%s,%s) ON CONFLICT (incident) DO NOTHING",
+                (incident, epoch, sealed),
             )
             if _one(
                 db.execute("SELECT epoch FROM deny_vault.activation WHERE incident=%s", (incident,))
             ) != (epoch,):
                 raise Rejected("incident_already_used")
+        return self.runtime_keys(incident, epoch)

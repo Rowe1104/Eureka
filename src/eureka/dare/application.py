@@ -99,6 +99,12 @@ class DenyLedger(Protocol):
         ...
 
 
+class DenyCheckpoint(Protocol):
+    def checkpoint(self) -> tuple[UUID, str]:
+        """Verify the independent lineage and digest of all confirmed receipt identities."""
+        ...
+
+
 def deny(
     authority: AuthorityTransactions,
     ledger: DenyLedger,

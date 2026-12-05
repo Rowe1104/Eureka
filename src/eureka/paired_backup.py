@@ -247,6 +247,8 @@ def load_database(dsn: str, pair: Pair, data: bytes, expected_head: str) -> None
     )
     close = (
         sql.SQL("""SET LOCAL search_path=pg_catalog,public;
+        CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+        ALTER SCHEMA public OWNER TO pg_database_owner;
         UPDATE recovery_control SET phase='loading',pair_id={},epoch={},incident=NULL,verified_at=NULL;
         DO $$ BEGIN IF (SELECT state FROM global_gate)<>'stopped' THEN RAISE EXCEPTION 'invalid snapshot gate'; END IF; END $$;
         """)
