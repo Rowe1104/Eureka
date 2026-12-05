@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.rows import class_row
 
+from eureka.dare.confirmation_store import formal_session
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.sessions import ActionReceipt, SessionView
 from eureka.dare.postgres import _event, _one
@@ -218,6 +219,12 @@ def close_session(
     ):
         raise Rejected("pending_action")
     event = session_state(db, ctx, policy, s, target, reason, s.suspension)
+    if formal_session(db, ctx.project, s.id):
+        db.execute(
+            """INSERT INTO sample_terminal SELECT project_id,session_id,%s,%s FROM sample_session
+                WHERE project_id=%s AND session_id=%s""",
+            (normal, reason, ctx.project, s.id),
+        )
     row = db.execute(
         """SELECT id FROM experiment_action WHERE project_id=%s AND session_id=%s
                    AND state='INTENT'""",

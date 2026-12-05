@@ -8,6 +8,7 @@ from uuid import UUID, uuid4, uuid5
 from psycopg import Connection
 
 from eureka.dare import controlled_world as world
+from eureka.dare.confirmation_store import bind_session, require_blind_session
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.sessions import ActionReceipt, SessionGrant, SessionView
@@ -222,6 +223,7 @@ class PostgresSessions(PostgresAuthority):
                 "INSERT INTO controlled_world(project_id,session_id,version,position) VALUES (%s,%s,%s,%s)",
                 (ctx.project, sid, before, position),
             )
+            bind_session(db, ctx, live.policy, task, sid, checkpoint)
             if live.state == TaskState.LEASED:
                 rule = task_transition(live.state, "start_run", {"live_lease", "fence"})
                 db.execute(
@@ -258,6 +260,20 @@ class PostgresSessions(PostgresAuthority):
     def observe(self, ctx: CommandContext, sid: UUID, token: str) -> SessionView:
         with self._authorized(ctx, Scope.READ) as (db, p, _):
             return self._reader(db, ctx, p.policy_id, sid, token).view()
+
+    def assigned_arm(self, ctx: CommandContext, sid: UUID, token: str) -> str:
+        """Return the authorized treatment label for this participant's blinded session."""
+        with self._authorized(ctx, Scope.READ) as (db, p, _):
+            self._reader(db, ctx, p.policy_id, sid, token)
+            require_blind_session(db, ctx, sid)
+            (arm,) = _one(
+                db.execute(
+                    """SELECT a.arm FROM sample_session x JOIN confirmation_sample a
+                ON (a.project_id,a.id)=(x.project_id,x.sample_id) WHERE x.project_id=%s AND x.session_id=%s""",
+                    (ctx.project, sid),
+                )
+            )
+            return str(arm)
 
     @_retry_contention
     def close(
@@ -330,6 +346,7 @@ class PostgresSessions(PostgresAuthority):
                 ):
                     raise Rejected("action_sequence")
                 world.verified_world(db, ctx.project, s)
+                require_blind_session(db, ctx, sid)
                 command = uuid4()
                 db.execute(
                     """INSERT INTO experiment_action(project_id,id,session_id,seq,digest,delta,before_version,
@@ -382,6 +399,7 @@ class PostgresSessions(PostgresAuthority):
                 s.world_version,
             ):
                 raise Rejected("dispatch_fenced")
+            require_blind_session(db, ctx, sid)
             world.execute(db, ctx, s, a)
             check_dispatch_budget(db, ctx.project, a)
             _origin(db, ctx, p.policy_id, s)
@@ -504,4 +522,9 @@ class PostgresSessions(PostgresAuthority):
             )
             if s.state in ("open", "suspended"):
                 session_state(db, ctx, p.policy_id, s, "closed", "abandoned", command)
+                db.execute(
+                    """INSERT INTO sample_terminal SELECT project_id,session_id,false,'abandoned'
+                    FROM sample_session WHERE project_id=%s AND session_id=%s""",
+                    (ctx.project, s.id),
+                )
             _audit(db, ctx, "abandon_action", request, "retain_unsettled_exposure", event)

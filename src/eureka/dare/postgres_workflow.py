@@ -6,6 +6,7 @@ from uuid import UUID
 from psycopg import Connection
 from psycopg.rows import class_row
 
+from eureka.dare.confirmation_store import task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.workflow import (
     TERMINAL,
@@ -241,7 +242,7 @@ class PostgresWorkflow(PostgresAuthority):
                 if reason == "dependencies_pending":
                     raise Rejected(reason)
                 if not cancel and formal:
-                    raise Rejected("freeze_required")
+                    task_batch(db, ctx.project, task, project.policy_id)
             if cancel:
                 # CREATED and READY have no live attempt in this slice. No material or hold is modified.
                 rule = task_transition(

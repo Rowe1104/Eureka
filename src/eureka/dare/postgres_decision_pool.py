@@ -6,6 +6,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
+from eureka.dare.confirmation_store import blind_executor, formal_package
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.decision import Candidate, Snapshot
 from eureka.dare.postgres import _one
@@ -114,6 +115,10 @@ def _executors(
         limits,
         idle,
     ) in rows:
+        if pkg["phase"] == "formal" and (
+            kind != "controlled_program" or not blind_executor(db, ctx.project, actor)
+        ):
+            continue
         if (
             seconds is None
             or not capable(
@@ -263,7 +268,17 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
         grants: list[dict[str, Any]] = []
         if status != "compiled" or not binding:
             blocked = "missing_input"
-        elif pkg["policy"] != str(policy) or wstate != "active" or pkg["phase"] == "formal":
+        elif (
+            pkg["policy"] != str(policy)
+            or wstate != "active"
+            or (
+                pkg["phase"] == "formal"
+                and (
+                    not binding["controlled_only"]
+                    or not formal_package(db, ctx.project, policy, pkg)
+                )
+            )
+        ):
             blocked = "policy"
         elif obs.get("duplicate") or state not in (None, "READY"):
             blocked = "duplicate"

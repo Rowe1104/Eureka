@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from psycopg import Connection
 
+from eureka.dare.confirmation_store import blind_executor, task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt, ExecutorAssignment, TaskOffer
 from eureka.dare.domain.materials import MEDIA_TYPE
@@ -137,7 +138,9 @@ class PostgresExecution(PostgresLeaseRecovery):
             if reason != "dependencies_satisfied":
                 raise Rejected(reason)
             if formal:
-                raise Rejected("freeze_required")
+                task_batch(db, ctx.project, claim.task, project.policy_id)
+                if not blind_executor(db, ctx.project, ctx.actor):
+                    raise Rejected("blind_assignment_required")
             limit, used = _one(
                 db.execute(
                     """SELECT claim_limit,(SELECT count(*) FROM lease WHERE project_id=g.project_id AND grant_id=g.id)

@@ -108,7 +108,7 @@ def _materialize(
         task = uuid4()
         graph = Revision(
             "selected research intent",
-            (NewNode(task, intent, _digest(pkg)),),
+            (NewNode(task, intent, _digest(pkg), pkg["phase"] == "formal"),),
             parents,
             tuple(Dependency(p, task, Condition.SUCCESS) for p in parents),
         )

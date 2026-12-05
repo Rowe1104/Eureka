@@ -31,20 +31,27 @@ class Report:
     ticks: int | None
 
 
-def safe_world(db: Connection, project: UUID, s: Session) -> None:
+def quarantined(db: Connection, project: UUID, session_id: UUID) -> bool:
     if db.execute(
-        "SELECT 1 FROM world_dispute WHERE project_id=%s AND session_id=%s", (project, s.id)
+        "SELECT 1 FROM world_dispute WHERE project_id=%s AND session_id=%s", (project, session_id)
     ).fetchone():
-        raise Rejected("world_quarantined")
+        return True
     # Stop sends even if the scanner has not yet consumed a late contradictory receipt.
-    if db.execute(
-        """SELECT 1 FROM experiment_action a JOIN world_report r
+    return (
+        db.execute(
+            """SELECT 1 FROM experiment_action a JOIN world_report r
        ON (r.project_id,r.action_id)=(a.project_id,a.id) WHERE a.project_id=%s AND a.session_id=%s
        AND (r.executed OR r.fenced) GROUP BY r.action_id,r.attempt
        HAVING count(DISTINCT (r.executed,r.after_version,r.observation))>1 OR count(DISTINCT r.ticks)>1
        LIMIT 1""",
-        (project, s.id),
-    ).fetchone():
+            (project, session_id),
+        ).fetchone()
+        is not None
+    )
+
+
+def safe_world(db: Connection, project: UUID, s: Session) -> None:
+    if quarantined(db, project, s.id):
         raise Rejected("world_quarantined")
 
 
