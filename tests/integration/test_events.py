@@ -225,6 +225,62 @@ os._exit(23)
         ).fetchone() == (2,)
 
 
+@pytest.mark.parametrize("cut", ["before_consume", "before_commit", "after_ack"])
+def test_process_loss_at_delivery_boundary(database: str, cut: str) -> None:
+    create(database)
+    # Exit a real process with its connection still open at the selected transaction boundary.
+    prog = """import os
+from contextlib import contextmanager
+from eureka.dare.postgres_events import EventWorker
+w=EventWorker(os.environ['TEST_EVENTS_DATABASE'])
+job=w.claim()
+assert job
+cut=os.environ['TEST_EVENT_CUT']
+if cut == 'before_consume':
+    os._exit(23)
+envelope=w.envelope(job)
+if cut == 'before_commit':
+    original=w._transaction
+    @contextmanager
+    def interrupted(project):
+        with original(project) as db:
+            yield db
+            os._exit(23)
+    w._transaction=interrupted
+assert w.consume(job,envelope)
+w.acknowledge(job)
+os._exit(23)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", prog],
+        env={**environ, "TEST_EVENTS_DATABASE": database, "TEST_EVENT_CUT": cut},
+        timeout=15,
+    )
+    assert proc.returncode == 23
+    with psycopg.connect(database, autocommit=True) as db:
+        job, event, acknowledged = db.execute(
+            "SELECT id,event_id,delivered_at IS NOT NULL FROM outbox WHERE attempts=1"
+        ).fetchall()[0]
+        assert acknowledged == (cut == "after_ack")
+
+        def effects() -> tuple[object, ...]:
+            return db.execute(
+                """SELECT (SELECT count(*) FROM event_inbox WHERE event_id=%s),
+                  (SELECT count(*) FROM event_projection WHERE event_id=%s),
+                  (SELECT count(*) FROM event_followup WHERE event_id=%s)""",
+                (event, event, event),
+            ).fetchall()[0]
+
+        assert effects() == ((2, 1, 1) if acknowledged else (0, 0, 0))
+        if not acknowledged:
+            db.execute("UPDATE outbox SET leased_until='epoch' WHERE id=%s", (job,))
+        drain(EventWorker(database))
+        assert effects() == (2, 1, 1)
+        assert db.execute(
+            "SELECT attempts,delivered_at IS NOT NULL FROM outbox WHERE id=%s", (job,)
+        ).fetchone() == (1 if acknowledged else 2, True)
+
+
 def test_worker_privileges_and_snapshot_membership(database: str) -> None:
     a, b = create(database), create(database)
     worker = EventWorker(database)

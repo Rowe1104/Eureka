@@ -122,7 +122,8 @@ def test_receipt_attempt_and_expired_fence(
             WHERE e.correlation_id=%s ORDER BY e.event_type""",
             (ctx.correlation_id,),
         ).fetchall() == [("Budget.Changed",)] * 6 + [("ResearchPermit.Closed",), ("Task.Claimed",)]
-        # Simulate passage of DB time, then the later reclamation command and new permit.
+        # Isolated policy and DB deadlines; closure and retry use the real transactions.
+        db.execute("UPDATE policy_version SET attempt_limit=2")
         db.execute(
             "UPDATE lease SET issued_at=clock_timestamp()-interval '1 minute',expires_at=clock_timestamp()"
         )
@@ -133,9 +134,9 @@ def test_receipt_attempt_and_expired_fence(
         with pytest.raises(Rejected, match="command_conflict"):
             service.claim(ctx, replace(claim, permit=uuid4()))
         assert state(db) == before
-        db.execute("UPDATE lease SET closed_at=clock_timestamp(),close_reason='expired'")
-        db.execute("UPDATE run SET state='closed'")
-        db.execute("UPDATE task SET state='READY',row_version=5")
+        assert service.recover_one(ctx)
+        db.execute("UPDATE task SET retry_at=clock_timestamp()")
+        assert service.recover_one(ctx)
         second_claim = replace(claim, permit=uuid4())
         issue(db, ctx, second_claim, 5)
         second = service.claim(next_command(ctx, 5), second_claim)
@@ -199,10 +200,8 @@ def test_rollback_constraints_and_history(
 
 
 @pytest.mark.parametrize("same_key", [False, True], ids=["competing_claims", "concurrent_replay"])
-def test_claim_race(
-    database: str, ready: tuple[CommandContext, Claim], synthetic_admission: None, same_key: bool
-) -> None:
-    ctx, claim = ready
+def test_claim_race(database: str, matched: tuple[CommandContext, Claim], same_key: bool) -> None:
+    ctx, claim = matched
 
     def claim_as(label: str, command_ctx: CommandContext) -> ClaimReceipt:
         return PostgresExecution(make_conninfo(database, application_name=label)).claim(

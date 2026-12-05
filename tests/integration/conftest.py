@@ -21,7 +21,7 @@ from eureka.dare.postgres_events import worker_role
 from eureka.material_buckets import provision
 
 from .authority_support import create
-from .execution_support import stage_ready
+from .execution_support import offer, plan, profile, stage_ready
 
 
 @pytest.fixture
@@ -78,6 +78,16 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
 @pytest.fixture
 def ready(database: str) -> tuple[CommandContext, Claim]:
     return stage_ready(database, create(database).ctx)
+
+
+@pytest.fixture
+def matched(database: str, ready: tuple[CommandContext, Claim]) -> tuple[CommandContext, Claim]:
+    ctx, claim = ready
+    with psycopg.connect(database) as db:
+        plan(db, ctx, claim)
+        profile(db, ctx, "simulated")
+        offer(db, ctx, claim)
+    return ctx, claim
 
 
 @pytest.fixture

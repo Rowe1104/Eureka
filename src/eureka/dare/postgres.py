@@ -404,6 +404,21 @@ class PostgresAuthority:
             yield db
 
     @contextmanager
+    def _maintenance(
+        self, ctx: CommandContext
+    ) -> Iterator[tuple[Connection, Gate, ProjectGate, Grant]]:
+        """Drain committed work after a confirmed stop, with current governance authority."""
+        with self._transaction(ctx.project, ctx.actor) as db:
+            gate = _global(db)
+            project = _project(db, ctx.project, exclusive=True)
+            grant = _grants(db, ctx)[ctx.grant]
+            _authorize(db, ctx, grant, Scope.ADMIN)
+            _fence(ctx, gate, project)
+            if gate.state not in ("open", "stopped") or project.state not in ("open", "paused"):
+                raise Rejected("gate_closed")
+            yield db, gate, project, grant
+
+    @contextmanager
     def _authorized(
         self,
         ctx: CommandContext,

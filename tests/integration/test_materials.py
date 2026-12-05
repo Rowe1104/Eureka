@@ -1,6 +1,7 @@
 """DEV-009 private commands, real versioned S3 and a fresh migrated PostgreSQL database."""
 
 import hashlib
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ import psycopg
 import pytest
 from botocore.exceptions import ClientError
 from mypy_boto3_s3 import S3Client
+from psycopg import sql
 
 from eureka.dare.domain.authority import (
     CommandContext,
@@ -199,7 +201,9 @@ def test_project_source_and_hidden_boundaries(
     ready: tuple[CommandContext, Claim],
     synthetic_admission: None,
     objects: tuple[S3Client, S3Client],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="eureka")
     ctx, claim = ready
     admin, proxy = objects
     hidden = add_input(database, admin, ctx, claim, "hidden", b"hidden-sentinel")
@@ -230,8 +234,21 @@ def test_project_source_and_hidden_boundaries(
         )
     with pytest.raises(Rejected, match="forbidden"):
         service.submit(work, *args, hidden)
-    with pytest.raises(Rejected):
+    with pytest.raises(Rejected) as refused:
         service.context(next_command(ctx, 3), *args)
+    with psycopg.connect(database) as db:
+        # Check observable refusals, logs and the other tenant's durable receipts against
+        # both the private object's locator and its synthetic content.
+        visible = str(refused.value) + caplog.text + str(service.claim(other, second))
+        for table in ("receipt", "audit"):
+            visible += str(
+                db.execute(
+                    sql.SQL("SELECT * FROM {} WHERE project_id=%s").format(sql.Identifier(table)),
+                    (other.project,),
+                ).fetchall()
+            )
+        for secret in (str(hidden), "hidden-sentinel"):
+            assert secret not in visible
 
 
 def test_content_scope_selected_input_and_expiry(

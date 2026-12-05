@@ -23,12 +23,12 @@ from eureka.dare.postgres_budget import close_reservations, reserve_claim
 from eureka.dare.postgres_matching import admit_attempt as _admit_attempt
 from eureka.dare.postgres_matching import task_match
 from eureka.dare.postgres_materials import (
-    PostgresMaterials,
     current_manifest,
     issue_context,
     live_attempt,
     material_policy,
 )
+from eureka.dare.postgres_recovery import PostgresLeaseRecovery
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
 
 
@@ -45,7 +45,7 @@ def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> 
     return ClaimReceipt(event, Attempt(lease, run, generation), expires)
 
 
-class PostgresExecution(PostgresMaterials):
+class PostgresExecution(PostgresLeaseRecovery):
     def list_tasks(self, ctx: CommandContext) -> tuple[TaskOffer, ...]:
         with self._authorized(ctx, Scope.READ) as (db, project, grant):
             _authorize(db, ctx, grant, "tasks:work")

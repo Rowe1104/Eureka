@@ -8,7 +8,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from mypy_boto3_s3 import S3Client
-from psycopg import Connection, sql
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from eureka.dare.domain.authority import CommandContext, Consent, Denial, Rejected, Scope
@@ -19,53 +19,8 @@ from eureka.executors import stage_result
 from eureka.material_buckets import MATERIALS, QUARANTINE
 
 from .authority_support import actor, inspect_as_kernel, next_command, wait_for_block
-from .execution_support import stage_ready, state
+from .execution_support import offer, plan, profile, stage_ready, state
 from .test_materials import add_input
-
-
-def plan(db: Connection, ctx: CommandContext, claim: Claim) -> None:
-    db.execute(
-        """INSERT INTO execution_plan SELECT project_id,task_id,intent_ref,cost_cap_ref,'words@1',
-           120,90,ARRAY['observe'],ARRAY['observe'],false,
-           '{"tool":"fixed"}','{"sample":"training"}' FROM research_permit WHERE id=%s""",
-        (claim.permit,),
-    )
-    db.execute(
-        """INSERT INTO plan_bound SELECT %s,%s,unit_ref,maximum,maximum,NULL
-        FROM cost_bound b JOIN budget_account a ON (a.project_id,a.id)=(b.project_id,b.account_id)
-        JOIN execution_plan p ON (p.project_id,p.cap_id)=(b.project_id,b.cap_id) WHERE p.task_id=%s""",
-        (ctx.project, claim.task, claim.task),
-    )
-
-
-def profile(db: Connection, ctx: CommandContext, kind: str) -> None:
-    db.execute(
-        """INSERT INTO executor_profile VALUES (%s,%s,%s,%s,%s,true,ARRAY['observe'],
-                   ARRAY['observe'],'{"tool":"fixed","sample":"fresh"}',110)""",
-        (ctx.project, ctx.grant, ctx.consent_version, kind, uuid4()),
-    )
-    db.execute(
-        """INSERT INTO executor_limit SELECT DISTINCT %s,%s,%s,unit_ref,100 FROM budget_account
-                  WHERE project_id=%s AND kind='resource'""",
-        (ctx.project, ctx.grant, ctx.consent_version, ctx.project),
-    )
-
-
-def offer(db: Connection, ctx: CommandContext, claim: Claim) -> None:
-    db.execute(
-        "INSERT INTO executor_offer VALUES (%s,%s,%s,%s)",
-        (ctx.project, ctx.grant, ctx.consent_version, claim.task),
-    )
-
-
-@pytest.fixture
-def matched(database: str, ready: tuple[CommandContext, Claim]) -> tuple[CommandContext, Claim]:
-    ctx, claim = ready
-    with psycopg.connect(database) as db:
-        plan(db, ctx, claim)
-        profile(db, ctx, "simulated")
-        offer(db, ctx, claim)
-    return ctx, claim
 
 
 @pytest.mark.parametrize("kind", ["simulated", "controlled_program"])
