@@ -191,6 +191,59 @@ def close_reservations(db: Connection, ctx: CommandContext, run: UUID, policy: U
     return event
 
 
+def settle_evidence(db: Connection, ctx: CommandContext, policy: UUID, evidence: UUID) -> UUID:
+    run, account, effect, actual, outcome = _one(
+        db.execute(
+            """SELECT run_id,account_id,effect_id,actual,outcome FROM meter_evidence
+           WHERE project_id=%s AND id=%s""",
+            (ctx.project, evidence),
+        )
+    )
+    key = (ctx.project, run, account)
+    _, _, closed = _balance(db, *key)
+    exposure = db.execute(
+        """SELECT amount FROM budget_ledger WHERE project_id=%s AND run_id=%s
+           AND account_id=%s AND effect_id=%s AND kind='unknown'""",
+        (*key, effect),
+    ).fetchone()
+    if exposure is None or actual > exposure[0]:
+        raise Rejected("unverified_exposure")
+    if (
+        db.execute(
+            """SELECT FROM meter_evidence WHERE project_id=%s AND run_id=%s AND account_id=%s
+           AND effect_id=%s AND (actual,outcome)<>(%s,%s) LIMIT 1""",
+            (*key, effect, actual, outcome),
+        ).fetchone()
+        is not None
+    ):
+        raise Rejected("conflicting_evidence")
+    original = db.execute(
+        """SELECT l.event_id FROM budget_ledger l
+           WHERE l.project_id=%s AND l.run_id=%s AND l.account_id=%s AND l.effect_id=%s
+           AND l.kind='settle'""",
+        (*key, effect),
+    ).fetchone()
+    if original:
+        event: UUID = original[0]
+    else:
+        maximum = exposure[0]
+        debit = maximum if closed else actual
+        db.execute(
+            """UPDATE reservation SET remaining=remaining-%s,unknown_held=unknown_held-%s
+               WHERE project_id=%s AND run_id=%s AND account_id=%s""",
+            (debit, maximum, *key),
+        )
+        event = _post(
+            db,
+            ctx,
+            policy,
+            run,
+            account,
+            Entry("settle", effect, actual, -debit, actual, -maximum, evidence),
+        )
+    return event
+
+
 class PostgresBudget(PostgresAuthority):
     @_retry_contention
     def release_closed_run(self, ctx: CommandContext, run: UUID) -> UUID:
@@ -276,54 +329,6 @@ class PostgresBudget(PostgresAuthority):
         with self._maintenance(ctx) as (db, _, project, grant):
             if prior := _replay(db, ctx, request, grant):
                 return prior
-            run, account, effect, actual, outcome = _one(
-                db.execute(
-                    """SELECT run_id,account_id,effect_id,actual,outcome FROM meter_evidence
-                   WHERE project_id=%s AND id=%s""",
-                    (ctx.project, evidence),
-                )
-            )
-            key = (ctx.project, run, account)
-            _, _, closed = _balance(db, *key)
-            exposure = db.execute(
-                """SELECT amount FROM budget_ledger WHERE project_id=%s AND run_id=%s
-                   AND account_id=%s AND effect_id=%s AND kind='unknown'""",
-                (*key, effect),
-            ).fetchone()
-            if exposure is None or actual > exposure[0]:
-                raise Rejected("unverified_exposure")
-            if (
-                db.execute(
-                    """SELECT FROM meter_evidence WHERE project_id=%s AND run_id=%s AND account_id=%s
-                   AND effect_id=%s AND (actual,outcome)<>(%s,%s) LIMIT 1""",
-                    (*key, effect, actual, outcome),
-                ).fetchone()
-                is not None
-            ):
-                raise Rejected("conflicting_evidence")
-            original = db.execute(
-                """SELECT l.event_id FROM budget_ledger l
-                   WHERE l.project_id=%s AND l.run_id=%s AND l.account_id=%s AND l.effect_id=%s
-                   AND l.kind='settle'""",
-                (*key, effect),
-            ).fetchone()
-            if original:
-                event: UUID = original[0]
-            else:
-                maximum = exposure[0]
-                debit = maximum if closed else actual
-                db.execute(
-                    """UPDATE reservation SET remaining=remaining-%s,unknown_held=unknown_held-%s
-                       WHERE project_id=%s AND run_id=%s AND account_id=%s""",
-                    (debit, maximum, *key),
-                )
-                event = _post(
-                    db,
-                    ctx,
-                    project.policy_id,
-                    run,
-                    account,
-                    Entry("settle", effect, actual, -debit, actual, -maximum, evidence),
-                )
+            event = settle_evidence(db, ctx, project.policy_id, evidence)
             _audit(db, ctx, "reconcile", request, "meter_evidence_verified", event)
             return event

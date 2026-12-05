@@ -12,6 +12,7 @@ class Rejected(Exception):
 
 class Scope(StrEnum):
     READ = "project:read"
+    SESSIONS_MANAGE = "sessions:manage"
     RESEARCH_READ = "research:read"
     POLICY = "policy:write"
     ADMIN = "project:admin"
