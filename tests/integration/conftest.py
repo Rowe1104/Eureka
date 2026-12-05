@@ -47,7 +47,7 @@ def postgres() -> str:
 
 
 @pytest.fixture
-def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
+def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
     # Never exercise downgrade or fault injection on the caller's database.
     name = "eureka_test_" + uuid4().hex
     with psycopg.connect(postgres, autocommit=True) as admin:
@@ -71,7 +71,6 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
             assert existing_event_role is None
             assert existing_recovery_role is None
             monkeypatch.setenv("POSTGRES_DB", name)
-            command.upgrade(Config("alembic.ini"), "head")
             yield make_conninfo(postgres, dbname=name)
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
@@ -83,6 +82,12 @@ def database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
             if existing_event_role is None:
                 admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(event_role)))
+
+
+@pytest.fixture
+def database(empty_database: str) -> str:
+    command.upgrade(Config("alembic.ini"), "head")
+    return empty_database
 
 
 @pytest.fixture
