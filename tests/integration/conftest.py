@@ -102,10 +102,12 @@ def matched(database: str, ready: tuple[CommandContext, Claim]) -> tuple[Command
 
 @pytest.fixture
 def synthetic_admission(monkeypatch: pytest.MonkeyPatch) -> None:
-    def admit(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
+    def admit(
+        db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt
+    ) -> tuple[datetime, None]:
         (deadline,) = db.execute("SELECT clock_timestamp()+interval '5 minutes'").fetchall()[0]
         assert isinstance(deadline, datetime)
-        return deadline
+        return deadline, None
 
     monkeypatch.setattr(postgres_execution, "_admit_attempt", admit)
 

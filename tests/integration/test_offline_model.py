@@ -123,6 +123,30 @@ def test_refused_model_claim(
         assert db.execute("SELECT count(*) FROM run_executor").fetchone() == (0,)
 
 
+@pytest.mark.parametrize(("items", "size"), [(2, 2048), (32, 1)])
+def test_claim_rechecks_aggregate_input_limits(
+    database: str,
+    model_task: tuple[CommandContext, Claim],
+    objects: tuple[S3Client, S3Client],
+    items: int,
+    size: int,
+) -> None:
+    ctx, claim = model_task
+    admin, _ = objects
+    service = PostgresExecution(database)
+    for position in range(items):
+        add_input(database, admin, ctx, claim, "public", b"x" * size, position=position)
+    assert service.get_task(ctx, claim.task).resources.claimable
+    add_input(database, admin, ctx, claim, "public", b"x", position=items)
+    with psycopg.connect(database, autocommit=True) as db:
+        before = state(db)
+        assert service.get_task(ctx, claim.task).resources.reason_code == "policy_blocked"
+        with pytest.raises(Rejected, match="policy_blocked"):
+            service.claim(ctx, claim)
+        assert state(db) == before
+        assert db.execute("SELECT count(*) FROM run_executor").fetchone() == (0,)
+
+
 def test_failed_model_stages_nothing(
     database: str,
     model_task: tuple[CommandContext, Claim],

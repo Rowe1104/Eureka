@@ -7,12 +7,8 @@ import pytest
 
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.materials import ContextItem, IssuedContext
-from eureka.offline_model import (
-    MAX_INPUT_BYTES,
-    MAX_INPUT_ITEMS,
-    MockModelAPI,
-    OfflineModelExecutor,
-)
+from eureka.executor_limits import OFFLINE_MODEL_INPUT
+from eureka.offline_model import MockModelAPI, OfflineModelExecutor
 
 
 def issued(*texts: str) -> IssuedContext:
@@ -28,12 +24,12 @@ def issued(*texts: str) -> IssuedContext:
 def test_byte_and_item_limits(caplog: pytest.LogCaptureFixture) -> None:
     executor = OfflineModelExecutor.offline()
     caplog.set_level(logging.INFO, logger="eureka.offline_model")
-    full = "é" * (MAX_INPUT_BYTES // 2)
+    full = "é" * (OFFLINE_MODEL_INPUT.utf8_bytes // 2)
     assert executor.execute(issued(full)) == b'{"count": 2048}'
-    assert executor.execute(issued(*([""] * MAX_INPUT_ITEMS))) == b'{"count": 0}'
+    assert executor.execute(issued(*([""] * OFFLINE_MODEL_INPUT.items))) == b'{"count": 0}'
     for context, reason in [
         (issued(full, "x"), "model_input_limit"),
-        (issued(*([""] * (MAX_INPUT_ITEMS + 1))), "invalid_model_context"),
+        (issued(*([""] * (OFFLINE_MODEL_INPUT.items + 1))), "invalid_model_context"),
         (replace(issued(), truncated=True), "invalid_model_context"),
     ]:
         with pytest.raises(Rejected, match=reason):

@@ -10,11 +10,10 @@ from uuid import UUID
 
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.materials import IssuedContext
+from eureka.executor_limits import OFFLINE_MODEL_INPUT
 
 logger = logging.getLogger(__name__)
 
-MAX_INPUT_BYTES = 4096
-MAX_INPUT_ITEMS = 32
 MAX_RESPONSE_BYTES = 128
 
 
@@ -52,11 +51,11 @@ class OfflineModelExecutor:
         input_bytes = output_bytes = calls = 0
         outcome = "executor_error"
         try:
-            if context.truncated or len(context.items) > MAX_INPUT_ITEMS:
+            if context.truncated or len(context.items) > OFFLINE_MODEL_INPUT.items:
                 raise Rejected("invalid_model_context")
             inputs = tuple(item.content for item in context.items)
             input_bytes = sum(len(item.encode("utf-8")) for item in inputs)
-            if input_bytes > MAX_INPUT_BYTES:
+            if input_bytes > OFFLINE_MODEL_INPUT.utf8_bytes:
                 raise Rejected("model_input_limit")
             calls = 1
             reply = self._observe(inputs)
@@ -107,6 +106,6 @@ def _observation(reply: bytes) -> bytes:
         fields = None
     if isinstance(fields, tuple) and len(fields) == 1:
         key, count = fields[0]
-        if key == "count" and type(count) is int and 0 <= count <= MAX_INPUT_BYTES:
+        if key == "count" and type(count) is int and 0 <= count <= OFFLINE_MODEL_INPUT.utf8_bytes:
             return json.dumps({"count": count}).encode()
     raise Rejected("invalid_model_response")
