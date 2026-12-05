@@ -83,8 +83,7 @@ def _collect_partition_via_subprocess(target: Path) -> dict[str, list[str]]:
     completed = subprocess.run(
         [sys.executable, "-c", code, str(target)],
         cwd=REPO_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         check=True,
     )

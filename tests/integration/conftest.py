@@ -27,7 +27,6 @@ from eureka.recovery import scanner_role
 from .authority_support import create
 from .execution_support import offer, plan, profile, stage_ready
 
-
 _CREATE_DATABASE_LOCK = 7_024_391_001
 
 
