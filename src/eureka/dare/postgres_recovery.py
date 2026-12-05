@@ -7,6 +7,7 @@ from uuid import UUID, uuid5
 
 from psycopg import Connection
 
+from eureka.dare.controlled_world import recover_pending
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.workflow import TaskState, task_transition
@@ -23,6 +24,7 @@ from eureka.dare.postgres import (
 from eureka.dare.postgres_budget import close_reservations
 from eureka.dare.postgres_materials import PostgresMaterials, live_attempt
 from eureka.dare.postgres_workflow import _lock_head
+from eureka.dare.session_store import close_sessions
 
 CloseReason = Literal["released", "expired", "revoked"]
 
@@ -43,6 +45,7 @@ def close_run(
     db.execute(
         "UPDATE run SET state='closed' WHERE project_id=%s AND id=%s", (ctx.project, attempt.run)
     )
+    close_sessions(db, ctx, policy, attempt.run, reason)
     close_reservations(db, ctx, attempt.run, policy)
     _event(
         db,
@@ -217,6 +220,8 @@ class PostgresLeaseRecovery(PostgresMaterials):
                 event = self._ready_due(db, ctx, project.policy_id)
             else:
                 event = None
+            if event is None:
+                event = recover_pending(db, ctx, project.policy_id)
             _authorize(db, ctx, grant, Scope.ADMIN)
             return event
 
