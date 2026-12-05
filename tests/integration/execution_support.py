@@ -16,7 +16,9 @@ COST, ACTIONS, TIME, PROJECT_SLOT, ACTOR_SLOT, DOMAIN_SLOT = (UUID(int=i) for i 
 DOMAIN = UUID(int=7)
 
 
-def prepare_cap(db: Connection, project: UUID, claim: Claim, actor: UUID) -> UUID:
+def prepare_cap(
+    db: Connection, project: UUID, claim: Claim, actor: UUID, max_actions: int = 4
+) -> UUID:
     cap = uuid4()
     with db.transaction():
         for account, kind, scope, unit, currency, precision in (
@@ -38,16 +40,18 @@ def prepare_cap(db: Connection, project: UUID, claim: Claim, actor: UUID) -> UUI
             "INSERT INTO cost_cap(project_id,id,task_id,policy_id,domain_ref) VALUES (%s,%s,%s,%s,%s)",
             (project, cap, claim.task, claim.policy, DOMAIN),
         )
-        for account, maximum in ((COST, 9), (ACTIONS, 4), (TIME, 17)):
+        for account, maximum in ((COST, 9), (ACTIONS, max_actions), (TIME, 17)):
             db.execute(
                 "INSERT INTO cost_bound VALUES (%s,%s,%s,%s)", (project, cap, account, maximum)
             )
     return cap
 
 
-def issue(db: Connection, ctx: CommandContext, claim: Claim, version: int) -> None:
+def issue(
+    db: Connection, ctx: CommandContext, claim: Claim, version: int, max_actions: int = 4
+) -> None:
     project = ctx.project
-    cap = prepare_cap(db, project, claim, ctx.actor)
+    cap = prepare_cap(db, project, claim, ctx.actor, max_actions)
     # The frozen package/schema and the grant's signed material consent are
     # trusted fixture inputs until their owning producer commands are wired.
     db.execute(
@@ -99,7 +103,9 @@ def state(db: Connection) -> tuple[object, ...]:
     )
 
 
-def stage_ready(database: str, ctx: CommandContext) -> tuple[CommandContext, Claim]:
+def stage_ready(
+    database: str, ctx: CommandContext, *, max_actions: int = 4
+) -> tuple[CommandContext, Claim]:
     service = PostgresWorkflow(database)
     workflow = uuid4()
     node = NewNode(uuid4(), uuid4(), "a" * 64)
@@ -108,7 +114,7 @@ def stage_ready(database: str, ctx: CommandContext) -> tuple[CommandContext, Cla
     service.evaluate_task(next_command(ctx, 1), workflow, node.task)
     claim = Claim(workflow, node.task, service.current_policy(ctx), uuid4(), 1)
     with psycopg.connect(database) as db:
-        issue(db, ctx, claim, 2)
+        issue(db, ctx, claim, 2, max_actions)
         # Only the isolated migration administrator can stage these future inputs.
         db.execute(
             "UPDATE grant_record SET scopes=array_append(scopes,'tasks:work'),claim_limit=2 WHERE id=%s",

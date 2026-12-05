@@ -65,15 +65,17 @@ def material_policy(db: Connection, ctx: CommandContext, task: UUID) -> Material
     return MaterialPolicy(*row)
 
 
-def issue_context(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> None:
-    policy = material_policy(db, ctx, claim.task)
+def authorized_manifest(
+    db: Connection, ctx: CommandContext, task: UUID
+) -> list[tuple[int, UUID, str, UUID]]:
+    policy = material_policy(db, ctx, task)
     rows = db.execute(
         """SELECT i.position,a.id,a.sha256,a.schema_id,a.byte_length,a.visibility,
              EXISTS(SELECT FROM grant_input g WHERE (g.project_id,g.artifact_id)=(a.project_id,a.id)
                AND g.grant_id=%s AND g.consent_version=%s)
            FROM task_input i JOIN artifact_version a ON (a.project_id,a.id)=(i.project_id,i.artifact_id)
            WHERE i.project_id=%s AND i.task_id=%s ORDER BY i.position""",
-        (ctx.grant, ctx.consent_version, ctx.project, claim.task),
+        (ctx.grant, ctx.consent_version, ctx.project, task),
     ).fetchall()
     manifest = []
     for position, artifact, sha256, schema, length, visibility, selected in rows:
@@ -81,6 +83,11 @@ def issue_context(db: Connection, ctx: CommandContext, claim: Claim, attempt: At
         if length > 4096:
             raise Rejected("context_too_large")
         manifest.append((position, artifact, sha256, schema))
+    return manifest
+
+
+def issue_context(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> None:
+    manifest = authorized_manifest(db, ctx, claim.task)
     db.execute(
         "INSERT INTO issued_context VALUES (%s,%s,%s,%s,%s)",
         (ctx.project, attempt.run, _digest(manifest), ctx.expected_version, claim.policy),
@@ -88,7 +95,7 @@ def issue_context(db: Connection, ctx: CommandContext, claim: Claim, attempt: At
     with db.cursor() as cursor:
         cursor.executemany(
             "INSERT INTO context_item VALUES (%s,%s,%s,%s)",
-            [(ctx.project, attempt.run, row[0], row[1]) for row in rows],
+            [(ctx.project, attempt.run, row[0], row[1]) for row in manifest],
         )
 
 

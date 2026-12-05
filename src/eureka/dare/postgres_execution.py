@@ -1,13 +1,12 @@
 """Private, single-transaction claim and submission guard. No transport is wired."""
 
 from dataclasses import asdict
-from datetime import datetime
 from uuid import UUID, uuid4
 
 from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
-from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
+from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt, ExecutorAssignment, TaskOffer
 from eureka.dare.domain.materials import MEDIA_TYPE
 from eureka.dare.domain.workflow import TaskState, WorkflowState, task_transition
 from eureka.dare.postgres import (
@@ -21,22 +20,16 @@ from eureka.dare.postgres import (
     _retry_contention,
 )
 from eureka.dare.postgres_budget import close_reservations, reserve_claim
+from eureka.dare.postgres_matching import admit_attempt as _admit_attempt
+from eureka.dare.postgres_matching import task_match
 from eureka.dare.postgres_materials import (
     PostgresMaterials,
     current_manifest,
     issue_context,
     live_attempt,
+    material_policy,
 )
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
-
-
-def _admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
-    """DEV-010 must match capabilities in this transaction.
-
-    Return the trusted lease deadline only after all facts are established. DEV-013
-    also revalidates the decision watermark and advances the cursor in this transaction.
-    """
-    raise Rejected("claim_prerequisites_unavailable")
 
 
 def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> ClaimReceipt:
@@ -53,6 +46,28 @@ def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> 
 
 
 class PostgresExecution(PostgresMaterials):
+    def list_tasks(self, ctx: CommandContext) -> tuple[TaskOffer, ...]:
+        with self._authorized(ctx, Scope.READ) as (db, project, grant):
+            _authorize(db, ctx, grant, "tasks:work")
+            ids = db.execute(
+                """SELECT task_id FROM executor_offer WHERE project_id=%s AND grant_id=%s
+                   AND consent_version=%s ORDER BY task_id""",
+                (ctx.project, ctx.grant, ctx.consent_version),
+            )
+            return tuple(
+                match.offer
+                for (task,) in ids
+                if (match := task_match(db, ctx, task, project.policy_id))
+            )
+
+    def get_task(self, ctx: CommandContext, task: UUID) -> TaskOffer:
+        with self._authorized(ctx, Scope.READ) as (db, project, grant):
+            _authorize(db, ctx, grant, "tasks:work")
+            match = task_match(db, ctx, task, project.policy_id)
+            if match is None:
+                raise Rejected("forbidden")
+            return match.offer
+
     @_retry_contention
     def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt:
         request = _request(ctx, "claim", asdict(claim))
@@ -192,6 +207,19 @@ class PostgresExecution(PostgresMaterials):
             )
             _audit(db, ctx, "claim", request, "permit_consumed", event)
             return ClaimReceipt(event, attempt, expires)
+
+    def executor_assignment(
+        self, ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt
+    ) -> ExecutorAssignment:
+        with self._live(ctx, workflow, task, attempt) as (db, _):
+            kind: str = _one(
+                db.execute(
+                    "SELECT kind FROM run_executor WHERE project_id=%s AND run_id=%s",
+                    (ctx.project, attempt.run),
+                )
+            )[0]
+            policy = material_policy(db, ctx, task)
+            return ExecutorAssignment(kind, policy.kind, policy.destination, policy.schema)
 
     @_retry_contention
     def submit(
