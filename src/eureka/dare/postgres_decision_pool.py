@@ -9,6 +9,7 @@ from psycopg import Connection
 from eureka.dare.confirmation_store import blind_executor, formal_package
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.decision import Candidate, Snapshot
+from eureka.dare.method_store import permitted
 from eureka.dare.postgres import _one
 from eureka.dare.postgres_events import REGISTRY
 from eureka.dare.postgres_matching import capable
@@ -270,6 +271,7 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
             blocked = "missing_input"
         elif (
             pkg["policy"] != str(policy)
+            or not permitted(db, ctx.project, pkg)
             or wstate != "active"
             or (
                 pkg["phase"] == "formal"

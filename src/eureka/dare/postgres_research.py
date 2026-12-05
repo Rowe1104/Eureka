@@ -43,6 +43,16 @@ class Pack:
     derivation_limit: int
 
 
+@dataclass(frozen=True)
+class MethodBinding:
+    version: UUID
+    digest: str
+    stage: str
+    gap: UUID
+    template_type: str
+    dependencies: tuple[tuple[UUID, str], ...]
+
+
 def _pack(db: Connection, project: UUID, pack_id: UUID, policy: UUID) -> Pack:
     with db.cursor(row_factory=class_row(Pack)) as cur:
         pack = _one(
@@ -227,11 +237,25 @@ def _compile(
     sources: list[dict[str, str]],
     trigger: UUID | None,
     steps: tuple[Step, ...],
+    private: MethodBinding | None = None,
 ) -> None:
     compiled: dict[str, tuple[UUID, str]] = {}
     for step in steps:
         deps = sorted({compiled[key] for key in step.depends_on})
-        status, binding = _binding(db, ctx.project, pack, step)
+        lookup = replace(step, task_type=private.template_type) if private else step
+        status, binding = _binding(db, ctx.project, pack, lookup)
+        if private:
+            if status != "compiled":
+                raise Rejected("method_lab_unavailable")
+            if binding["resource_caps"].get("method_attempt", 0) < 1:
+                raise Rejected("method_budget_required")
+            deps = list(private.dependencies)
+            binding.update(
+                method=private.version,
+                method_sha256=private.digest,
+                method_stage=private.stage,
+                method_gap=str(private.gap),
+            )
         if binding:
             mode = binding["required_data_scope"]
             if mode not in ("public_inputs", "task_workspace", "selected_inputs"):
@@ -364,10 +388,13 @@ def _record(
     *,
     trigger: UUID | None = None,
     run: UUID | None = None,
+    private: MethodBinding | None = None,
 ) -> UUID:
     steps = proposal.ordered_steps(baseline=trigger is not None)
     body = asdict(proposal)
     signature = _digest([ctx.expected_version, body, sources, trigger, run])
+    if private:
+        signature = _digest([signature, asdict(private)])
     snapshots = [s.snapshot for s in steps if s.phase == "formal" and s.snapshot]
     if snapshots:
         batches = db.execute(
@@ -455,7 +482,7 @@ def _record(
                 for left, right in combinations(sorted(leads), 2)
             ],
         )
-    _compile(db, ctx, goal, pack, proposal, proposal_id, sources, trigger, steps)
+    _compile(db, ctx, goal, pack, proposal, proposal_id, sources, trigger, steps, private)
     return decided
 
 

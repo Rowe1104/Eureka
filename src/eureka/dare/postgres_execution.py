@@ -1,15 +1,18 @@
 """Private, single-transaction claim and submission guard. No transport is wired."""
 
 from dataclasses import asdict, replace
+from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg import Connection
+from psycopg.types.json import Jsonb
 
 from eureka.dare.confirmation_store import blind_executor, task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt, ExecutorAssignment, TaskOffer
 from eureka.dare.domain.materials import MEDIA_TYPE
 from eureka.dare.domain.workflow import TaskState, WorkflowState, task_transition
+from eureka.dare.method_store import meter_attempt, result_digest, task_package, version_for_run
 from eureka.dare.postgres import (
     _audit,
     _authorize,
@@ -32,6 +35,7 @@ from eureka.dare.postgres_materials import (
 )
 from eureka.dare.postgres_recovery import PostgresLeaseRecovery, close_run
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
+from eureka.research_sdk.private_method import evaluate
 
 
 def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> ClaimReceipt:
@@ -249,7 +253,52 @@ class PostgresExecution(PostgresLeaseRecovery):
                 )
             )[0]
             policy = material_policy(db, ctx, task)
-            return ExecutorAssignment(kind, policy.kind, policy.destination, policy.schema)
+            private = "method_stage" in task_package(db, ctx.project, task)
+            return ExecutorAssignment(kind, policy.kind, policy.destination, policy.schema, private)
+
+    def execute_private_method(
+        self, ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt
+    ) -> int:
+        context = self.context(ctx, workflow, task, attempt)
+        if context.truncated or len(context.items) != 1:
+            raise Rejected("invalid_synthetic_pair")
+        with self._live(ctx, workflow, task, attempt) as (db, live):
+            version, stage, bundle = version_for_run(db, ctx.project, task)
+            row = db.execute(
+                "SELECT output FROM method_result WHERE project_id=%s AND run_id=%s",
+                (ctx.project, attempt.run),
+            ).fetchone()
+            if row:
+                return self._private_count(row[0])
+            # Commit the one-shot admission before invoking the isolated analyzer. A lost
+            # child response remains unknown and requires a fresh authorized attempt.
+            started = db.execute(
+                """INSERT INTO method_invocation VALUES (%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING run_id""",
+                (ctx.project, attempt.run, version),
+            ).fetchone()
+            if not started:
+                raise Rejected("method_invocation_pending")
+            meter_attempt(db, ctx, attempt.run, live.policy)
+        try:
+            output = evaluate(
+                ctx.project, attempt.run, bundle, context.items[0].content, trial=stage == "trial"
+            )
+        except Rejected as exc:
+            output = {"error": str(exc)}
+        with self._live(ctx, workflow, task, attempt) as (db, _):
+            version_for_run(db, ctx.project, task)
+            db.execute(
+                "INSERT INTO method_result VALUES (%s,%s,%s)",
+                (ctx.project, attempt.run, Jsonb(output)),
+            )
+        return self._private_count(output)
+
+    @staticmethod
+    def _private_count(output: dict[str, Any]) -> int:
+        if "error" in output:
+            raise Rejected(output["error"])
+        return int(output["count"])
 
     @_retry_contention
     def submit(
@@ -324,6 +373,13 @@ class PostgresExecution(PostgresLeaseRecovery):
                 return original
             live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
             current_manifest(db, ctx, task, attempt)
+            if tickets and "method_stage" in task_package(db, ctx.project, task):
+                result = db.execute(
+                    "SELECT output FROM method_result WHERE project_id=%s AND run_id=%s",
+                    (ctx.project, attempt.run),
+                ).fetchone()
+                if not result or len(tickets) != 1 or result_digest(result[0]) != tickets[0][1][0]:
+                    raise Rejected("method_result_required")
             rule = task_transition(
                 live.state, "submit", {"live_lease", "artifact_verified", "receipt_unique"}
             )
