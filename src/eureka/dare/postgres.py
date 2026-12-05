@@ -319,7 +319,10 @@ def _insert_grant(db: Connection, ctx: CommandContext, consent: Consent) -> None
         or consent.expires_at <= _clock(db)
         or not consent.scopes
         or any(scope not in set(Scope) for scope in consent.scopes)
-        or (kind != "governance" and set(consent.scopes) != {Scope.READ})
+        or (
+            kind != "governance"
+            and set(consent.scopes) not in ({Scope.READ}, {Scope.READ, Scope.RESEARCH_READ})
+        )
     ):
         raise Rejected("invalid_consent")
     db.execute(

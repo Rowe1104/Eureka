@@ -18,7 +18,7 @@ from eureka.dare.postgres_execution import PostgresExecution
 from eureka.recovery import scanner_role
 
 from .authority_support import actor, consent, manifest, new_context, next_command, wait_for_block
-from .execution_support import COST, offer, plan, profile, stage_ready, state
+from .execution_support import COST, offer, plan, profile, stage_decision, stage_ready, state
 from .test_budget import assert_balanced, evidence
 from .test_events import assert_closed_run_delivery
 
@@ -89,16 +89,18 @@ def test_recover_replay_and_new_generation(
         assert not service.get_task(ctx, claim.task).resources.claimable
         assert service.claim(ctx, claim) == first
         assert_closed_run_delivery(database, ctx.project, first.attempt.run)
-        # DEV-013 owns issuance. Bind a new synthetic permit to this same frozen plan/intent.
+        # S1 isolates retry against a fresh upstream decision for the same frozen plan.
         second = replace(claim, permit=uuid4())
         frozen_plan = db.execute("SELECT * FROM execution_plan").fetchall()
-        db.execute(
-            """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
+        with db.transaction():
+            decision = stage_decision(db, ctx, second, frozen_plan[0][2], frozen_plan[0][3])
+            db.execute(
+                """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
                global_generation,project_generation,policy_id,task_version,version,expires_at,state)
                SELECT project_id,%s,task_id,%s,intent_ref,cost_cap_ref,global_generation,project_generation,
                       policy_id,5,1,clock_timestamp()+interval '1 hour','ISSUED' FROM research_permit WHERE id=%s""",
-            (second.permit, uuid4(), claim.permit),
-        )
+                (second.permit, decision, claim.permit),
+            )
         second_attempt = service.claim(next_command(ctx, 5), second).attempt
         assert db.execute("SELECT * FROM execution_plan").fetchall() == frozen_plan
         assert second_attempt.generation == 2 and second_attempt.run != first.attempt.run

@@ -1,6 +1,6 @@
 """Private, single-transaction claim and submission guard. No transport is wired."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -20,6 +20,7 @@ from eureka.dare.postgres import (
     _retry_contention,
 )
 from eureka.dare.postgres_budget import reserve_claim
+from eureka.dare.postgres_decisions import claim_cursor
 from eureka.dare.postgres_matching import admit_attempt as _admit_attempt
 from eureka.dare.postgres_matching import task_match
 from eureka.dare.postgres_materials import (
@@ -46,6 +47,25 @@ def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> 
 
 
 class PostgresExecution(PostgresLeaseRecovery):
+    @staticmethod
+    def _offer(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) -> TaskOffer | None:
+        match = task_match(db, ctx, task, policy)
+        if match is None:
+            return None
+        offer = match.offer
+        if offer.claim:
+            try:
+                claim_cursor(db, ctx, policy, task, offer.claim.permit)
+            except Rejected as exc:
+                if str(exc) != "stale_decision":
+                    raise
+                return replace(
+                    offer,
+                    claim=None,
+                    resources=replace(offer.resources, claimable=False, reason_code="no_permit"),
+                )
+        return offer
+
     def list_tasks(self, ctx: CommandContext) -> tuple[TaskOffer, ...]:
         with self._authorized(ctx, Scope.READ) as (db, project, grant):
             _authorize(db, ctx, grant, "tasks:work")
@@ -55,18 +75,16 @@ class PostgresExecution(PostgresLeaseRecovery):
                 (ctx.project, ctx.grant, ctx.consent_version),
             )
             return tuple(
-                match.offer
-                for (task,) in ids
-                if (match := task_match(db, ctx, task, project.policy_id))
+                offer for (task,) in ids if (offer := self._offer(db, ctx, task, project.policy_id))
             )
 
     def get_task(self, ctx: CommandContext, task: UUID) -> TaskOffer:
         with self._authorized(ctx, Scope.READ) as (db, project, grant):
             _authorize(db, ctx, grant, "tasks:work")
-            match = task_match(db, ctx, task, project.policy_id)
-            if match is None:
+            offer = self._offer(db, ctx, task, project.policy_id)
+            if offer is None:
                 raise Rejected("forbidden")
-            return match.offer
+            return offer
 
     @_retry_contention
     def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt:
@@ -77,6 +95,10 @@ class PostgresExecution(PostgresLeaseRecovery):
                 return _receipt(db, ctx, original, request)
             _authorize(db, ctx, grant, "tasks:work")
             key = (ctx.project, claim.task)
+            db.execute(
+                "SELECT version FROM research_decision_head WHERE project_id=%s FOR UPDATE",
+                (ctx.project,),
+            )
             permit_current, permit_expires, cost_cap = _one(
                 db.execute(
                     """SELECT state='ISSUED' AND version=%s AND task_version=%s AND policy_id=%s
@@ -125,6 +147,7 @@ class PostgresExecution(PostgresLeaseRecovery):
             )
             if used >= limit:
                 raise Rejected("grant_limit")
+            next_cursor = claim_cursor(db, ctx, project.policy_id, claim.task, claim.permit)
             attempt = Attempt(uuid4(), uuid4(), generation + 1)
             deadline, limits = _admit_attempt(db, ctx, claim, attempt)
             _authorize(db, ctx, grant, "tasks:work")
@@ -168,6 +191,10 @@ class PostgresExecution(PostgresLeaseRecovery):
                 """UPDATE research_permit SET state='CONSUMED',version=version+1,consumed_run=%s
                    WHERE project_id=%s AND id=%s""",
                 (attempt.run, ctx.project, claim.permit),
+            )
+            db.execute(
+                "UPDATE research_decision_head SET cursor_position=%s WHERE project_id=%s",
+                (next_cursor, ctx.project),
             )
             db.execute(
                 """UPDATE task SET state=%s,row_version=row_version+1,generation=%s

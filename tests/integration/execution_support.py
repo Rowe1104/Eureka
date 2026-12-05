@@ -1,13 +1,18 @@
 """Isolated, admin-owned inputs for the private claim transaction."""
 
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import Connection, sql
+from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import CommandContext
+from eureka.dare.domain.decision import Candidate, choose
 from eureka.dare.domain.execution import Claim
 from eureka.dare.domain.workflow import NewNode, Revision
+from eureka.dare.postgres import _digest
+from eureka.dare.postgres_decision_pool import read_pool
 from eureka.dare.postgres_workflow import PostgresWorkflow
 
 from .authority_support import next_command
@@ -47,6 +52,85 @@ def prepare_cap(
     return cap
 
 
+def stage_decision(
+    db: Connection, ctx: CommandContext, claim: Claim, intent: UUID, cap: UUID
+) -> UUID:
+    """Supply the upstream decision input in legacy S1 component tests only."""
+    db.execute(
+        "INSERT INTO research_decision_head(project_id) VALUES (%s) ON CONFLICT DO NOTHING",
+        (ctx.project,),
+    )
+    db.execute(
+        """INSERT INTO decision_policy VALUES (%s,%s,%s,1,ARRAY['followup','challenge','new_direction'],
+        'action',4,5,60,60) ON CONFLICT DO NOTHING""",
+        (ctx.project, uuid4(), claim.policy),
+    )
+    pool = read_pool(db, ctx, claim.policy)
+    digest = _digest(pool.snapshot)
+    event, entered = db.execute(
+        """SELECT id,occurred_at FROM domain_event WHERE project_id=%s AND aggregate_id=%s
+        AND event_type='Task.Ready' ORDER BY aggregate_version DESC LIMIT 1""",
+        (ctx.project, claim.task),
+    ).fetchall()[0]
+    maximum = db.execute(
+        "SELECT maximum FROM cost_bound WHERE project_id=%s AND cap_id=%s AND account_id=%s",
+        (ctx.project, cap, ACTIONS),
+    ).fetchall()[0][0]
+    pool.snapshot["candidates"] = [
+        Candidate(
+            intent=str(intent),
+            entered=entered.isoformat(),
+            lane="followup",
+            actions=[],
+            gap="unknown",
+            urgency="unknown",
+            cost=maximum,
+            blocked=None,
+            facts={"task": str(claim.task), "cap": str(cap), "source": str(event)},
+        )
+    ]
+    decision = uuid4()
+    db.execute(
+        "UPDATE research_decision_head SET version=version+1 WHERE project_id=%s", (ctx.project,)
+    )
+    db.execute(
+        "INSERT INTO decision_round VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,1)",
+        (
+            ctx.project,
+            decision,
+            pool.version + 1,
+            pool.snapshot["strategy"],
+            event,
+            Jsonb(pool.snapshot),
+            Jsonb(choose(pool.snapshot)),
+            digest,
+            claim.permit,
+        ),
+    )
+    return decision
+
+
+def refresh_permit(db: Connection, ctx: CommandContext, old: Claim) -> Claim:
+    """Re-select after a real event changes the S1 component fixture's source watermark."""
+    claim = replace(old, permit=uuid4())
+    with db.transaction():
+        intent, cap, version = db.execute(
+            """UPDATE research_permit SET state='SUPERSEDED',version=version+1
+               WHERE project_id=%s AND id=%s AND state='ISSUED'
+               RETURNING intent_ref,cost_cap_ref,task_version""",
+            (ctx.project, old.permit),
+        ).fetchall()[0]
+        decision = stage_decision(db, ctx, claim, intent, cap)
+        db.execute(
+            """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
+               global_generation,project_generation,policy_id,task_version,version,expires_at,state)
+               SELECT project_id,%s,task_id,%s,intent_ref,cost_cap_ref,global_generation,project_generation,
+               policy_id,%s,1,expires_at,'ISSUED' FROM research_permit WHERE project_id=%s AND id=%s""",
+            (claim.permit, decision, version, ctx.project, old.permit),
+        )
+    return claim
+
+
 def issue(
     db: Connection, ctx: CommandContext, claim: Claim, version: int, max_actions: int = 4
 ) -> None:
@@ -69,12 +153,15 @@ def issue(
            ARRAY['structured_observation'],8192) ON CONFLICT DO NOTHING""",
         (project, ctx.grant, ctx.consent_version),
     )
-    db.execute(
-        """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
+    intent = uuid4()
+    with db.transaction():
+        decision = stage_decision(db, ctx, claim, intent, cap)
+        db.execute(
+            """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
             global_generation,project_generation,policy_id,task_version,version,expires_at,state)
             VALUES (%s,%s,%s,%s,%s,%s,0,0,%s,%s,1,clock_timestamp()+interval '1 hour','ISSUED')""",
-        (project, claim.permit, claim.task, uuid4(), uuid4(), cap, claim.policy, version),
-    )
+            (project, claim.permit, claim.task, decision, intent, cap, claim.policy, version),
+        )
 
 
 def state(db: Connection) -> tuple[object, ...]:

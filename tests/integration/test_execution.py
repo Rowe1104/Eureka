@@ -17,7 +17,7 @@ from eureka.dare.domain.execution import Claim, ClaimReceipt
 from eureka.dare.postgres_execution import PostgresExecution
 
 from .authority_support import inspect_as_kernel, next_command, wait_for_block
-from .execution_support import issue, state
+from .execution_support import issue, stage_decision, state
 
 
 def test_closed_and_exact_guards(database: str, ready: tuple[CommandContext, Claim]) -> None:
@@ -56,11 +56,15 @@ def test_expired_issued_permit(
     expired = replace(claim, permit=uuid4())
     with psycopg.connect(database) as db:
         db.execute("UPDATE research_permit SET state='SUPERSEDED',version=2")
+        intent, cap = db.execute("SELECT intent_ref,cost_cap_ref FROM research_permit").fetchall()[
+            0
+        ]
+        decision = stage_decision(db, ctx, expired, intent, cap)
         db.execute(
-            """INSERT INTO research_permit SELECT project_id,%s,task_id,decision_ref,intent_ref,
+            """INSERT INTO research_permit SELECT project_id,%s,task_id,%s,intent_ref,
             cost_cap_ref,global_generation,project_generation,policy_id,task_version,1,clock_timestamp(),
             'ISSUED',NULL FROM research_permit""",
-            (expired.permit,),
+            (expired.permit, decision),
         )
     with pytest.raises(Rejected, match="invalid_permit"):
         PostgresExecution(database).claim(ctx, expired)

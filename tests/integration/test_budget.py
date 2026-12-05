@@ -36,6 +36,7 @@ from .execution_support import (
     PROJECT_SLOT,
     TIME,
     issue,
+    refresh_permit,
     stage_ready,
     state,
 )
@@ -217,6 +218,7 @@ def test_two_claims_for_last_units(
             issue(issuer, ctx, other, 2)
 
     with psycopg.connect(database, autocommit=True) as db, ThreadPoolExecutor(3) as pool:
+        claim = refresh_permit(db, ctx, claim)
         db.execute("UPDATE budget_account SET limit_units=%s WHERE id=%s", (limit, account))
         db.execute("""CREATE FUNCTION hold_first() RETURNS trigger LANGUAGE plpgsql AS $$
               BEGIN PERFORM pg_advisory_xact_lock(7007); RETURN NEW; END $$;
