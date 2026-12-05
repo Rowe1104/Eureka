@@ -1,6 +1,8 @@
 """Version 1 decision policy. All inputs, including the clock-dependent guards, are frozen."""
 
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
+
+from eureka.dare.domain.authority import Rejected
 
 
 class Candidate(TypedDict):
@@ -16,6 +18,7 @@ class Candidate(TypedDict):
 
 
 class Snapshot(TypedDict):
+    ranker: NotRequired[str]
     policy: str
     global_generation: int
     project_generation: int
@@ -38,6 +41,9 @@ class Choice(TypedDict):
 
 
 def choose(snapshot: Snapshot) -> Choice:
+    ranker = snapshot.get("ranker", "score@1")
+    if ranker not in {"score@1", "cost-aware@1", "fifo@1"}:
+        raise Rejected("unknown_decision_ranker")
     rotation = snapshot["rotation"]
     by_lane: dict[str, list[tuple[int, str, str]]] = {}
     results: dict[str, dict[str, Any]] = {}
@@ -52,6 +58,10 @@ def choose(snapshot: Snapshot) -> Choice:
             c = int(cost > snapshot["low_max"]) + int(cost > snapshot["middle_max"])
             parts = {"D": d, "G": g, "U": u, "C": c}
             score = 4 * d + 2 * g + u - c
+            if ranker == "cost-aware@1":
+                score -= 2 * c
+            elif ranker == "fifo@1":
+                score = 0
         reason = candidate["blocked"]
         if cost is None and reason is None:
             reason = "budget"

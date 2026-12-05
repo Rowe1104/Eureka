@@ -267,7 +267,7 @@ async def test_arp_history_survives_session_merge(database: str, participant: Pa
     command.upgrade(Config("alembic.ini"), "head")
     with psycopg.connect(database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m012_read_snapshots",)
+            ("m013_strategy",)
         ]
         assert db.execute("SELECT to_regclass('session_plan') IS NOT NULL").fetchone() == (True,)
         assert snapshot(db, tables) == before
