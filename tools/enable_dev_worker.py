@@ -33,6 +33,11 @@ def main() -> None:
         db.execute(
             sql.SQL("GRANT SELECT ON recovery_binding TO {}").format(sql.Identifier(scanner))
         )
+        db.execute(
+            sql.SQL("GRANT UPDATE(failures,last_error,retry_at) ON recovery_binding TO {}").format(
+                sql.Identifier(scanner)
+            )
+        )
         for role, credential in (
             (worker_role(db.info.dbname), "EVENT_WORKER_PASSWORD"),
             (scanner, "RECOVERY_PASSWORD"),
