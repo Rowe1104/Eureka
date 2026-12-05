@@ -601,6 +601,8 @@ class PostgresAuthority:
     def begin_denial(self, ctx: CommandContext, kind: Denial, target: UUID) -> DenyFact:
         """Serialize the barrier against the same gates held by business transactions."""
         kind = Denial(kind)
+        if kind == Denial.WITHDRAW_PUBLICATION:
+            raise Rejected("publication_command_required")
         request = _request(ctx, kind, target)
         with self._transaction(ctx.project, ctx.actor) as db:
             gate = _global(db, exclusive=kind == Denial.STOP_ALL)

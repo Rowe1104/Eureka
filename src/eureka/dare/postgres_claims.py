@@ -2118,12 +2118,15 @@ class PostgresClaims(PostgresAuthority):
                 missing_conditions,recorded_at,visibility
                 FROM evidence_judgment
                 WHERE project_id=%s AND visibility=ANY(%s)
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                      (b.project_id,b.id)=(evidence_judgment.project_id,evidence_judgment.id)))
                   AND (%s::uuid IS NULL OR claim_id=%s::uuid)
                   AND (%s::text IS NULL OR disposition=%s::text)
                 ORDER BY recorded_at,claim_id,version""",
                 (
                     ctx.project,
                     allowed,
+                    include_restricted,
                     claim_id,
                     claim_id,
                     str(disposition) if disposition else None,
@@ -2380,6 +2383,8 @@ class PostgresClaims(PostgresAuthority):
                 FROM knowledge_revision k
                 JOIN claim_revision cr ON (cr.project_id,cr.lead_id,cr.rev)=(k.project_id,k.claim_id,k.claim_rev)
                 WHERE k.project_id=%s
+                  AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b WHERE
+                      (b.project_id,b.id)=(k.project_id,k.revision_id)))
                   AND k.visibility=ANY(%s)
                   AND cr.visibility=ANY(%s)
                   AND NOT EXISTS(
@@ -2408,6 +2413,7 @@ class PostgresClaims(PostgresAuthority):
                 ORDER BY k.recorded_at,k.knowledge_id,k.rev""",
                 (
                     ctx.project,
+                    include_restricted,
                     allowed,
                     allowed,
                     claim_id,
@@ -2452,8 +2458,9 @@ class PostgresClaims(PostgresAuthority):
             row = db.execute(
                 """SELECT id,kind,version,sha256,visibility,owner_actor_id,producer_run_id,
                 summary,recorded_at FROM entity_version
-                WHERE project_id=%s AND id=%s""",
-                (ctx.project, record_id),
+                WHERE project_id=%s AND id=%s AND (%s OR NOT EXISTS (SELECT FROM publication_blocked b
+                    WHERE (b.project_id,b.id)=(entity_version.project_id,entity_version.id)))""",
+                (ctx.project, record_id, role == "staff"),
             ).fetchone()
             if role == "agent" and not has_research_read:
                 # Without research:read, an agent may only read its own task receipt
@@ -2521,6 +2528,7 @@ class PostgresClaims(PostgresAuthority):
                     """SELECT DISTINCT pe.to_version_id FROM provenance_edge pe
                     JOIN entity_version ev ON (ev.project_id,ev.id)=(pe.project_id,pe.to_version_id)
                     WHERE pe.project_id=%s AND pe.from_version_id=%s
+                      AND NOT EXISTS (SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(ev.project_id,ev.id))
                       AND pe.visibility<>'hidden' AND ev.visibility<>'hidden'
                       AND (
                           (pe.visibility='public' AND ev.visibility='public')
@@ -2539,6 +2547,7 @@ class PostgresClaims(PostgresAuthority):
                     """SELECT DISTINCT pe.to_version_id FROM provenance_edge pe
                     JOIN entity_version ev ON (ev.project_id,ev.id)=(pe.project_id,pe.to_version_id)
                     WHERE pe.project_id=%s AND pe.from_version_id=%s
+                      AND NOT EXISTS (SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(ev.project_id,ev.id))
                       AND pe.visibility<>'hidden' AND ev.visibility<>'hidden'
                       AND (
                           ev.producer_run_id=%s

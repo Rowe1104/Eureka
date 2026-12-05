@@ -16,11 +16,14 @@ class Scope(StrEnum):
     RESEARCH_READ = "research:read"
     OPERATIONS_READ = "operations:read"
     JUDGMENT_APPEND = "judgment:append"
+    PUBLICATION_REVIEW = "publication:review"
+    PUBLICATION_APPROVE = "publication:approve"
     POLICY = "policy:write"
     ADMIN = "project:admin"
 
 
 class Denial(StrEnum):
+    WITHDRAW_PUBLICATION = "withdraw_publication"
     PAUSE = "pause"
     REVOKE = "revoke"
     STOP_ALL = "stop_all"

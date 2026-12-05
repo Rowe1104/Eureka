@@ -124,6 +124,10 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
 def test_confirmation_transactions(
     database: str, scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    run_confirmation(database, scenario, monkeypatch)
+
+
+def run_confirmation(database: str, scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     t = trial(database, (1,), budget=8, units_for_step=("action", "world_tick"))
     ctx = t.ctx
     host = PostgresConfirmation(database, paired_counter)
@@ -467,7 +471,7 @@ def test_confirmation_transactions(
         with psycopg.connect(database) as db:
             assert db.execute(
                 "SELECT version_num,to_regclass('arp_consent') IS NOT NULL FROM alembic_version"
-            ).fetchone() == ("m014_method_strategy", True)
+            ).fetchone() == ("m015_publications", True)
         arc["objects"][arc["plan"]["effect_rule_ref"]]["effect_bp"] = 9999
         arc["miss_credit_bp"] = 5000
         new = uuid4()
