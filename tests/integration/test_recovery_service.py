@@ -2,18 +2,21 @@
 
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from os import environ
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg import Connection, sql
 
+from eureka.dare.domain.authority import CommandContext
 from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_execution import PostgresExecution
-from eureka.recovery import _scan_project
+from eureka.recovery import _scan_project, scanner_role
 
 from .authority_support import create, next_command
 from .execution_support import COST, offer, plan, profile, stage_ready
@@ -67,6 +70,10 @@ def test_scanner_isolates_project_write_failure(database: str, tmp_path: Path) -
     subprocess.run([sys.executable, "tools/enable_dev_worker.py"], env=env, check=True, timeout=15)
     ready = ("READY", 5, "closed", "expired", 5, 5, 1, 0)
     with psycopg.connect(database, autocommit=True) as db:
+        assert db.execute(
+            "SELECT has_column_privilege(%s,'recovery_binding','progress_token','UPDATE')",
+            (scanner_role(db.info.dbname),),
+        ).fetchone() == (False,)
         broken, healthy = sorted([_expired_project(database, db), _expired_project(database, db)])
         db.execute("""CREATE FUNCTION abort_one_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
                    BEGIN RAISE EXCEPTION 'synthetic-private-fault'; END $$""")
@@ -148,7 +155,8 @@ def test_scan_cooldown_is_bounded_and_fences_superseded_results(database: str) -
                     "UPDATE recovery_binding SET retry_at=clock_timestamp() RETURNING retry_at"
                 ).fetchall()[0][0]
             start = db.execute("SELECT clock_timestamp()").fetchall()[0][0]
-            _scan_project(db, service, stale, due)
+            token = db.execute("SELECT progress_token FROM recovery_binding").fetchall()[0][0]
+            _scan_project(db, service, stale, due, token)
             previous_due = due
             count, reason, due, within = db.execute(
                 """SELECT failures,last_error,retry_at,
@@ -158,13 +166,88 @@ def test_scan_cooldown_is_bounded_and_fences_superseded_results(database: str) -
             ).fetchall()[0]
             assert (count, reason, within) == (failures, "stale_generation", True)
             # Another scanner reporting the old observation cannot extend this deadline.
-            _scan_project(db, service, stale, previous_due)
+            _scan_project(db, service, stale, previous_due, token)
             assert db.execute("SELECT failures,retry_at FROM recovery_binding").fetchone() == (
                 count,
                 due,
             )
         db.execute("UPDATE recovery_binding SET project_generation=0")
-        _scan_project(db, service, owner, due)
+        token = db.execute("SELECT progress_token FROM recovery_binding").fetchall()[0][0]
+        _scan_project(db, service, owner, due, token)
         assert db.execute(
             "SELECT failures,last_error,retry_at FROM recovery_binding"
         ).fetchone() == (0, None, None)
+
+
+def test_late_failure_after_success_cannot_restore_cooldown(database: str) -> None:
+    rolled_back, report_now = Event(), Event()
+
+    class DelayedReporter(PostgresExecution):
+        def recover_one(self, ctx: CommandContext) -> UUID | None:
+            try:
+                return super().recover_one(ctx)
+            except psycopg.errors.RaiseException:
+                # The real project transaction is already rolled back. Hold its client-side
+                # report before the separate progress connection can write anything.
+                rolled_back.set()
+                assert report_now.wait(15)
+                raise
+
+    service = PostgresExecution(database)
+    with (
+        psycopg.connect(database, autocommit=True) as db,
+        psycopg.connect(database, autocommit=True) as delayed_db,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        project = _expired_project(database, db)
+        actor, grant, original_token = db.execute(
+            "SELECT actor_id,grant_id,progress_token FROM recovery_binding"
+        ).fetchall()[0]
+        ctx = CommandContext(project, actor, grant, 1, 0, 0, 3, uuid4(), uuid4())
+        assert delayed_db.execute(
+            "SELECT progress_token,retry_at FROM recovery_binding"
+        ).fetchone() == (original_token, None)
+        db.execute("""CREATE FUNCTION abort_test_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic rollback'; END $$;
+            CREATE TRIGGER abort_test_receipt BEFORE INSERT ON receipt FOR EACH ROW EXECUTE FUNCTION abort_test_receipt()""")
+        oldest = pool.submit(
+            _scan_project, delayed_db, DelayedReporter(database), ctx, None, original_token
+        )
+        try:
+            assert rolled_back.wait(10)
+            _scan_project(db, service, ctx, None, original_token)
+            failures, reason, due, failed_token = db.execute(
+                "SELECT failures,last_error,retry_at,progress_token FROM recovery_binding"
+            ).fetchall()[0]
+            assert (failures, reason) == (1, "P0001") and failed_token != original_token
+            assert _state(db, project) == ("LEASED", 3, "allocated", None, 9, 5, 0, 6)
+            db.execute("DROP TRIGGER abort_test_receipt ON receipt")
+            deadline = monotonic() + 10
+            while not db.execute("SELECT clock_timestamp()>=%s", (due,)).fetchall()[0][0]:
+                assert monotonic() < deadline
+                sleep(0.05)
+            _scan_project(db, service, ctx, due, failed_token)
+            progress = db.execute(
+                "SELECT failures,last_error,retry_at,progress_token FROM recovery_binding"
+            ).fetchall()[0]
+            assert progress[:3] == (0, None, None) and progress[3] not in (
+                original_token,
+                failed_token,
+            )
+        finally:
+            report_now.set()
+        oldest.result(timeout=5)
+        assert (
+            db.execute(
+                "SELECT failures,last_error,retry_at,progress_token FROM recovery_binding"
+            ).fetchone()
+            == progress
+        )
+        assert _state(db, project) == ("RETRY", 4, "closed", "expired", 5, 5, 1, 0)
+        assert db.execute(
+            "SELECT count(*) FROM receipt WHERE project_id=%s", (project,)
+        ).fetchone() == (2,)
+        assert_balanced(db)
+        print(
+            f"delayed failure discarded: progress={progress[:3]}, token retained, authority={_state(db, project)}"
+        )

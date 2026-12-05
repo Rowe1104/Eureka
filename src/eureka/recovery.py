@@ -28,12 +28,13 @@ def _scan_project(
     service: PostgresLeaseRecovery,
     ctx: CommandContext,
     previous_due: datetime | None,
+    token: UUID,
 ) -> None:
     # The business transaction has its own connection. Its rollback completes before
     # this login commits the fault record. CAS fences reports from a replaced binding
     # or an earlier scan. The recovery command itself serializes on the project.
     predicate = """WHERE (project_id,actor_id,grant_id,consent_version,global_generation,project_generation)=
-                         (%s,%s,%s,%s,%s,%s) AND retry_at IS NOT DISTINCT FROM %s"""
+                         (%s,%s,%s,%s,%s,%s) AND progress_token=%s"""
     binding = (
         ctx.project,
         ctx.actor,
@@ -41,16 +42,16 @@ def _scan_project(
         ctx.consent_version,
         ctx.global_generation,
         ctx.project_generation,
-        previous_due,
+        token,
     )
     try:
-        service.recover_one(ctx)
+        event = service.recover_one(ctx)
     except Rejected as denied:
         reason = str(denied)
     except psycopg.DatabaseError as error:
         reason = error.sqlstate or "database_unavailable"
     else:
-        if previous_due is not None:
+        if event is not None or previous_due is not None:
             db.execute(
                 "UPDATE recovery_binding SET failures=0,last_error=NULL,retry_at=NULL " + predicate,
                 binding,
@@ -104,13 +105,22 @@ def main() -> None:
             with psycopg.connect(conninfo, autocommit=True) as db:
                 rows = db.execute(
                     """SELECT project_id,actor_id,grant_id,consent_version,
-                        global_generation,project_generation,retry_at FROM recovery_binding
+                        global_generation,project_generation,retry_at,progress_token FROM recovery_binding
                         WHERE (%s::uuid IS NULL OR project_id>%s)
                           AND (retry_at IS NULL OR retry_at<=statement_timestamp())
                         ORDER BY project_id LIMIT 32""",
                     (last, last),
                 ).fetchall()
-                for project, actor, grant, consent, global_gen, project_gen, previous_due in rows:
+                for (
+                    project,
+                    actor,
+                    grant,
+                    consent,
+                    global_gen,
+                    project_gen,
+                    previous_due,
+                    token,
+                ) in rows:
                     if stopped.is_set():
                         break
                     ctx = CommandContext(
@@ -119,7 +129,7 @@ def main() -> None:
                     if project in metadata_wait:
                         continue
                     try:
-                        _scan_project(db, service, ctx, previous_due)
+                        _scan_project(db, service, ctx, previous_due, token)
                     except psycopg.DatabaseError as error:
                         # Even a failed progress write must not terminate other projects.
                         # Until the record is writable, keep this probe bounded in-process.
