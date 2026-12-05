@@ -136,6 +136,8 @@ Web 关闭 Next.js 自动写入 Agent 说明和升级指导的功能。仓库的
 
 ## PR 检查与人工审阅
 
+PR 代码审查通过 GitHub Codex Review 完成。触发、复审和最终提交的证据记录见[项目代码审查指南](code-review.md)。
+
 | 检查 | 必须通过的验证 |
 | --- | --- |
 | `S0 Python` | 锁定安装、Ruff 格式与 lint、mypy strict、单元测试、DARE 静态导入边界、wheel 和源码包构建 |
