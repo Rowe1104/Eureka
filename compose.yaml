@@ -130,7 +130,7 @@ services:
       AWS_EC2_METADATA_DISABLED: "true"
       MATERIAL_ACCESS_KEY: ${MATERIAL_ACCESS_KEY:?set the private material proxy identity}
       MATERIAL_SECRET_KEY: ${MATERIAL_SECRET_KEY:?set the private material proxy credential}
-    command: ["pytest", "-p", "no:cacheprovider", "-v", "tests/integration"]
+    command: ["python", "tools/run_integration.py", "tests/integration"]
 
 networks:
   frontend:
