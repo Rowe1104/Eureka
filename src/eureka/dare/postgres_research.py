@@ -264,7 +264,10 @@ def _compile(
             "snapshot": step.snapshot,
             "depends_on": [d for d, _ in deps],
             "question": proposal.question,
-            "explanations": [asdict(e) for e in proposal.explanations],
+            "explanations": [
+                asdict(e)
+                for e in sorted(proposal.explanations, key=lambda e: (e.statement, e.prediction))
+            ],
             "discriminator": proposal.discriminator,
             "reason": proposal.reason,
             "requested_caps": step.resource_caps,
@@ -279,9 +282,9 @@ def _compile(
                 WHERE project_id=%s AND id=%s AND goal_id=%s AND binding_sha256=%s""",
                 (ctx.project, step.snapshot, goal, _digest(package)),
             ).fetchone()
-            if not freeze:
+            if not freeze and status == "compiled":
                 status = "freeze_required"
-            else:
+            elif freeze:
                 package.update(batch=freeze[0], sampling_plan=freeze[1])
         elif step.snapshot is not None:
             raise Rejected("unexpected_snapshot")
@@ -294,7 +297,7 @@ def _compile(
             )
         ):
             status = "needs_discriminator"
-        if any(state != "compiled" for _, state in deps):
+        if status == "compiled" and any(state != "compiled" for _, state in deps):
             status = "dependency_blocked"
         # Prose, local labels and delivery IDs cannot buy another derivation slot.
         semantic = {
@@ -312,7 +315,7 @@ def _compile(
         }
         # Pending candidates must retain distinct unresolved requirements.
         if status != "compiled":
-            semantic.update(request=asdict(replace(step, local_id="", depends_on=())))
+            semantic.update({k: v for k, v in package.items() if k.startswith("requested_")})
         signature = _digest([semantic, status])
         existing = db.execute(
             "SELECT id,status FROM research_intent WHERE project_id=%s AND goal_id=%s AND signature=%s",

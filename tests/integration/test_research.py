@@ -421,6 +421,62 @@ def test_participant_can_only_propose_from_issued_context(database: str) -> None
         research.proposal_receipt(ctx, event)
 
 
+def test_equivalent_requirements_and_formal_method_gaps(database: str) -> None:
+    c = setup_case(database, limit=2)
+    service = PostgresResearch(database)
+    service.create_goal(next_command(c.ctx, 0), c.goal)
+    ctx = next_command(c.ctx, 1)
+    proposal = probe(c)
+    first = proposal.requested_tasks[0]
+
+    def submit(step: Step, *, reverse: bool = False) -> tuple[UUID, str]:
+        explanations = proposal.explanations[::-1] if reverse else proposal.explanations
+        body = replace(proposal, requested_tasks=(step,), explanations=explanations)
+        event = service.record_proposal(next_command(ctx, 1), c.goal.id, body)
+        _, intent, status = service.proposal_receipt(ctx, event).steps[0]
+        return intent, status
+
+    original = submit(first)
+    assert original[1] == "compiled" and submit(first, reverse=True) == original
+    distinct = submit(replace(first, independent_conditions=("new-environment",)))
+    assert distinct[0] != original[0] and distinct[1] == "compiled"
+    missing = replace(
+        first,
+        task_type="unknown",
+        keep_conditions=("input", "tool"),
+        independent_conditions=("grader", "environment"),
+    )
+    pending = submit(missing)
+    assert pending[1] == "missing_template"
+    assert (
+        submit(
+            replace(
+                missing,
+                keep_conditions=missing.keep_conditions[::-1],
+                independent_conditions=missing.independent_conditions[::-1],
+            )
+        )
+        == pending
+    )
+    slower = submit(replace(missing, max_runtime_seconds=99))
+    assert slower[0] != pending[0] and slower[1] == "missing_template"
+    with psycopg.connect(database) as db:
+        template(db, ctx, c.policy, "no-method", "formal", method=False)
+        template(db, ctx, c.policy, "observe", "formal")
+        assert db.execute(
+            "SELECT count(*) FROM research_intent WHERE status='compiled'"
+        ).fetchone() == (2,)
+    for task_type, reason in (
+        ("unknown", "missing_template"),
+        ("no-method", "missing_method"),
+        ("observe", "freeze_required"),
+    ):
+        assert (
+            submit(replace(first, task_type=task_type, phase="formal", snapshot=uuid4()))[1]
+            == reason
+        )
+
+
 def test_frozen_batches_and_unresolved_requirements(database: str) -> None:
     c = setup_case(database)
     service = PostgresResearch(database)
