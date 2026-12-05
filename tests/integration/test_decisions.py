@@ -630,6 +630,7 @@ def test_existing_compiled_intent_from_merged_parent(empty_database: str) -> Non
     event = research.record_proposal(next_command(c.ctx, 1), c.goal.id, probe(c))
     original = research.proposal_receipt(c.ctx, event)
     with psycopg.connect(empty_database) as db:
+        bind_scanner(db, c.ctx)
         before = db.execute(
             "SELECT id,signature,package,recorded_at FROM research_intent"
         ).fetchall()
@@ -646,6 +647,9 @@ def test_existing_compiled_intent_from_merged_parent(empty_database: str) -> Non
             db.execute("SELECT id,signature,package,recorded_at FROM research_intent").fetchall()
             == before
         )
+        assert db.execute(
+            "SELECT project_id,failures,last_error,retry_at FROM decision_scan_progress"
+        ).fetchall() == [(c.ctx.project, 0, None, None)]
         register_policy(db, c, 1)
     assert research.proposal_receipt(c.ctx, event) == original
     decisions = PostgresDecisions(empty_database)
@@ -834,9 +838,29 @@ def await_row(db: Connection, query: str, proc: subprocess.Popen[bytes]) -> tupl
     pytest.fail(query)
 
 
-def test_bound_services_consume_and_resume_expired_permit(database: str) -> None:
+def service_environment() -> dict[str, str]:
     env = {**environ, "EVENT_WORKER_PASSWORD": uuid4().hex, "RECOVERY_PASSWORD": uuid4().hex}
     subprocess.run([sys.executable, "tools/enable_dev_worker.py"], env=env, check=True, timeout=15)
+    return env
+
+
+def bind_scanner(db: Connection, ctx: CommandContext) -> None:
+    db.execute(
+        """INSERT INTO recovery_binding(project_id,actor_id,grant_id,consent_version,
+               global_generation,project_generation) VALUES (%s,%s,%s,%s,%s,%s)""",
+        (
+            ctx.project,
+            ctx.actor,
+            ctx.grant,
+            ctx.consent_version,
+            ctx.global_generation,
+            ctx.project_generation,
+        ),
+    )
+
+
+def test_bound_services_consume_and_resume_expired_permit(database: str) -> None:
+    env = service_environment()
     t = trial(database, (1,), ttl=12)
     drained = """SELECT 1 WHERE NOT EXISTS (SELECT FROM outbox WHERE delivered_at IS NULL)
                  AND NOT EXISTS (SELECT FROM event_followup f WHERE f.consumer='Decision'
@@ -849,18 +873,7 @@ def test_bound_services_consume_and_resume_expired_permit(database: str) -> None
             (worker_role(db.info.dbname),),
         ).fetchone() == (False,)
         assert holdings(db, t) == (0, 0, 0, 0, 0, 0)
-        db.execute(
-            """INSERT INTO recovery_binding(project_id,actor_id,grant_id,consent_version,
-                   global_generation,project_generation) VALUES (%s,%s,%s,%s,%s,%s)""",
-            (
-                t.ctx.project,
-                t.ctx.actor,
-                t.ctx.grant,
-                t.ctx.consent_version,
-                t.ctx.global_generation,
-                t.ctx.project_generation,
-            ),
-        )
+        bind_scanner(db, t.ctx)
         with running("eureka.recovery", env) as first:
             (permit,) = await_row(db, "SELECT id FROM research_permit WHERE state='ISSUED'", first)
             assert discover(PostgresExecution(database), t.ctx)[1].permit == permit

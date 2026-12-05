@@ -178,6 +178,36 @@ def _materialize(
     return task, cap
 
 
+def _close_permit(
+    db: Connection,
+    ctx: CommandContext,
+    policy: UUID,
+    old: UUID,
+    old_task: UUID,
+    closure: str,
+    decision: UUID,
+) -> UUID:
+    db.execute(
+        "UPDATE research_permit SET state=%s,version=version+1 WHERE project_id=%s AND id=%s",
+        (closure, ctx.project, old),
+    )
+    if db.execute(
+        "SELECT 1 FROM task WHERE project_id=%s AND id=%s AND state='READY'",
+        (ctx.project, old_task),
+    ).fetchone():
+        _ready_version(db, ctx, policy, old_task, "permit_closed")
+    return _event(
+        db,
+        ctx,
+        event_type="ResearchPermit.Closed",
+        aggregate="research_permit",
+        entity=old,
+        version=2,
+        policy=policy,
+        payload={"state": closure, "decision": decision, "task": old_task},
+    )
+
+
 def _commit(db: Connection, ctx: CommandContext, policy: UUID, pool: Pool, choice: Choice) -> UUID:
     snapshot = pool.snapshot
     decision = uuid4()
@@ -199,25 +229,7 @@ def _commit(db: Connection, ctx: CommandContext, policy: UUID, pool: Pool, choic
             "EXPIRED" if expired else "REVOKED" if revoked else "SUPERSEDED" if winner else None
         )
         if closure:
-            db.execute(
-                "UPDATE research_permit SET state=%s,version=version+1 WHERE project_id=%s AND id=%s",
-                (closure, ctx.project, old),
-            )
-            if db.execute(
-                "SELECT 1 FROM task WHERE project_id=%s AND id=%s AND state='READY'",
-                (ctx.project, old_task),
-            ).fetchone():
-                _ready_version(db, ctx, policy, old_task, "permit_closed")
-            _event(
-                db,
-                ctx,
-                event_type="ResearchPermit.Closed",
-                aggregate="research_permit",
-                entity=old,
-                version=2,
-                policy=policy,
-                payload={"state": closure, "decision": decision, "task": old_task},
-            )
+            _close_permit(db, ctx, policy, old, old_task, closure, decision)
     permit = next_cursor = None
     bindings = {}
     for candidate in snapshot["candidates"]:
@@ -431,12 +443,29 @@ class PostgresDecisions(PostgresAuthority):
 
     def run_pending(self, ctx: CommandContext) -> UUID | None:
         """Consume one durable job or reconcile clock-dependent changes on a private scan."""
-        with self._authorized(ctx, Scope.ADMIN) as (db, project, _grant):
+        with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
             if not db.execute(
                 """SELECT 1 FROM decision_policy WHERE project_id=%s AND policy_id=%s""",
                 (ctx.project, project.policy_id),
             ).fetchone():
-                return None
+                # Closing an existing permit uses its issued facts, even when the
+                # replacement project policy has no approved selection strategy.
+                old = db.execute(
+                    """SELECT id,task_id,decision_ref,CASE WHEN expires_at<=clock_timestamp()
+                       THEN 'EXPIRED' ELSE 'REVOKED' END FROM research_permit
+                       WHERE project_id=%s AND state='ISSUED' AND (expires_at<=clock_timestamp()
+                       OR policy_id<>%s OR global_generation<>%s OR project_generation<>%s) FOR UPDATE""",
+                    (ctx.project, project.policy_id, ctx.global_generation, ctx.project_generation),
+                ).fetchone()
+                if old is None:
+                    return None
+                permit, task, decision, reason = old
+                event = _close_permit(db, ctx, project.policy_id, permit, task, reason, decision)
+                _authorize(db, ctx, grant, Scope.ADMIN)
+                _audit(
+                    db, ctx, "close_permit", _request(ctx, "close_permit", permit), reason, event
+                )
+                return event
             job = db.execute(
                 """SELECT f.event_id FROM event_followup f JOIN domain_event e
                    ON (e.project_id,e.id)=(f.project_id,f.event_id)

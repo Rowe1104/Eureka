@@ -36,6 +36,27 @@ def upgrade() -> None:
         PREVIOUS + ",'ResearchDecision.Committed','ResearchPermit.Issued','Observation.Registered'"
     )
     op.execute("""
+        CREATE TABLE decision_scan_progress (
+            project_id uuid PRIMARY KEY REFERENCES recovery_binding ON DELETE CASCADE,
+            failures integer NOT NULL DEFAULT 0 CHECK (failures>=0), last_error text, retry_at timestamptz,
+            CHECK ((failures=0 AND last_error IS NULL AND retry_at IS NULL)
+                OR (failures>0 AND last_error IS NOT NULL AND retry_at IS NOT NULL))
+        );
+        INSERT INTO decision_scan_progress(project_id) SELECT project_id FROM recovery_binding;
+        CREATE FUNCTION bind_decision_scan() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP='UPDATE' AND
+                (OLD.actor_id,OLD.grant_id,OLD.consent_version,OLD.global_generation,OLD.project_generation)
+                IS NOT DISTINCT FROM
+                (NEW.actor_id,NEW.grant_id,NEW.consent_version,NEW.global_generation,NEW.project_generation)
+            THEN RETURN NEW; END IF;
+            INSERT INTO decision_scan_progress(project_id) VALUES (NEW.project_id)
+            ON CONFLICT(project_id) DO UPDATE SET failures=0,last_error=NULL,retry_at=NULL;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER decision_scan_binding AFTER INSERT OR UPDATE OF actor_id,grant_id,
+            consent_version,global_generation,project_generation ON recovery_binding
+            FOR EACH ROW EXECUTE FUNCTION bind_decision_scan();
         ALTER TABLE research_decision_head ADD COLUMN cursor_position integer NOT NULL DEFAULT 0;
         CREATE TABLE decision_policy (
             project_id uuid, id uuid, policy_id uuid NOT NULL, revision bigint NOT NULL CHECK(revision>0),
@@ -138,6 +159,12 @@ def downgrade() -> None:
         EXECUTE 'REVOKE SELECT ON event_followup FROM ' || r;
         EXECUTE 'REVOKE UPDATE(version,cursor_position) ON research_decision_head FROM ' || r;
         END $$""")
+    op.execute("""LOCK TABLE decision_scan_progress IN ACCESS EXCLUSIVE MODE;
+        DO $$ BEGIN IF EXISTS(SELECT FROM decision_scan_progress WHERE failures>0) THEN RAISE EXCEPTION
+        'Decision scan is waiting; retain it and forward-fix'; END IF; END $$;
+        DROP TRIGGER decision_scan_binding ON recovery_binding;
+        DROP FUNCTION bind_decision_scan();
+        DROP TABLE decision_scan_progress;""")
     op.execute("ALTER TABLE research_permit DROP CONSTRAINT permit_decision")
     for table in ("execution_plan", "plan_bound", "task_input", "task_material"):
         op.execute(f"DROP TRIGGER sealed_decision_package ON {table}")

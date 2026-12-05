@@ -77,18 +77,52 @@ def _scan_project(
         )
 
 
-def _decision_scan(
-    db: psycopg.Connection, service: PostgresDecisions, ctx: CommandContext, token: UUID
-) -> None:
-    # The scanner login can read the binding. Hold it through the kernel command
-    # so a concurrent unbind/rebind fences the next scan at the transaction boundary.
+def _decision_scan(db: psycopg.Connection, service: PostgresDecisions, ctx: CommandContext) -> None:
+    # Lock the current binding and the Decision progress row through the independent
+    # business transaction. Peer scanners skip active probes or persisted backoff.
     with db.transaction():
-        if db.execute(
-            """SELECT 1 FROM recovery_binding WHERE project_id=%s AND progress_token=%s
-               AND retry_at IS NULL FOR SHARE""",
-            (ctx.project, token),
-        ).fetchone():
+        row = db.execute(
+            """SELECT d.failures FROM recovery_binding b JOIN decision_scan_progress d USING(project_id)
+               WHERE (b.project_id,b.actor_id,b.grant_id,b.consent_version,b.global_generation,b.project_generation)
+                 =(%s,%s,%s,%s,%s,%s) AND (d.retry_at IS NULL OR d.retry_at<=clock_timestamp())
+               FOR SHARE OF b SKIP LOCKED FOR UPDATE OF d SKIP LOCKED""",
+            (
+                ctx.project,
+                ctx.actor,
+                ctx.grant,
+                ctx.consent_version,
+                ctx.global_generation,
+                ctx.project_generation,
+            ),
+        ).fetchone()
+        if row is None:
+            return
+        try:
             service.run_pending(ctx)
+        except Rejected as denied:
+            reason = str(denied)
+        except psycopg.DatabaseError as error:
+            reason = error.sqlstate or "database_unavailable"
+        else:
+            if row[0]:
+                db.execute(
+                    "UPDATE decision_scan_progress SET failures=0,last_error=NULL,retry_at=NULL WHERE project_id=%s",
+                    (ctx.project,),
+                )
+            return
+        failures, due = db.execute(
+            """UPDATE decision_scan_progress SET failures=failures+1,last_error=%s,
+               retry_at=clock_timestamp()+make_interval(secs=>CASE WHEN failures>=4 THEN 60 ELSE 2<<failures END)
+               WHERE project_id=%s RETURNING failures,retry_at""",
+            (reason, ctx.project),
+        ).fetchall()[0]
+        logger.warning(
+            "decision_project_wait project=%s reason=%s failures=%s retry_at=%s",
+            ctx.project,
+            reason,
+            failures,
+            due,
+        )
 
 
 def main() -> None:
@@ -112,20 +146,18 @@ def main() -> None:
     )
     service = PostgresLeaseRecovery(conninfo)
     decisions = PostgresDecisions(conninfo)
-    decision_wait: dict[UUID, float] = {}
     last: UUID | None = None
     metadata_wait: dict[UUID, float] = {}
     logger.info("recovery_started")
     while not stopped.is_set():
-        decision_wait = {key: due for key, due in decision_wait.items() if due > monotonic()}
         metadata_wait = {key: due for key, due in metadata_wait.items() if due > monotonic()}
         try:
             with psycopg.connect(conninfo, autocommit=True) as db:
                 rows = db.execute(
                     """SELECT project_id,actor_id,grant_id,consent_version,
-                        global_generation,project_generation,retry_at,progress_token FROM recovery_binding
+                        global_generation,project_generation,retry_at,progress_token,
+                        retry_at IS NULL OR retry_at<=statement_timestamp() FROM recovery_binding
                         WHERE (%s::uuid IS NULL OR project_id>%s)
-                          AND (retry_at IS NULL OR retry_at<=statement_timestamp())
                         ORDER BY project_id LIMIT 32""",
                     (last, last),
                 ).fetchall()
@@ -138,38 +170,31 @@ def main() -> None:
                     project_gen,
                     previous_due,
                     token,
+                    lease_due,
                 ) in rows:
                     if stopped.is_set():
                         break
                     ctx = CommandContext(
                         project, actor, grant, consent, global_gen, project_gen, 0, uuid4(), uuid4()
                     )
-                    if project in metadata_wait:
-                        continue
+                    if lease_due and project not in metadata_wait:
+                        try:
+                            _scan_project(db, service, ctx, previous_due, token)
+                        except psycopg.DatabaseError as error:
+                            metadata_wait[project] = monotonic() + 60
+                            logger.warning(
+                                "recovery_progress_unavailable project=%s sqlstate=%s",
+                                project,
+                                error.sqlstate,
+                            )
                     try:
-                        _scan_project(db, service, ctx, previous_due, token)
+                        _decision_scan(db, decisions, ctx)
                     except psycopg.DatabaseError as error:
-                        # Even a failed progress write must not terminate other projects.
-                        # Until the record is writable, keep this probe bounded in-process.
-                        metadata_wait[project] = monotonic() + 60
                         logger.warning(
-                            "recovery_progress_unavailable project=%s sqlstate=%s",
+                            "decision_progress_unavailable project=%s sqlstate=%s",
                             project,
                             error.sqlstate,
                         )
-                    if project not in decision_wait:
-                        try:
-                            _decision_scan(db, decisions, ctx, token)
-                        except (psycopg.DatabaseError, Rejected) as error:
-                            reason = (
-                                error.sqlstate
-                                if isinstance(error, psycopg.DatabaseError)
-                                else str(error)
-                            )
-                            logger.warning(
-                                "decision_project_wait project=%s reason=%s", project, reason
-                            )
-                            decision_wait[project] = monotonic() + 5
             last = rows[-1][0] if len(rows) == 32 else None
         except psycopg.OperationalError as error:
             logger.warning("recovery_database_unavailable sqlstate=%s", error.sqlstate)

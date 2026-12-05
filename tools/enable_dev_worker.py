@@ -38,6 +38,11 @@ def main() -> None:
                 sql.Identifier(scanner)
             )
         )
+        db.execute(
+            sql.SQL(
+                "GRANT SELECT,UPDATE(failures,last_error,retry_at) ON decision_scan_progress TO {}"
+            ).format(sql.Identifier(scanner))
+        )
         for role, credential in (
             (worker_role(db.info.dbname), "EVENT_WORKER_PASSWORD"),
             (scanner, "RECOVERY_PASSWORD"),
