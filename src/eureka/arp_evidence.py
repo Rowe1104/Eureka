@@ -54,6 +54,7 @@ class StaffCredential:
     token_digest: bytes
     scopes: frozenset[str]
     expires_at: datetime
+    budget_scope_refs: frozenset[UUID] | None = None
 
 
 class OfflineEvidence(PostgresAuthority):

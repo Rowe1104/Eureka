@@ -1,0 +1,217 @@
+"""Project-local, rebuild-on-read projections. Only authorized rows enter the result sets."""
+
+from typing import Literal
+from uuid import UUID
+
+from psycopg import Connection
+from psycopg.rows import dict_row
+
+from eureka.dare.arp_access import Fields
+
+ResearchView = Literal["timeline", "evidence", "coverage", "diagnostics"]
+
+# Aggregated research views follow the visibility of listJudgments/queryKnowledge.
+# Knowledge with a non-readable source must not reappear through its graph node.
+_VISIBLE = """
+WITH visible AS MATERIALIZED (
+    SELECT e.* FROM entity_version e
+    WHERE e.project_id=%(project)s AND e.visibility=ANY(%(levels)s)
+      AND NOT EXISTS (
+        SELECT FROM knowledge_revision k JOIN provenance_edge p
+          ON (p.project_id,p.from_version_id)=(k.project_id,k.revision_id)
+        JOIN entity_version target ON (target.project_id,target.id)=(p.project_id,p.to_version_id)
+        WHERE (k.project_id,k.revision_id)=(e.project_id,e.id) AND p.kind='derived_from'
+          AND (p.visibility<>ALL(%(levels)s) OR target.visibility<>ALL(%(levels)s))
+      )
+)
+"""
+
+_TIMELINE = """
+SELECT e.id::text AS version_ref,e.entity_id::text AS entity_ref,e.kind,e.version,e.sha256,
+    e.recorded_at,e.summary,cr.state,cr.disposition AS lead_disposition,cr.discriminator,
+    cr.reason AS lead_reason,cr.prediction,cr.reopen_conditions,
+    coalesce(j.alternative,cr.alternative) AS alternative,j.assessment,j.disposition,j.reason,j.next_question,
+    j.independent_units,j.unit_definition_ref,j.cost_units,j.missing_conditions,
+    h.first_seen_at,rt.retracted_at,rt.reason AS retraction_reason,
+    analysis.id::text AS analysis_ref,snap.id::text AS snapshot_ref,
+    f.protocol_id::text AS protocol_ref,f.archive #>> '{bindings,subject}' AS configuration_ref,
+    f.archive #>> '{bindings,scorer}' AS scorer_ref,f.package->>'window_event' AS window_ref,
+    f.archive #>> '{bindings,conditions}' AS conditions_ref,
+    analysis.metadata->'included' AS effective_denominator,
+    analysis.metadata->'planned' AS planned_denominator,
+    analysis.metadata->'incomparable_count' AS incomparable_count
+FROM visible e
+LEFT JOIN claim_revision cr ON (cr.project_id,cr.version_ref)=(e.project_id,e.id)
+LEFT JOIN claim_head h ON (h.project_id,h.id)=(cr.project_id,cr.lead_id)
+LEFT JOIN evidence_judgment j ON (j.project_id,j.id)=(e.project_id,e.id)
+LEFT JOIN knowledge_retraction rt ON (rt.project_id,rt.revision_id)=(e.project_id,e.id)
+LEFT JOIN visible analysis ON analysis.id=coalesce(j.analysis_ref,cr.analysis_id,e.id)
+    AND analysis.kind='analysis'
+LEFT JOIN visible snap ON snap.kind='snapshot' AND snap.id::text=coalesce(
+    j.snapshot_ref::text,analysis.metadata->>'snapshot_id',e.id::text)
+LEFT JOIN frozen_snapshot f ON (f.project_id,f.id)=(snap.project_id,snap.id)
+ORDER BY e.recorded_at,e.id
+"""
+
+_GRAPH = """
+SELECT 'node' AS item_type,e.id::text AS source_ref,NULL::text AS target_ref,e.kind,
+       e.version,e.summary,rt.retracted_at FROM visible e
+LEFT JOIN knowledge_retraction rt ON (rt.project_id,rt.revision_id)=(e.project_id,e.id)
+UNION ALL
+SELECT DISTINCT 'provenance',a.id::text,b.id::text,p.kind,NULL,NULL,NULL::timestamptz FROM provenance_edge p
+JOIN visible a ON (a.project_id,a.id)=(p.project_id,p.from_version_id)
+JOIN visible b ON (b.project_id,b.id)=(p.project_id,p.to_version_id)
+WHERE p.visibility=ANY(%(levels)s)
+UNION ALL
+SELECT 'claim_relation',a.id::text,b.id::text,r.kind,NULL,r.reason,NULL FROM claim_relation r
+JOIN claim_revision ca ON (ca.project_id,ca.lead_id,ca.rev)=(r.project_id,r.from_lead_id,r.from_rev)
+JOIN claim_revision cb ON (cb.project_id,cb.lead_id,cb.rev)=(r.project_id,r.to_lead_id,r.to_rev)
+JOIN visible a ON (a.project_id,a.id)=(ca.project_id,ca.version_ref)
+JOIN visible b ON (b.project_id,b.id)=(cb.project_id,cb.version_ref)
+WHERE r.visibility=ANY(%(levels)s)
+ORDER BY item_type,source_ref,target_ref,kind
+"""
+
+# Drop inaccessible observations before deriving the count or coverage status.
+_CELLS = """
+, cells AS (
+    SELECT p.project_id,p.goal_id,p.subject_config,p.subject_version,p.window_key,p.due_at,
+           p.source_id,pack.baseline_type AS task_family,d.event_id AS due_event,
+           count(DISTINCT obs.event_id) AS observations
+    FROM planned_window p
+    JOIN visible src ON (src.project_id,src.id)=(p.project_id,p.source_id)
+    JOIN research_goal g ON (g.project_id,g.id)=(p.project_id,p.goal_id)
+    JOIN research_pack pack ON (pack.project_id,pack.id)=(g.project_id,g.pack_id)
+    LEFT JOIN due_window d ON (d.project_id,d.goal_id,d.subject_config,d.window_key)=
+        (p.project_id,p.goal_id,p.subject_config,p.window_key)
+    LEFT JOIN research_intent i ON (i.project_id,i.goal_id)=(p.project_id,p.goal_id)
+        AND i.package->>'window_event'=d.event_id::text
+    LEFT JOIN LATERAL (
+        SELECT o.event_id,o.duplicate FROM decision_observation o JOIN visible ev
+            ON (ev.project_id,ev.id)=(o.project_id,o.source_id)
+        WHERE (o.project_id,o.intent_id)=(i.project_id,i.id)
+        ORDER BY o.revision DESC LIMIT 1
+    ) obs ON NOT obs.duplicate
+    GROUP BY p.project_id,p.goal_id,p.subject_config,p.subject_version,p.window_key,p.due_at,
+             p.source_id,pack.baseline_type,d.event_id
+)
+"""
+_COVERAGE = """
+SELECT goal_id::text,subject_config,subject_version,window_key,task_family,due_at,
+       source_id::text AS source_ref,due_event::text,observations,
+       CASE WHEN subject_version IS NULL THEN 'version_unknown'
+            WHEN observations>0 THEN 'observed' WHEN due_event IS NOT NULL THEN 'open'
+            ELSE 'planned' END AS status
+FROM cells ORDER BY goal_id,subject_config,window_key
+"""
+
+
+_TASKS = """
+, tasks AS MATERIALIZED (
+    SELECT t.id,t.state FROM task t WHERE t.project_id=%(project)s
+    AND NOT EXISTS (SELECT FROM task_input i LEFT JOIN visible v
+        ON (v.project_id,v.id)=(i.project_id,i.artifact_id)
+        WHERE (i.project_id,i.task_id)=(t.project_id,t.id) AND v.id IS NULL)
+    AND NOT EXISTS (SELECT FROM decision_task dt JOIN research_intent i
+        ON (i.project_id,i.id)=(dt.project_id,dt.intent_id)
+        CROSS JOIN LATERAL jsonb_array_elements(i.package->'source_versions') src
+        WHERE (dt.project_id,dt.task_id)=(t.project_id,t.id)
+        AND NOT EXISTS (SELECT FROM visible v WHERE v.id::text=src->>'id'))
+), facts AS (
+    SELECT e.*,coalesce(p.version,0)>=e.aggregate_version AS delivered
+    FROM tasks t JOIN domain_event e ON e.project_id=%(project)s
+        AND e.aggregate_type='task' AND e.aggregate_id=t.id
+    LEFT JOIN event_projection p ON (p.project_id,p.aggregate_type,p.aggregate_id)=
+        (e.project_id,e.aggregate_type,e.aggregate_id) AND p.namespace='domain'
+    WHERE e.visibility IN ('project','governance')
+)
+"""
+
+
+_DIAGNOSTICS = """
+SELECT 'task_event' AS kind,f.id::text AS ref,f.aggregate_id::text AS task_ref,
+    f.occurred_at AS recorded_at,jsonb_build_object('type',f.event_type,
+        'version',f.aggregate_version,'correlation_ref',f.correlation_id,
+        'reason',convert_from(f.payload_bytes,'UTF8')::jsonb->>'reason',
+        'projected',f.delivered,'current_state',t.state) AS detail
+FROM facts f JOIN tasks t ON t.id=f.aggregate_id
+UNION ALL
+SELECT 'decision',r.id::text,t.id::text,e.occurred_at,jsonb_build_object(
+    'intent_ref',i.id,'proposal_ref',i.proposal_id,'strategy_ref',r.strategy_id,
+    'outcome',choice.value->>'outcome','reason',choice.value->>'reason_code',
+    'permit_ref',p.id,'permit_state',p.state,'permit_expires_at',p.expires_at)
+FROM decision_round r CROSS JOIN LATERAL jsonb_each(r.result->'intents') choice
+JOIN research_intent i ON i.id::text=choice.key AND i.project_id=r.project_id
+JOIN visible proposal ON proposal.id=i.proposal_id
+JOIN domain_event e ON (e.project_id,e.id)=(r.project_id,r.event_id)
+LEFT JOIN decision_task dt ON (dt.project_id,dt.intent_id)=(i.project_id,i.id)
+LEFT JOIN tasks t ON t.id=dt.task_id
+LEFT JOIN research_permit p ON (p.project_id,p.id,p.intent_ref)=(r.project_id,r.permit_id,i.id)
+WHERE (dt.task_id IS NULL OR t.id IS NOT NULL)
+  AND NOT EXISTS (SELECT FROM decision_observation o LEFT JOIN visible v ON v.id=o.source_id
+      WHERE (o.project_id,o.intent_id)=(i.project_id,i.id) AND v.id IS NULL)
+UNION ALL
+SELECT 'run_account',r.id::text,t.id::text,l.issued_at,jsonb_build_object(
+    'attempt',r.attempt_no,'run_state',r.state,'lease_closed_at',l.closed_at,
+    'lease_close_reason',l.close_reason,'account_ref',a.id,'unit_ref',a.unit_ref,
+    'window_ref',a.window_ref,'reserved',s.cap,'held',s.remaining,'unknown_held',s.unknown_held,
+    'spent',coalesce((SELECT sum(b.spent_delta) FROM budget_ledger b WHERE
+        (b.project_id,b.run_id,b.account_id)=(s.project_id,s.run_id,s.account_id)),0),
+    'oldest_unknown_at',(SELECT min(ev.occurred_at) FROM budget_ledger b JOIN domain_event ev
+        ON (ev.project_id,ev.id)=(b.project_id,b.event_id)
+        WHERE (b.project_id,b.run_id,b.account_id)=(s.project_id,s.run_id,s.account_id)
+          AND b.kind='unknown' AND NOT EXISTS (SELECT FROM budget_ledger x
+            WHERE (x.project_id,x.run_id,x.account_id,x.effect_id)=(b.project_id,b.run_id,b.account_id,b.effect_id)
+              AND x.kind='settle')))
+FROM tasks t JOIN run r ON r.project_id=%(project)s AND r.task_id=t.id
+JOIN lease l ON (l.project_id,l.id)=(r.project_id,r.lease_id)
+JOIN reservation s ON (s.project_id,s.run_id)=(r.project_id,r.id)
+JOIN budget_account a ON (a.project_id,a.id)=(s.project_id,s.account_id)
+WHERE (%(scopes)s::uuid[] IS NULL OR a.scope_ref=ANY(%(scopes)s::uuid[]))
+ORDER BY recorded_at,kind,ref,detail
+"""
+
+
+def research_rows(
+    db: Connection, project: UUID, view: ResearchView, levels: list[str], scopes: list[UUID] | None
+) -> list[Fields]:
+    query = {
+        "timeline": _TIMELINE,
+        "evidence": _GRAPH,
+        "coverage": _CELLS + _COVERAGE,
+        "diagnostics": _TASKS + _DIAGNOSTICS,
+    }[view]
+    with db.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            _VISIBLE + query, {"project": project, "levels": levels, "scopes": scopes}
+        ).fetchall()
+
+
+def operations(db: Connection, project: UUID) -> Fields:
+    # Statistics are authoritative at the query snapshot. The separately reported delivery
+    # position tracks only visible task streams, including holes behind a newer stream.
+    with db.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            _VISIBLE
+            + _CELLS
+            + _TASKS
+            + """
+            , ready AS (
+                SELECT t.id,max(f.occurred_at) AS ready_at FROM tasks t
+                LEFT JOIN facts f ON f.aggregate_id=t.id AND f.event_type='Task.Ready'
+                WHERE t.state='READY' GROUP BY t.id
+            )
+            SELECT (SELECT count(*) FROM ready) AS ready_count,
+                (SELECT count(*) FROM tasks WHERE state IN ('SUBMITTED','VALIDATING')) AS pending_validation_count,
+                (SELECT floor(extract(epoch FROM (transaction_timestamp()-min(ready_at))))::bigint
+                    FROM ready) AS oldest_ready_seconds,
+                ARRAY(SELECT due_event::text FROM cells WHERE due_event IS NOT NULL
+                    AND observations=0 ORDER BY due_at,due_event LIMIT 100) AS open_gap_refs,
+                ARRAY(SELECT DISTINCT left(coalesce(convert_from(payload_bytes,'UTF8')::jsonb->>'reason',
+                    event_type),128) AS reason FROM facts WHERE event_type IN
+                    ('Task.Failed','Task.Cancelled','Task.Rejected') ORDER BY reason LIMIT 100) AS stop_reasons,
+                (SELECT count(*) FILTER (WHERE delivered) FROM facts) AS delivered,
+                (SELECT count(*) FROM facts) AS authoritative
+            """,
+            {"project": project, "levels": ["public", "restricted"]},
+        ).fetchall()[0]

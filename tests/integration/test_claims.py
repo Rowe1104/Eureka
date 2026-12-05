@@ -1573,7 +1573,7 @@ def test_legacy_upgrade_backfills_and_protects_downgrade(empty_database: str, st
         before = snapshot(db, preserved)
         assert all(before.values())
 
-    # Upgrade to head (m011_claim_provenance) and verify zero mutation + complete backfill.
+    # Upgrade through M011 to head and verify zero mutation + complete backfill.
     command.upgrade(cfg, "head")
     with psycopg.connect(empty_database) as db:
         assert snapshot(db, preserved) == before
@@ -1643,14 +1643,14 @@ def test_legacy_upgrade_backfills_and_protects_downgrade(empty_database: str, st
 
 
 def test_empty_database_m011_roundtrip(empty_database: str) -> None:
-    """Empty database upgrades to M011, downgrades to M010, and upgrades back cleanly."""
+    """Empty database upgrades through M011 to head, downgrades to M010, and upgrades back."""
     cfg = Config("alembic.ini")
     command.upgrade(cfg, "head")
     command.downgrade(cfg, "m010_confirmation_arp")
     command.upgrade(cfg, "head")
     with psycopg.connect(empty_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m011_claim_provenance",)
+            ("m012_read_snapshots",)
         ]
 
 
