@@ -14,6 +14,7 @@ class Scope(StrEnum):
     READ = "project:read"
     SESSIONS_MANAGE = "sessions:manage"
     RESEARCH_READ = "research:read"
+    JUDGMENT_APPEND = "judgment:append"
     POLICY = "policy:write"
     ADMIN = "project:admin"
 

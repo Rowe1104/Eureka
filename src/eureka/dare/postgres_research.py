@@ -433,10 +433,6 @@ def _record(
     for explanation in proposal.explanations:
         lead = uuid4()
         leads.append(lead)
-        db.execute(
-            "INSERT INTO proposed_lead VALUES (%s,%s,%s,1,%s,%s)",
-            (ctx.project, lead, proposal_id, explanation.statement, explanation.prediction),
-        )
         _event(
             db,
             caused,
@@ -446,6 +442,10 @@ def _record(
             version=1,
             policy=pack.policy_id,
             payload={"family": proposal_id, "revision": 1},
+        )
+        db.execute(
+            "INSERT INTO proposed_lead VALUES (%s,%s,%s,1,%s,%s)",
+            (ctx.project, lead, proposal_id, explanation.statement, explanation.prediction),
         )
     with db.cursor() as cur:
         cur.executemany(

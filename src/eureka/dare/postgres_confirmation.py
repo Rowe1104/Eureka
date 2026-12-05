@@ -481,6 +481,16 @@ class PostgresConfirmation(PostgresAuthority):
                 within_tolerance=abs(diff) <= tol if diff is not None else None,
             )
             key = uuid4()
+            event = _event(
+                db,
+                ctx,
+                event_type="Analysis.Recorded",
+                aggregate="analysis",
+                entity=key,
+                version=1,
+                policy=policy,
+                payload={"batch": batch, "snapshot": sid, "mode": mode, "prior": prior},
+            )
             db.execute(
                 """INSERT INTO confirmation_analysis(project_id,id,batch_id,snapshot_id,prior_id,mode,inputs,report,analyst)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -502,16 +512,6 @@ class PostgresConfirmation(PostgresAuthority):
                         "INSERT INTO confirmed_unit VALUES (%s,%s,%s,%s)",
                         [(ctx.project, u, key, s) for u, s in valid.items()],
                     )
-            event = _event(
-                db,
-                ctx,
-                event_type="Analysis.Recorded",
-                aggregate="analysis",
-                entity=key,
-                version=1,
-                policy=policy,
-                payload={"batch": batch, "snapshot": sid, "mode": mode, "prior": prior},
-            )
             return key, event
 
         return self._write(ctx, "analyze", "analyze_confirmation", [batch, prior, rules], apply)

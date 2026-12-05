@@ -46,6 +46,7 @@ class Enrollment:
     attestation: UUID
     conditions: dict[str, str]
     task_types: tuple[str, ...]
+    allowed_scopes: tuple[str, ...] = ("tasks:read", "tasks:work")
 
 
 @dataclass(frozen=True)
@@ -171,7 +172,7 @@ def bootstrap(db: Connection, member: Enrollment, ident: Identity, body: Fields)
     requested = caps(limits)
     end = datetime.fromisoformat(body["expires_at"])
     if not _clock(db) < end <= ident.expires or (
-        set(body["scopes"]) - {"tasks:read", "tasks:work"}
+        set(body["scopes"]) - set(member.allowed_scopes)
         or set(body["allowed_tools"]) - set(member.tools)
         or data["policy_ref"] != member.material_policy
         or data["destination_ref"] != member.destination
