@@ -86,6 +86,7 @@ def setup_case(
     database: str,
     *,
     limit: int = 3,
+    public_fields: dict[str, object] | None = None,
     public_object: Callable[[UUID, UUID], tuple[str, str, int]] | None = None,
 ) -> Case:
     project = create(database)
@@ -107,6 +108,13 @@ def setup_case(
             """INSERT INTO material_schema VALUES (%s,%s,'structured_observation','{"count":"integer"}')""",
             (ctx.project, policy),
         )
+        source_schema = policy
+        if public_fields is not None:
+            source_schema = uuid4()
+            db.execute(
+                "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+                (ctx.project, source_schema, Jsonb(public_fields)),
+            )
         for ref, vis in ((source, "public"), (hidden, "hidden"), (restricted, "restricted")):
             version, sha, size = (
                 public_object(ctx.project, ref)
@@ -116,7 +124,15 @@ def setup_case(
             db.execute(
                 """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,media_type,
                 visibility,schema_id) VALUES (%s,%s,%s,%s,%s,'application/json',%s,%s)""",
-                (ctx.project, ref, version, sha, size, vis, policy),
+                (
+                    ctx.project,
+                    ref,
+                    version,
+                    sha,
+                    size,
+                    vis,
+                    source_schema if vis == "public" else policy,
+                ),
             )
         db.execute(
             "INSERT INTO research_pack VALUES (%s,%s,%s,'protocol@1',%s,'observe','obs@1',90,%s,%s)",
