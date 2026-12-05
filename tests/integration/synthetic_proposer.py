@@ -9,7 +9,12 @@ class Observation:
     current: int
     previous_score: int
     current_score: int
-    comparable: bool
+    previous_config: str
+    current_config: str
+
+    @property
+    def comparable(self) -> bool:
+        return self.previous_config != "unknown" and self.current_config == self.previous_config
 
     def shared_difference(self) -> int | None:
         return self.current_score - self.previous_score if self.comparable else None

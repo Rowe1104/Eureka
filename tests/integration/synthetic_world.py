@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 
 from mypy_boto3_s3 import S3Client
 
-from eureka import paired_counter
 from eureka.material_buckets import HIDDEN, MATERIALS
 
 from .synthetic_proposer import Observation
@@ -27,6 +26,8 @@ class SealedWorld:
         params = {
             "family": family,
             "base": secrets.randbelow(64) + 16,
+            "holdout_base": secrets.randbelow(64) + 96,
+            "orientation": secrets.choice((-1, 1)),
             "residual": 3 + secrets.randbelow(6) if family in ("A", "C") else 0,
             "bias": 3 + secrets.randbelow(6) if family in ("B", "C") else 0,
             "noise": secrets.choice((-1, 0, 1)) if family == "D" else 0,
@@ -53,7 +54,14 @@ class SealedWorld:
             int(str(p[k])) for k in ("base", "residual", "bias", "noise")
         )
         current = base + residual + noise
-        observation = Observation(base, current, base, current + bias, bool(p["comparable"]))
+        observation = Observation(
+            base,
+            current,
+            base,
+            current + bias,
+            "input@1",
+            "input@1" if p["comparable"] else "unknown",
+        )
         raw = json.dumps(asdict(observation), sort_keys=True).encode()
         put = admin.put_object(
             Bucket=MATERIALS,
@@ -68,14 +76,27 @@ class SealedWorld:
         data = self._read(admin)
         return bytes.fromhex(str(data["key"])), UUID(str(data["unit"]))
 
-    def response(self, admin: S3Client, project: UUID, arm: str) -> int:
-        # The held-out world presents opposite stimuli in opposite orientations.
-        # The baseline controller reverses direction; the changed controller follows it.
-        key, unit = self.confirmation_inputs(admin)
-        stimulus = paired_counter.truth(key, project, unit)
-        changed = bool(self._read(admin)["residual"])
-        return stimulus if changed and arm == "candidate" else -stimulus
+    def blind_subject(self, admin: S3Client) -> "CounterSubject":
+        data = self._read(admin)
+        return CounterSubject(
+            int(str(data["holdout_base"])),
+            int(str(data["residual"])),
+            int(str(data["orientation"])),
+        )
 
     def reveal(self, admin: S3Client) -> tuple[str, bool]:
         p = self._read(admin)
         return str(p["family"]), bool(p["comparable"])
+
+
+@dataclass(frozen=True)
+class CounterSubject:
+    """Offline measured controller. Input and orientation are independent of the scoring key."""
+
+    stimulus: int
+    displacement: int
+    orientation: int
+
+    def action(self, arm: str) -> int:
+        reading = self.stimulus + (self.displacement if arm == "candidate" else 0)
+        return self.orientation if reading > self.stimulus + 1 else -self.orientation

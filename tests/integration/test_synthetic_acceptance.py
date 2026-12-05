@@ -5,7 +5,6 @@ import json
 import secrets
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -18,12 +17,22 @@ from psycopg.types.json import Jsonb
 
 from eureka import paired_counter
 from eureka.dare.domain.authority import CommandContext, Consent, Rejected, Scope
-from eureka.dare.domain.claims import ClaimRevisionSpec, ConflictSpec, LeadDisposition, Visibility
+from eureka.dare.domain.claims import (
+    AnalysisMode,
+    Assessment,
+    ClaimRevisionSpec,
+    ConflictSpec,
+    JudgmentDisposition,
+    JudgmentSpec,
+    LeadDisposition,
+    Visibility,
+)
 from eureka.dare.domain.execution import Attempt, Claim
 from eureka.dare.domain.materials import MaterialObject, Upload
 from eureka.dare.domain.research import Explanation, Proposal, ProposalReceipt, Step
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import _digest
+from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_confirmation import PostgresConfirmation
 from eureka.dare.postgres_decisions import PostgresDecisions
@@ -36,8 +45,10 @@ from .authority_support import actor, next_command
 from .execution_support import profile
 from .synthetic_proposer import Observation, findings, next_probe
 from .synthetic_world import SealedWorld
+from .test_budget import assert_balanced
 from .test_confirmation import archive
 from .test_decisions import discover, register_policy
+from .test_migration_heads import snapshot
 from .test_research import Case, setup_case, template
 
 EXPLANATIONS = (
@@ -61,7 +72,8 @@ def configure(db: Connection, case: Case, arc: dict[str, Any]) -> UUID:
                     current="integer",
                     previous_score="integer",
                     current_score="integer",
-                    comparable="boolean",
+                    previous_config=["input@1", "unknown"],
+                    current_config=["input@1", "unknown"],
                 )
             ),
         ),
@@ -190,6 +202,10 @@ class Cycle:
         cmd = replace(next_command(self.ctx, revision), causation_id=cause)
         event = self.research.record_proposal(cmd, self.case.goal.id, body)
         assert self.research.record_proposal(cmd, self.case.goal.id, body) == event
+        assert self.db.execute(
+            """SELECT e.causation_id FROM research_proposal p JOIN domain_event e ON e.id=p.received WHERE p.decided=%s""",
+            (event,),
+        ).fetchone() == (cause,)
         return self.research.proposal_receipt(self.ctx, event), event
 
     def start(self, expected_intent: UUID) -> Run:
@@ -203,8 +219,30 @@ class Cycle:
         return Run(ctx, claim, result.attempt)
 
     def observation(self, run: Run) -> Observation:
-        issued = self.execution.context(self.ctx, run.claim.workflow, run.claim.task, run.attempt)
+        budget = PostgresBudget(self.database)
+        effect = uuid4()
+        account = self.db.execute(
+            "SELECT id FROM budget_account WHERE kind='resource' AND unit_ref='action'"
+        ).fetchall()[0][0]
+        budget.hold_effect(
+            next_command(run.ctx, run.ctx.expected_version + 1), run.attempt.run, account, effect, 1
+        )
+        issued = self.execution.context(
+            next_command(run.ctx, run.ctx.expected_version + 1),
+            run.claim.workflow,
+            run.claim.task,
+            run.attempt,
+        )
         assert [v.ref for v in issued.items] == [self.case.source]
+        # The fixture's trusted meter witnesses one successful read of this exact issued manifest.
+        receipt = uuid4()
+        self.db.execute(
+            "INSERT INTO meter_evidence VALUES (%s,%s,%s,%s,%s,'executed',1,%s)",
+            (self.ctx.project, receipt, run.attempt.run, account, effect, issued.manifest_digest),
+        )
+        reconcile = next_command(self.ctx, 0)
+        settled = budget.reconcile(reconcile, receipt)
+        assert budget.reconcile(reconcile, receipt) == settled
         return Observation(**json.loads(issued.items[0].content))
 
     def commit(self, run: Run, count: int | None) -> tuple[UUID, UUID, int | None]:
@@ -232,6 +270,7 @@ class Cycle:
             )
             artifacts = (ticket,)
         submit = next_command(ctx, live.expected_version)
+        provenance: dict[str, object] = {"source": str(self.case.source)}
         args = (
             submit,
             claim.workflow,
@@ -240,7 +279,7 @@ class Cycle:
             artifacts,
             "observed" if artifacts else "inconclusive",
             "measurement",
-            {"source": str(self.case.source)},
+            provenance,
         )
         event = self.execution.submit_report(*args)
         assert self.execution.submit_report(*args) == event
@@ -256,17 +295,26 @@ class Cycle:
             reason="schema and issued source verified",
             artifacts=artifacts,
         )
-        if not artifacts:
+        [payload] = self.db.execute(
+            "SELECT payload_bytes FROM domain_event WHERE project_id=%s AND id=%s AND event_type='Task.Submitted'",
+            (ctx.project, event),
+        ).fetchall()[0]
+        submitted = json.loads(bytes(payload))
+        if not submitted["artifacts"]:
+            assert submitted["outcome"] == "inconclusive"
             return validated, self.case.source, None
+        assert submitted["outcome"] == "observed" and submitted["artifacts"] == [str(artifacts[0])]
         ticket = artifacts[0]
+        authorized = self.claims.get_record(ctx, ticket)
         row = self.db.execute(
             """SELECT object_version,sha256,byte_length,media_type,schema_id FROM artifact_version
-            WHERE id=%s AND run_id=%s""",
+            WHERE id=%s AND producer_run=%s""",
             (ticket, attempt.run),
         ).fetchall()[0]
         assert self.db.execute(
             "SELECT input_id FROM source_edge WHERE output_id=%s", (ticket,)
         ).fetchall() == [(self.case.source,)]
+        assert authorized.ref == ticket and authorized.sha256 == row[1]
         observed: int = json.loads(self.store.read(ctx.project, MaterialObject(ticket, *row)))[
             "count"
         ]
@@ -310,6 +358,7 @@ def confirmation(
     key, unit = world.confirmation_inputs(admin)
     with pytest.raises(Rejected, match="fixed_sample_pending"):
         host.score(roles["score"], batch, truth_key=key)
+    controller = world.blind_subject(admin)
     for index in range(2):
         opened = sessions.create_session(
             next_command(ctx, run.ctx.expected_version + 1 + index),
@@ -321,7 +370,7 @@ def confirmation(
         arm = sessions.assigned_arm(ctx, opened.session_id, opened.token)
         assert arm == ("control", "candidate")[index]
         cmd = next_command(ctx, 0)
-        action = {"delta": world.response(admin, ctx.project, arm)}
+        action: dict[str, object] = {"delta": controller.action(arm)}
         first = sessions.step(cmd, opened.session_id, opened.token, 1, action)
         assert sessions.step(cmd, opened.session_id, opened.token, 1, action) == first
         sessions.close(next_command(ctx, 0), opened.session_id, "complete")
@@ -334,7 +383,7 @@ def confirmation(
     assert {r["unit"] for r in record["inputs"]} == {str(unit)}
     assert report["received"] == report["planned"] == 2
     assert report["new_units"] == report["effective_units"] == 1
-    assert report["verdict"] == "insufficient" and report["effect"] == 1
+    assert report["verdict"] == "insufficient" and abs(report["effect"]) == 1
     assert report["cost"]["action"]["settled"] == 2
     replica = host.analyze(next_command(roles["analyze"], 0), batch, prior=original)
     assert host.analysis_record(roles["analyze"], replica)["report"]["new_units"] == 0
@@ -344,7 +393,7 @@ def confirmation(
     # Session creation moved the task from CLAIMED to RUNNING.
     run.ctx = replace(run.ctx, expected_version=run.ctx.expected_version + 1)
     validated, _, _ = cycle.commit(run, 2)
-    return original, validated, report
+    return original, validated, {**report, "snapshot": sid}
 
 
 def assert_replay(cycle: Cycle) -> list[tuple[Any, ...]]:
@@ -355,6 +404,19 @@ def assert_replay(cycle: Cycle) -> list[tuple[Any, ...]]:
             "SELECT kind,unit_ref,limit_units,spent,held,unknown_held FROM budget_account ORDER BY kind,unit_ref"
         ).fetchall()
 
+    tables = (
+        "task",
+        "research_permit",
+        "run",
+        "claim_revision",
+        "source_edge",
+        "confirmed_unit",
+        "budget_ledger",
+        "domain_event",
+        "outbox",
+    )
+    before_state = snapshot(db, tables)
+    assert_balanced(db)
     before = accounts()
     assert all(
         0 <= unknown <= held and 0 <= spent <= spent + held <= limit
@@ -367,6 +429,7 @@ def assert_replay(cycle: Cycle) -> list[tuple[Any, ...]]:
         "SELECT id,result FROM decision_round ORDER BY version"
     ).fetchall():
         assert PostgresDecisions(cycle.database).replay(cycle.ctx, ref) == result
+    assert snapshot(db, tables) == before_state
     assert accounts() == before
     return before
 
@@ -409,7 +472,10 @@ def test_blind_cycle(
         if outage:
             db.execute("UPDATE executor_profile SET online=false")
             cycle.decisions.decide(next_command(ctx, 0))
-            assert not cycle.execution.list_tasks(ctx)
+            assert not any(o.resources.claimable for o in cycle.execution.list_tasks(ctx))
+            assert db.execute(
+                "SELECT count(*) FROM research_permit WHERE state='ISSUED'"
+            ).fetchone() == (0,)
             assert db.execute(
                 "SELECT (SELECT count(*) FROM run),(SELECT count(*) FROM reservation)"
             ).fetchone() == (0, 0)
@@ -417,10 +483,13 @@ def test_blind_cycle(
         run = cycle.start(baseline)
         measurement = cycle.observation(run)
         event, first, shared = cycle.commit(run, measurement.shared_difference())
-        started = monotonic()
         operation = next_probe(shared)
         rec, _ = cycle.propose(operation, event, competing=operation == "rescore")
-        latency = monotonic() - started
+        latency = db.execute(
+            """SELECT extract(epoch FROM (p.occurred_at-t.occurred_at)) FROM research_proposal r JOIN domain_event p ON p.id=r.decided JOIN domain_event t ON t.id=%s WHERE r.id=%s""",
+            (event, rec.proposal),
+        ).fetchall()[0][0]
+        assert latency >= 0
         residual = bias = False
         report: dict[str, Any] = {}
         if operation == "rescore":
@@ -438,7 +507,7 @@ def test_blind_cycle(
                 prior = cycle.claims.claim_history(ctx, lead).revisions[0]
                 is_response = prior.statement == EXPLANATIONS[0].statement
                 keep = residual if is_response else bias
-                conflicts = ()
+                conflicts: tuple[UUID, ...] = ()
                 if not keep or (is_response and bias):
                     conflict, _ = cycle.claims.record_conflict(
                         next_command(ctx, 0),
@@ -464,7 +533,7 @@ def test_blind_cycle(
                     (case.source, first, second),
                     () if keep else ("fresh contrary evidence",),
                     conflicts,
-                    analysis,
+                    analysis if is_response else None,
                     visibility=Visibility.RESTRICTED,
                 )
                 revision_cmd = replace(next_command(ctx, 1), causation_id=event)
@@ -481,6 +550,38 @@ def test_blind_cycle(
                 )
                 assert history.revisions[-1].counter_evidence_refs == conflicts
                 event = revision_event
+                if is_response and analysis is not None:
+                    spec = JudgmentSpec(
+                        lead,
+                        analysis,
+                        report["snapshot"],
+                        arc["plan"]["effect_rule_ref"],
+                        (case.source, first, second),
+                        0,
+                        Assessment.INCONCLUSIVE,
+                        JudgmentDisposition.CONTINUE,
+                        AnalysisMode.PREREGISTERED,
+                        "Frozen interval spans the effect threshold",
+                        "Shared grading effect",
+                        "Measure another independent pair",
+                        "paired counter only",
+                        report["new_units"],
+                        arc["plan"]["unit_rule_ref"],
+                        report["cost"]["action"]["settled"],
+                        (),
+                        visibility=Visibility.RESTRICTED,
+                    )
+                    with pytest.raises(Rejected, match="independence_unmet"):
+                        cycle.claims.append_judgment(
+                            next_command(ctx, 0), replace(spec, assessment=Assessment.SUPPORTS)
+                        )
+                    judgment_cmd = replace(next_command(ctx, 0), causation_id=event)
+                    judged = cycle.claims.append_judgment(judgment_cmd, spec)
+                    assert cycle.claims.append_judgment(judgment_cmd, spec) == judged
+                    event = db.execute(
+                        "SELECT id FROM domain_event WHERE event_type='Judgment.Appended' AND correlation_id=%s",
+                        (judgment_cmd.correlation_id,),
+                    ).fetchall()[0][0]
             follow, _ = cycle.propose("replicate" if residual else "audit_grader", event)
             cycle.decisions.decide(next_command(ctx, 0))
             _, claim = discover(cycle.execution, ctx)
@@ -497,7 +598,10 @@ def test_blind_cycle(
             else:
                 assert shared is None and rec.steps[0][2] == "missing_method"
             cycle.decisions.decide(next_command(ctx, 0))
-            assert not cycle.execution.list_tasks(ctx)
+            assert not any(o.resources.claimable for o in cycle.execution.list_tasks(ctx))
+            assert db.execute(
+                "SELECT count(*) FROM research_permit WHERE state='ISSUED'"
+            ).fetchone() == (0,)
         actual_family, comparable = world.reveal(admin)
         assert comparable == (shared is not None)
         assert (residual, bias) == (actual_family in ("A", "C"), actual_family in ("B", "C"))
@@ -505,7 +609,15 @@ def test_blind_cycle(
         assert db.execute(
             "SELECT count(*) FROM evidence_judgment WHERE assessment='supports'"
         ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM evidence_judgment WHERE assessment='inconclusive'"
+        ).fetchone() == (int(residual),)
         ledger = assert_replay(cycle)
+        spent = {unit: amount for kind, unit, _, amount, _, _ in ledger if kind == "resource"}
+        assert spent == {
+            "action": 1 + int(operation == "rescore") + 2 * int(residual),
+            "world_tick": 2 * int(residual),
+        }
         with capsys.disabled():
             print(
                 "DEV-017 "
@@ -514,13 +626,18 @@ def test_blind_cycle(
                         family=actual_family,
                         outage=outage,
                         commitment=world.digest,
+                        sealed_ref=world.ref,
+                        sealed_version=world.version,
+                        project=str(ctx.project),
+                        proposal=str(rec.proposal),
+                        snapshot=str(report["snapshot"]) if report else None,
                         operation=operation,
                         comparable=comparable,
                         residual=residual,
                         bias=bias,
                         confirmation_units=report.get("new_units", 0),
                         interval=report.get("interval"),
-                        discovery_seconds=round(latency, 4),
+                        discovery_seconds=round(float(latency), 4),
                         ledger=ledger,
                         manual_interventions=0,
                     )
