@@ -368,6 +368,16 @@ def _record(
     steps = proposal.ordered_steps(baseline=trigger is not None)
     body = asdict(proposal)
     signature = _digest([ctx.expected_version, body, sources, trigger, run])
+    snapshots = [s.snapshot for s in steps if s.phase == "formal" and s.snapshot]
+    if snapshots:
+        batches = db.execute(
+            """SELECT snapshot_id,id FROM confirmation_batch
+            WHERE project_id=%s AND snapshot_id=ANY(%s) ORDER BY snapshot_id""",
+            (ctx.project, snapshots),
+        ).fetchall()
+        if batches:
+            # Allocation is a new compilation input. Old proposals and command replays keep their receipt.
+            signature = _digest([signature, batches])
     previous = db.execute(
         """SELECT decided FROM research_proposal WHERE
         (project_id,goal_id,actor_id,grant_id,consent_version,signature)=(%s,%s,%s,%s,%s,%s)""",

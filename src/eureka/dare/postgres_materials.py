@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from psycopg import Connection
 
+from eureka.dare.confirmation_store import task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt, Claim
 from eureka.dare.domain.materials import (
@@ -126,14 +127,16 @@ def live_attempt(
     head = _lock_head(db, ctx.project, workflow)
     if head is None or head.state != WorkflowState.ACTIVE:
         raise Rejected("workflow_inactive")
-    state, version, generation, task_policy = _one(
+    state, version, generation, task_policy, formal = _one(
         db.execute(
-            """SELECT state,row_version,generation,policy_id FROM task
+            """SELECT state,row_version,generation,policy_id,formal FROM task
            WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE""",
             (ctx.project, workflow, task),
         )
     )
     _authorize(db, ctx, grant, "tasks:work")
+    if formal:
+        task_batch(db, ctx.project, task, policy, allow_scored=True)
     if (
         state not in (TaskState.LEASED, TaskState.RUNNING)
         or generation != attempt.generation

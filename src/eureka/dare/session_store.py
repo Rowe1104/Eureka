@@ -218,6 +218,11 @@ def close_session(
     ):
         raise Rejected("pending_action")
     event = session_state(db, ctx, policy, s, target, reason, s.suspension)
+    db.execute(
+        """INSERT INTO sample_terminal SELECT project_id,session_id,%s,%s FROM sample_session
+                WHERE project_id=%s AND session_id=%s""",
+        (normal, reason, ctx.project, s.id),
+    )
     row = db.execute(
         """SELECT id FROM experiment_action WHERE project_id=%s AND session_id=%s
                    AND state='INTENT'""",
