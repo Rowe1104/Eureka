@@ -22,6 +22,7 @@ from eureka.dare.arp import Call, OfflineARP
 from eureka.dare.arp_access import Fields
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.materials import MAX_OBJECT_BYTES
+from eureka.research_reads import READ_OPERATIONS, ResearchReads
 
 OPERATIONS = {
     "getJoinGuide",
@@ -179,12 +180,15 @@ def create_offline_apps(
     *,
     sessions: OfflineSessions | None = None,
     evidence: OfflineEvidence | None = None,
+    reads: ResearchReads | None = None,
 ) -> tuple[FastAPI, FastAPI]:
     """Explicit composition. The normal service and the object origin have separate routes."""
     if sessions is not None and sessions.project != host.member.owner.project:
         raise ValueError("Session host and ARP project must agree")
     if evidence is not None and evidence.project != host.member.owner.project:
         raise ValueError("Evidence host and ARP project must agree")
+    if reads is not None and reads.project != host.member.owner.project:
+        raise ValueError("Read host and ARP project must agree")
     if origin == objects_origin or any(
         urlsplit(x).scheme != "https"
         or not urlsplit(x).hostname
@@ -312,6 +316,8 @@ def create_offline_apps(
                     result = await run_in_threadpool(sessions.dispatch, call)
                 elif evidence is not None and op in EVIDENCE_OPERATIONS:
                     result = await run_in_threadpool(evidence.dispatch, call)
+                elif reads is not None and op in READ_OPERATIONS:
+                    result = await run_in_threadpool(reads.dispatch, call)
                 else:
                     result = await run_in_threadpool(host.dispatch, call, objects_origin)
                 return JSONResponse(
@@ -330,6 +336,7 @@ def create_offline_apps(
                 operation["operationId"] in OPERATIONS
                 or (sessions is not None and operation["operationId"] in SESSION_OPERATIONS)
                 or (evidence is not None and operation["operationId"] in EVIDENCE_OPERATIONS)
+                or (reads is not None and operation["operationId"] in READ_OPERATIONS)
             ):
                 api.add_api_route(
                     path,

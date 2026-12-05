@@ -395,8 +395,18 @@ class PostgresAuthority:
 
     @contextmanager
     def _transaction(self, project: UUID, actor: UUID | None) -> Iterator[Connection]:
+        with self._database_transaction(project, actor) as db:
+            yield db
+
+    @contextmanager
+    def _database_transaction(
+        self, project: UUID, actor: UUID | None, *, consistent_snapshot: bool = False
+    ) -> Iterator[Connection]:
         with psycopg.connect(self._conninfo, connect_timeout=5) as db:
-            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if consistent_snapshot:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            else:
+                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             db.execute("SET LOCAL search_path TO pg_catalog, public")
             db.execute("SET LOCAL TIME ZONE 'UTC'")
             db.execute("SET LOCAL lock_timeout TO '5s'")
