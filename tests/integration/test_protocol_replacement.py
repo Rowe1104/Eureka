@@ -164,7 +164,7 @@ def test_replace_protocol(
         run.ctx = replace(run.ctx, expected_version=run.ctx.expected_version + 1)
         cause, artifact, _ = cycle.commit(run, 2)
         host.score(next_command(roles["score"], 0), batch, truth_key=key)
-        original = protocol.analyze(next_command(roles["analyze"], 0), batch, sid)
+        original = protocol.analyze(next_command(roles["analyze"], 0), batch)
         frozen = host.analysis_record(roles["analyze"], original)
         report = frozen["report"]
         assert report["planned"] == 4 and report["received"] == 2
@@ -246,13 +246,12 @@ def test_replace_protocol(
                 other.analyze(
                     next_command(roles["analyze"], 0),
                     batch,
-                    rejected_sid,
                     prior=original,
                     rules=rejected_sid,
                 )
             assert db.execute("SELECT count(*) FROM confirmation_analysis").fetchone() == (1,)
         revised = other.analyze(
-            next_command(roles["analyze"], 0), batch, other_sid, prior=original, rules=other_sid
+            next_command(roles["analyze"], 0), batch, prior=original, rules=other_sid
         )
         later = host.analysis_record(roles["analyze"], revised)
         assert (
@@ -282,9 +281,7 @@ def test_replace_protocol(
             ),
         )
         for previous, expected in ((original, frozen), (revised, later)):
-            replica = other.analyze(
-                next_command(roles["analyze"], 0), batch, expected["snapshot"], prior=previous
-            )
+            replica = other.analyze(next_command(roles["analyze"], 0), batch, prior=previous)
             replay = host.analysis_record(roles["analyze"], replica)
             assert replay["snapshot"] == expected["snapshot"] and replay["mode"] == "recompute"
             assert replay["report"]["evp_output"] == expected["report"]["evp_output"]
