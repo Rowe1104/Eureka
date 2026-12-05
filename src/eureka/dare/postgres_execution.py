@@ -8,9 +8,9 @@ from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
+from eureka.dare.domain.materials import MEDIA_TYPE
 from eureka.dare.domain.workflow import TaskState, WorkflowState, task_transition
 from eureka.dare.postgres import (
-    PostgresAuthority,
     _audit,
     _authorize,
     _clock,
@@ -20,12 +20,18 @@ from eureka.dare.postgres import (
     _request,
     _retry_contention,
 )
-from eureka.dare.postgres_budget import reserve_claim
+from eureka.dare.postgres_budget import close_reservations, reserve_claim
+from eureka.dare.postgres_materials import (
+    PostgresMaterials,
+    current_manifest,
+    issue_context,
+    live_attempt,
+)
 from eureka.dare.postgres_workflow import _dependency_reason, _lock_head
 
 
 def _admit_attempt(db: Connection, ctx: CommandContext, claim: Claim, attempt: Attempt) -> datetime:
-    """DEV-009/010 must authorize materials and match in this transaction.
+    """DEV-010 must match capabilities in this transaction.
 
     Return the trusted lease deadline only after all facts are established. DEV-013
     also revalidates the decision watermark and advances the cursor in this transaction.
@@ -46,7 +52,7 @@ def _receipt(db: Connection, ctx: CommandContext, event: UUID, request: str) -> 
     return ClaimReceipt(event, Attempt(lease, run, generation), expires)
 
 
-class PostgresExecution(PostgresAuthority):
+class PostgresExecution(PostgresMaterials):
     @_retry_contention
     def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt:
         request = _request(ctx, "claim", asdict(claim))
@@ -133,6 +139,7 @@ class PostgresExecution(PostgresAuthority):
                    VALUES (%s,%s,%s,%s,%s,%s,'allocated')""",
                 (*key, attempt.run, attempt.generation, attempt.lease, claim.permit),
             )
+            issue_context(db, ctx, claim, attempt)
             reserve_claim(db, ctx, claim, cost_cap, attempt.run)
             _authorize(db, ctx, grant, "tasks:work")
             if min(permit_expires, expires) <= _clock(db):
@@ -194,48 +201,89 @@ class PostgresExecution(PostgresAuthority):
         task: UUID,
         attempt: Attempt,
         artifact_version: UUID,
-    ) -> None:
-        """Fence before any authoritative material write. DEV-009/010 will verify exact artifacts."""
+    ) -> UUID:
+        request = _request(ctx, "submit", [workflow, task, asdict(attempt), artifact_version])
         with self._authorized(ctx, Scope.READ) as (db, project, grant):
-            head = _lock_head(db, ctx.project, workflow)
-            if head is None or head.state != WorkflowState.ACTIVE:
-                raise Rejected("workflow_inactive")
-            state, version, generation, policy = _one(
-                db.execute(
-                    """SELECT state,row_version,generation,policy_id FROM task
-                   WHERE project_id=%s AND workflow_id=%s AND id=%s FOR UPDATE""",
-                    (ctx.project, workflow, task),
-                )
+            if original := _replay(db, ctx, request, grant):
+                return original
+            live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
+            store = self._storage()
+            expected = self._ticket(db, ctx, task, attempt, artifact_version)
+        digest, size, material, ticket_deadline = expected
+        version = store.promote(ctx.project, artifact_version, digest, size, material.fields)
+        with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
+            if original := _replay(db, ctx, request, grant):
+                return original
+            live = live_attempt(db, ctx, project.policy_id, grant, workflow, task, attempt)
+            if expected != self._ticket(db, ctx, task, attempt, artifact_version):
+                raise Rejected("material_scope")
+            current_manifest(db, ctx, task, attempt)
+            rule = task_transition(
+                live.state, "submit", {"live_lease", "artifact_verified", "receipt_unique"}
             )
-            _authorize(db, ctx, grant, "tasks:work")
-            if (
-                state not in (TaskState.LEASED, TaskState.RUNNING)
-                or generation != attempt.generation
-                or policy != project.policy_id
-            ):
-                raise Rejected("stale_attempt")
-            active = db.execute(
-                """SELECT FROM lease l JOIN run r ON (r.project_id,r.lease_id)=(l.project_id,l.id)
-                   WHERE l.project_id=%s AND l.task_id=%s AND l.id=%s AND r.id=%s AND l.generation=%s
-                     AND l.grant_id=%s AND l.actor_id=%s AND l.consent_version=%s
-                     AND l.global_generation=%s AND l.project_generation=%s
-                     AND l.closed_at IS NULL AND l.expires_at > clock_timestamp()
-                     AND r.state IN ('allocated','running')""",
+            db.execute(
+                """INSERT INTO artifact_version VALUES (%s,%s,%s,%s,%s,%s,'restricted',%s,%s)""",
                 (
                     ctx.project,
-                    task,
-                    attempt.lease,
+                    artifact_version,
+                    version,
+                    digest,
+                    size,
+                    MEDIA_TYPE,
+                    material.schema,
                     attempt.run,
-                    generation,
-                    ctx.grant,
-                    ctx.actor,
-                    ctx.consent_version,
-                    ctx.global_generation,
-                    ctx.project_generation,
                 ),
-            ).fetchone()
-            if active is None:
-                raise Rejected("stale_attempt")
-            if version != ctx.expected_version:
-                raise Rejected("version_conflict")
-            raise Rejected("submission_prerequisites_unavailable")
+            )
+            db.execute(
+                """UPDATE lease SET closed_at=clock_timestamp(),close_reason='completed'
+                WHERE project_id=%s AND id=%s""",
+                (ctx.project, attempt.lease),
+            )
+            db.execute(
+                "UPDATE run SET state='closed' WHERE project_id=%s AND id=%s",
+                (ctx.project, attempt.run),
+            )
+            close_reservations(db, ctx, attempt.run, live.policy)
+            db.execute(
+                "UPDATE task SET state=%s,row_version=row_version+1 WHERE project_id=%s AND id=%s",
+                (rule.target, ctx.project, task),
+            )
+            payload = {
+                "task": task,
+                "run": attempt.run,
+                "artifact": artifact_version,
+                "sha256": digest,
+            }
+            source = _event(
+                db,
+                ctx,
+                event_type="Artifact.Submitted",
+                aggregate="artifact",
+                entity=artifact_version,
+                version=1,
+                policy=live.policy,
+                payload=payload,
+            )
+            db.execute(
+                """INSERT INTO source_edge SELECT project_id,%s,artifact_id,%s FROM context_item
+                WHERE project_id=%s AND run_id=%s""",
+                (artifact_version, source, ctx.project, attempt.run),
+            )
+            event = _event(
+                db,
+                ctx,
+                event_type=rule.event,
+                aggregate="task",
+                entity=task,
+                version=live.version + 1,
+                policy=live.policy,
+                payload=payload,
+            )
+            db.execute(
+                "INSERT INTO receipt VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (ctx.project, ctx.actor, ctx.command_id, request, attempt.run, event, live.expires),
+            )
+            _audit(db, ctx, "submit", request, "artifact_submitted", event)
+            if min(live.expires, ticket_deadline) <= _clock(db):
+                raise Rejected("deadline_elapsed")
+            return event

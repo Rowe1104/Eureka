@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -20,6 +21,7 @@ from eureka.dare.domain.authority import (
     Denial,
     DenyFact,
     Manifest,
+    MaterialConsent,
     Rejected,
     Scope,
     VerifiedReceipt,
@@ -335,6 +337,52 @@ def _insert_grant(db: Connection, ctx: CommandContext, consent: Consent) -> None
     )
 
 
+def _insert_material_consent(
+    db: Connection, project: UUID, consent: Consent, material: MaterialConsent
+) -> None:
+    kinds = set(material.allowed_kinds)
+    if (
+        not all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}", ref)
+            for ref in (material.policy_ref, material.destination_ref)
+        )
+        or material.input_mode not in ("public_inputs", "selected_inputs", "task_workspace")
+        or not kinds <= {"structured_observation", "task_artifact", "diagnostic_log"}
+        or len(kinds) != len(material.allowed_kinds)
+        or not 0 <= material.max_upload_bytes <= 2**63 - 1
+        or (
+            material.input_mode == "public_inputs"
+            and (kinds - {"structured_observation"} or material.selected)
+        )
+    ):
+        raise Rejected("invalid_material_consent")
+    refs = db.execute(
+        "SELECT id FROM artifact_version WHERE project_id=%s AND id=ANY(%s) AND visibility<>'hidden'",
+        (project, list(material.selected)),
+    ).fetchall()
+    if len(refs) != len(material.selected):
+        raise Rejected("material_scope")
+    db.execute(
+        """INSERT INTO grant_material(project_id,grant_id,consent_version,policy_ref,destination_ref,
+        input_mode,allowed_kinds,max_upload_bytes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (
+            project,
+            consent.id,
+            consent.version,
+            material.policy_ref,
+            material.destination_ref,
+            material.input_mode,
+            list(material.allowed_kinds),
+            material.max_upload_bytes,
+        ),
+    )
+    with db.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO grant_input VALUES (%s,%s,%s,%s)",
+            [(project, consent.id, consent.version, ref) for (ref,) in refs],
+        )
+
+
 class PostgresAuthority:
     def __init__(self, conninfo: str) -> None:
         self._conninfo = conninfo
@@ -431,8 +479,13 @@ class PostgresAuthority:
             return event
 
     @_retry_contention
-    def issue_grant(self, ctx: CommandContext, consent: Consent) -> UUID:
-        request = _request(ctx, "issue_grant", asdict(consent))
+    def issue_grant(
+        self, ctx: CommandContext, consent: Consent, *, materials: MaterialConsent | None = None
+    ) -> UUID:
+        data = asdict(consent)
+        if materials is not None:
+            data["materials"] = asdict(materials)
+        request = _request(ctx, "issue_grant", data)
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
             if event := _replay(db, ctx, request, grant):
                 return event
@@ -445,6 +498,8 @@ class PostgresAuthority:
             ):
                 raise Rejected("grant_scope_exceeded")
             _insert_grant(db, ctx, consent)
+            if materials is not None:
+                _insert_material_consent(db, ctx.project, consent, materials)
             event = _event(
                 db,
                 ctx,

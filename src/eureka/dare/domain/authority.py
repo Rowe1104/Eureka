@@ -44,6 +44,16 @@ class Manifest:
 
 
 @dataclass(frozen=True)
+class MaterialConsent:
+    policy_ref: str
+    destination_ref: str
+    input_mode: str
+    allowed_kinds: tuple[str, ...]
+    max_upload_bytes: int
+    selected: tuple[UUID, ...] = ()
+
+
+@dataclass(frozen=True)
 class Consent:
     id: UUID
     actor: UUID

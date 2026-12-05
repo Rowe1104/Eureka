@@ -48,6 +48,23 @@ def prepare_cap(db: Connection, project: UUID, claim: Claim, actor: UUID) -> UUI
 def issue(db: Connection, ctx: CommandContext, claim: Claim, version: int) -> None:
     project = ctx.project
     cap = prepare_cap(db, project, claim, ctx.actor)
+    # The frozen package/schema and the grant's signed material consent are
+    # trusted fixture inputs until their owning producer commands are wired.
+    db.execute(
+        """INSERT INTO material_schema VALUES (%s,%s,'structured_observation','{"count":"integer"}')
+           ON CONFLICT DO NOTHING""",
+        (project, claim.policy),
+    )
+    db.execute(
+        """INSERT INTO task_material VALUES (%s,%s,'material@1','store@1','public_inputs',%s)
+           ON CONFLICT DO NOTHING""",
+        (project, claim.task, claim.policy),
+    )
+    db.execute(
+        """INSERT INTO grant_material VALUES (%s,%s,%s,'material@1','store@1','public_inputs',
+           ARRAY['structured_observation'],8192) ON CONFLICT DO NOTHING""",
+        (project, ctx.grant, ctx.consent_version),
+    )
     db.execute(
         """INSERT INTO research_permit(project_id,id,task_id,decision_ref,intent_ref,cost_cap_ref,
             global_generation,project_generation,policy_id,task_version,version,expires_at,state)

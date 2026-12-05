@@ -5,6 +5,7 @@ description = "Eureka research platform"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic==1.20.1",
+    "boto3==1.44.18",
     "fastapi==0.165.1",
     "psycopg[binary]==3.3.9",
     "sqlalchemy==2.1.9",
@@ -13,7 +14,7 @@ dependencies = [
 
 [dependency-groups]
 dev = ["httpx==0.29.0", "mypy==2.4.1", "pytest==9.2.0", "ruff==0.17.6"]
-integration = ["boto3==1.44.18", "boto3-stubs[s3]==1.44.18"]
+integration = ["boto3-stubs[s3]==1.44.18"]
 contracts = ["PyYAML==6.0.2", "jsonschema==4.23.0", "openapi-spec-validator==0.7.2"]
 
 [build-system]

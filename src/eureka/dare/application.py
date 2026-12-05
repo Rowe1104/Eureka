@@ -9,10 +9,12 @@ from eureka.dare.domain.authority import (
     Denial,
     DenyFact,
     Manifest,
+    MaterialConsent,
     Rejected,
     VerifiedReceipt,
 )
 from eureka.dare.domain.execution import Attempt, Claim, ClaimReceipt
+from eureka.dare.domain.materials import IssuedContext, Upload
 from eureka.dare.domain.workflow import Revision, WorkflowState
 
 
@@ -26,6 +28,21 @@ class BudgetTransactions(Protocol):
 
 class ExecutionTransactions(Protocol):
     def claim(self, ctx: CommandContext, claim: Claim) -> ClaimReceipt: ...
+    def context(
+        self, ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt
+    ) -> IssuedContext: ...
+    def init_upload(
+        self, ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt, spec: Upload
+    ) -> UUID: ...
+    def upload(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        ticket: UUID,
+        data: bytes,
+    ) -> None: ...
     def submit(
         self,
         ctx: CommandContext,
@@ -33,7 +50,7 @@ class ExecutionTransactions(Protocol):
         task: UUID,
         attempt: Attempt,
         artifact_version: UUID,
-    ) -> None: ...
+    ) -> UUID: ...
 
 
 class WorkflowTransactions(Protocol):
@@ -47,7 +64,9 @@ class AuthorityTransactions(Protocol):
     """Each method returns only after committing a single bounded database transaction."""
 
     def create_project(self, ctx: CommandContext, manifest: Manifest, owner: Consent) -> UUID: ...
-    def issue_grant(self, ctx: CommandContext, consent: Consent) -> UUID: ...
+    def issue_grant(
+        self, ctx: CommandContext, consent: Consent, *, materials: MaterialConsent | None = None
+    ) -> UUID: ...
     def update_policy(self, ctx: CommandContext, manifest: Manifest) -> UUID: ...
     def current_policy(self, ctx: CommandContext) -> UUID: ...
     def resume_project(self, ctx: CommandContext) -> UUID: ...
