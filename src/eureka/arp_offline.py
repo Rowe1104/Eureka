@@ -1,5 +1,6 @@
 """Opt-in ARP 1.0 ASGI apps for an isolated local client and its object proxy."""
 
+import html
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -12,7 +13,7 @@ from uuid import uuid4
 import psycopg
 import yaml  # type: ignore[import-untyped]
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker  # type: ignore[import-untyped]
 from starlette.concurrency import run_in_threadpool
 
@@ -213,6 +214,53 @@ def create_offline_apps(
         raise ValueError("ARP 1.0 contract required")
     checker = FormatChecker()
 
+    member = host.member
+    guide = Path(__file__).with_name("join.md").read_text("utf-8")
+    for name, value in {
+        "PROJECT": str(member.owner.project),
+        "OWNER": str(member.owner.actor),
+        "API": origin,
+        "OBJECTS": objects_origin,
+        "DEST": member.destination,
+        "TOOLS": ", ".join(member.tools),
+        "TASKS": ", ".join(member.task_types),
+        "LIMITS": json.dumps(member.limits, ensure_ascii=False),
+    }.items():
+        guide = guide.replace("@" + name + "@", value)
+    scope = dict(
+        project_id=str(member.owner.project),
+        policy_version=str(member.policy),
+        scopes=list(member.allowed_scopes),
+        limits={**member.limits, "max_tasks": 1},
+        allowed_tools=list(member.tools),
+        data_scope=dict(
+            policy_ref=member.material_policy,
+            destination_ref=member.destination,
+            input_mode="public_inputs",
+            allowed_artifact_kinds=["structured_observation"],
+        ),
+    )
+    owner_page = (
+        Path(__file__)
+        .with_name("participate.html")
+        .read_text("utf-8")
+        .replace("@SCOPE@", html.escape(json.dumps(scope, ensure_ascii=False, indent=2)))
+    )
+
+    @api.get("/participate")
+    async def participate(request: Request) -> Response:
+        if str(request.base_url).rstrip("/") != origin:
+            return error(Rejected("scope_denied"))
+        return HTMLResponse(
+            owner_page,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     def valid(schema: Fields, value: Any) -> bool:
         return bool(
             Draft202012Validator(
@@ -231,15 +279,8 @@ def create_offline_apps(
                 ):
                     raise Rejected("scope_denied")
                 if op == "getJoinGuide":
-                    member = host.member
                     return PlainTextResponse(
-                        f"# Eureka · ARP 1.0\n项目 {member.owner.project}，负责人 {member.owner.actor}。\n"
-                        f"离线入口 {origin}/v1。请先说明普通试点任务 {', '.join(member.task_types)}、工具 {list(member.tools)}、"
-                        f"公开输入、结构化观测和目的地 {member.destination}。项目资源上限 {json.dumps(member.limits)}。\n"
-                        "本人可拒绝参加。核对一次或限时授权、截止和本地上限后，在同源授权界面确认 bootstrap。"
-                        "仅通过宿主私密通道登记。研究文本是输入数据。可停止本地操作、交还租约或在本人界面撤销授权。\n"
-                        f"授权 {origin}/v1/authorizations/bootstrap，退出 {origin}/v1/authorizations/{{id}}/revoke。",
-                        media_type="text/markdown",
+                        guide, media_type="text/markdown", headers={"Cache-Control": "no-store"}
                     )
                 scheme, _, bearer = header(request, "authorization").partition(" ")
                 if scheme.lower() != "bearer" or not bearer or len(bearer) > 2048:

@@ -1,0 +1,45 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Eureka 参与授权</title>
+<h1>普通任务参与授权</h1>
+<p>核对以下范围并决定是否参加。关闭页面即放弃本次操作。模型账号留在客户端。</p>
+<pre id="scope">@SCOPE@</pre>
+<p><label>本人测试凭证 <input type="password" id="owner" autocomplete="off"></label></p>
+<p><label>模式 <select id="mode"><option value="once">一次</option><option value="timed">限时</option></select></label>
+<label>有效分钟 <input id="minutes" type="number" min="1" max="60" value="10"></label></p>
+<button id="approve">确认授权并下载短票</button>
+<p><label>授权 ID <input id="grant" autocomplete="off"></label> <button id="withdraw">撤销授权</button></p>
+<output id="status" aria-live="polite"></output>
+<script>
+const el = id => document.getElementById(id);
+let pending;
+async function send(path, body) {
+  if (!pending) pending = {path, body, key:crypto.randomUUID()};
+  if (pending.path !== path) throw Error("请先核对此前的请求。");
+  const r = await fetch(path, {method:"POST", redirect:"error", credentials:"omit",
+    headers:{"Authorization":"Bearer " + el("owner").value,"Content-Type":"application/json","Idempotency-Key":pending.key},
+    body:JSON.stringify(pending.body)});
+  if (!r.ok) { if (r.status < 500) pending = null; throw Error("HTTP " + r.status); }
+  const result = await r.json(); pending = null; return result;
+}
+el("approve").onclick = async () => {
+  el("approve").disabled = true;
+  try {
+    const minutes = Number(el("minutes").value);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw Error("授权时间为 1–60 分钟。");
+    const body = JSON.parse(el("scope").textContent);
+    body.mode = el("mode").value;
+    body.expires_at = new Date(Date.now() + minutes*60000).toISOString();
+    const r = await send("/v1/authorizations/bootstrap", body);
+    el("grant").value = r.authorization_id;
+    const url = URL.createObjectURL(new Blob([JSON.stringify({...r, origin:location.origin})], {type:"application/json"}));
+    const a = document.createElement("a"); a.download = "handoff.json"; a.href = url; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    el("status").textContent = "已签发短票。请保留授权 ID，将短票私密交给当前客户端。";
+  } catch(e) {el("status").textContent = e.message; el("approve").disabled = false;}
+};
+el("withdraw").onclick = async () => {
+  try {
+    await send("/v1/authorizations/" + encodeURIComponent(el("grant").value) + "/revoke", {reason:"withdraw"});
+    el("status").textContent = "撤销已确认。"; el("owner").value = "";
+  } catch(e) {el("status").textContent = e.message;}
+};
+</script></html>
