@@ -137,7 +137,11 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
         elif not (
             online
             and (not controlled_only or kind == "controlled_program")
-            and (set(required) | ({"isolated_validation"} if controlled_only else set()))
+            and (
+                set(required)
+                | ({"isolated_validation"} if controlled_only else set())
+                | ({"project_model_offline"} if kind == "project_model_offline" else set())
+            )
             <= set(verified) & set(authorized) & set(permitted)
             and conditions_match(keep, conditions, independent=False)
             and conditions_match(independent, conditions, independent=True)

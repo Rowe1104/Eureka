@@ -1,4 +1,4 @@
-"""Offline executor port. Both built-ins accept only the kernel-issued, bounded input."""
+"""Offline executor port for kernel-issued, bounded input."""
 
 import hashlib
 import json
@@ -9,6 +9,7 @@ from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.materials import IssuedContext, Upload
 from eureka.dare.postgres_execution import PostgresExecution
+from eureka.offline_model import OfflineModelExecutor
 
 
 class ExecutorPort(Protocol):
@@ -30,12 +31,14 @@ class ControlledProgram:
         return json.dumps({"count": words}).encode()
 
 
-def isolated_executor(kind: str) -> ExecutorPort:
+def isolated_executor(kind: str, *, correlation_id: UUID | None = None) -> ExecutorPort:
     match kind:
         case "simulated":
             return SimulatedExecutor()
         case "controlled_program":
             return ControlledProgram()
+        case "project_model_offline":
+            return OfflineModelExecutor.offline(correlation_id)
         case _:
             raise ValueError("unknown isolated executor")
 
@@ -46,7 +49,8 @@ def stage_result(
     """Host side of the port. Only an issued context crosses into the fixed executor."""
     assignment = service.executor_assignment(ctx, workflow, task, attempt)
     context = service.context(ctx, workflow, task, attempt)
-    result = isolated_executor(assignment.executor_kind).execute(context)
+    executor = isolated_executor(assignment.executor_kind, correlation_id=ctx.correlation_id)
+    result = executor.execute(context)
     spec = Upload(
         assignment.artifact_kind,
         assignment.destination,
