@@ -10,6 +10,11 @@ from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.execution import Attempt
 
 
+def known_condition(value: object) -> bool:
+    """Blanks and the case-insensitive unknown marker cannot establish a scientific condition."""
+    return isinstance(value, str) and value.strip().casefold() not in ("", "unknown")
+
+
 @dataclass(frozen=True)
 class Coverage:
     subject_config: str

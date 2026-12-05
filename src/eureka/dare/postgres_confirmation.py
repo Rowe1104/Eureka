@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from eureka.dare.controlled_world import quarantined
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.domain.research import known_condition
 from eureka.dare.postgres import (
     PostgresAuthority,
     _audit,
@@ -188,6 +189,7 @@ class PostgresConfirmation(PostgresAuthority):
             arc, pkg = _snapshot(db, ctx.project, snapshot)
             if pkg["policy"] != str(policy):
                 raise Rejected("stale_policy")
+            self._method.validate(arc, pkg)
             existing = db.execute(
                 "SELECT id FROM confirmation_batch WHERE project_id=%s AND snapshot_id=%s",
                 (ctx.project, snapshot),
@@ -325,13 +327,7 @@ class PostgresConfirmation(PostgresAuthority):
                     "scoring_team": team,
                 }
                 ref = roster[i]
-                changed = {
-                    k: {"expected": v, "observed": actual.get(k)}
-                    for k, v in requirements.items()
-                    if k != "independent"
-                    and k not in requirements["independent"]
-                    and actual.get(k) != v
-                }
+                changed = _condition_differences(requirements, actual)
                 reason = None
                 if admission:
                     reason = admission
@@ -344,11 +340,9 @@ class PostgresConfirmation(PostgresAuthority):
                 elif changed:
                     reason = "frozen_condition_unmet"
                 elif any(
-                    not isinstance(actual.get(k), str)
-                    or actual[k].strip().casefold() in ("", "unknown")
-                    or not isinstance(reference.get(k), str)
-                    or reference[k].strip().casefold() in ("", "unknown")
-                    or actual[k] == reference[k]
+                    not known_condition(actual.get(k))
+                    or not known_condition(reference.get(k))
+                    or actual[k].strip() == reference[k].strip()
                     for reference in [
                         ref["factors"],
                         *([r["factors"] for r in parent[0]] if parent else []),
@@ -446,7 +440,9 @@ class PostgresConfirmation(PostgresAuthority):
                 ).fetchone()
                 if existing:
                     return existing[0], None
-                _classify(db, ctx.project, batch, inputs)
+                _classify(
+                    db, ctx.project, batch, inputs, arc["objects"][arc["bindings"]["conditions"]]
+                )
             self._method.validate(arc, pkg)
             report = self._method.analyze(inputs, arc)
             valid = {r["unit"]: r["source"] for r in inputs if r["reason"] is None}
@@ -546,7 +542,23 @@ class PostgresConfirmation(PostgresAuthority):
             )
 
 
-def _classify(db: Connection, project: UUID, batch: UUID, inputs: list[dict[str, Any]]) -> None:
+def _condition_differences(requirements: dict[str, Any], actual: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: {"expected": v, "observed": actual.get(k)}
+        for k, v in requirements.items()
+        if k != "independent"
+        and k not in requirements["independent"]
+        and (not known_condition(v) or not known_condition(actual.get(k)) or actual.get(k) != v)
+    }
+
+
+def _classify(
+    db: Connection,
+    project: UUID,
+    batch: UUID,
+    inputs: list[dict[str, Any]],
+    requirements: dict[str, Any],
+) -> None:
     admission: dict[str, str | None] = dict(
         db.execute(
             "SELECT id::text,reason FROM confirmation_admission WHERE project_id=%s AND batch_id=%s",
@@ -556,6 +568,10 @@ def _classify(db: Connection, project: UUID, batch: UUID, inputs: list[dict[str,
     for left, right in zip(inputs[::2], inputs[1::2], strict=True):
         for row in (left, right):
             row["reason"] = row["reason"] or admission[row["sample"]]
+            changes = _condition_differences(requirements, row["factors"])
+            if changes:
+                row["condition_differences"] = changes
+                row["reason"] = row["reason"] or "frozen_condition_unmet"
             if not row["reason"] and any(
                 quarantined(db, project, UUID(s)) for s in row["attempts"]
             ):

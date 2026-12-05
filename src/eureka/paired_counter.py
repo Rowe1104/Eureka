@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID
 
 from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.research import known_condition
 
 PROFILE_REFS = {
     "family_ref",
@@ -110,11 +111,7 @@ def validate(archive: dict[str, Any], package: dict[str, Any]) -> None:
             }
             and isinstance(conditions["independent"], list)
             and 0 < len(conditions["independent"]) <= len(conditions)
-            and all(
-                isinstance(v, str) and v.strip() and v.casefold() != "unknown"
-                for k, v in conditions.items()
-                if k != "independent"
-            )
+            and all(known_condition(v) for k, v in conditions.items() if k != "independent")
             and set(conditions["independent"]) <= conditions.keys() - {"independent"}
             and isinstance(archive["key_sha256"], str)
             and len(bytes.fromhex(archive["key_sha256"])) == 32

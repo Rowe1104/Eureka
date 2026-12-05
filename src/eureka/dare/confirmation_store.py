@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.domain.research import known_condition
 from eureka.dare.postgres import _digest, _one
 
 
@@ -36,6 +37,11 @@ def formal_package(
     ).fetchone()
     return bool(
         row
+        and all(
+            known_condition(v)
+            for k, v in row[0]["objects"][row[0]["bindings"]["conditions"]].items()
+            if k != "independent"
+        )
         and row[3] == binding
         and row[4] == row[0]
         and _digest(row[0]) == row[2]

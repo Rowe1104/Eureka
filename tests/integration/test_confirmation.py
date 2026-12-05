@@ -116,10 +116,13 @@ def archive(key: bytes, units: list[UUID | None]) -> dict[str, Any]:
         ("changed_model", "head"),
         ("quarantined_before_score", "head"),
         ("unchecked_before_analysis", "head"),
+        ("unknown_plan", "head"),
     ],
     indirect=["database"],
 )
-def test_confirmation_transactions(database: str, scenario: str) -> None:
+def test_confirmation_transactions(
+    database: str, scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     t = trial(database, (1,), budget=8, units_for_step=("action", "world_tick"))
     ctx = t.ctx
     host = PostgresConfirmation(database, paired_counter)
@@ -131,6 +134,8 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
     unit = uuid4()
     arc = archive(key, [None if scenario == "unknown" else unit])
     roster = arc["objects"][arc["plan"]["sampling_plan_ref"]]
+    if scenario == "unknown_plan":
+        arc["objects"][arc["bindings"]["conditions"]]["environment"] = " UnKnOwN "
     if scenario == "replication":
         conditions = arc["objects"][arc["bindings"]["conditions"]]
         conditions.update(data="registered-world", independent=["data"])
@@ -185,6 +190,8 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
         }
         if scenario == "missing_environment":
             del measured["environment"]
+        if scenario == "unknown_plan":
+            measured["environment"] = " UnKnOwN "
         if scenario == "changed_model":
             measured["model"] = "different-version"
         db.execute(
@@ -218,6 +225,39 @@ def test_confirmation_transactions(database: str, scenario: str) -> None:
 
     _, basis, status = propose(None)
     assert status == "freeze_required"
+    if scenario == "unknown_plan":
+        with pytest.raises(Rejected, match="invalid_confirmation_plan"):
+            host.freeze(roles["approve"], basis, protocol, _digest(arc))
+        with psycopg.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM frozen_snapshot").fetchone() == (0,)
+        # Seed an already committed snapshot and batch through the pre-fix validator.
+        # Only its old sentinel predicate is substituted, and only during history setup.
+        with monkeypatch.context() as historical:
+            historical.setattr(
+                paired_counter,
+                "known_condition",
+                lambda v: isinstance(v, str) and bool(v.strip()) and v.casefold() != "unknown",
+            )
+            legacy_sid = host.freeze(
+                next_command(roles["approve"], 0), basis, protocol, _digest(arc)
+            )
+            legacy_batch = host.allocate(next_command(roles["generate"], 0), legacy_sid)
+        with pytest.raises(Rejected, match="invalid_confirmation_plan"):
+            host.allocate(next_command(roles["generate"], 0), legacy_sid)
+        assert propose(legacy_sid)[2] == "compiled"
+        decisions.decide(next_command(ctx, 0))
+        assert not executor.list_tasks(ctx)
+        with pytest.raises(Rejected, match="invalid_confirmation_plan"):
+            host.score(roles["score"], legacy_batch, truth_key=key)
+        with psycopg.connect(database) as db:
+            assert db.execute(
+                "SELECT archive FROM frozen_snapshot WHERE id=%s", (legacy_sid,)
+            ).fetchone() == (arc,)
+            assert db.execute(
+                "SELECT count(*) FROM confirmation_sample WHERE batch_id=%s", (legacy_batch,)
+            ).fetchone() == (2,)
+            assert db.execute("SELECT count(*) FROM confirmation_analysis").fetchone() == (0,)
+        return
     if scenario == "repeat":
         previous = host.freeze(next_command(roles["approve"], 0), basis, protocol, _digest(arc))
         host.allocate(next_command(roles["generate"], 0), previous)
