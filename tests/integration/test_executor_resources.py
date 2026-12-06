@@ -1,5 +1,6 @@
 """M3-09 private authorization, effective admission, and immutable Run settlement."""
 
+import json
 from dataclasses import replace
 from uuid import uuid4
 
@@ -62,8 +63,17 @@ async def test_private_resource_authorization(database: str, participant: Partic
             "SELECT id FROM grant_record WHERE project_id=%s AND actor_id=%s",
             (ctx.project, p.host.member.agent),
         ).fetchall()
+        # Maximum-length registered unit names can exceed the workspace body limit
+        # together. A disable or single-unit change cannot depend on posting them all.
+        with db.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO executor_limit VALUES (%s,%s,1,%s,%s)",
+                [(ctx.project, target, f"{i:03d}" + "x" * 125, 2**63 - 1) for i in range(126)],
+            )
     rows = (await case.call("reader", "executors"))["items"]
     row = next(item for item in rows if item["ref"] == str(target))
+    assert len(row["unit_limits"]) == 128
+    assert len(json.dumps(row["unit_limits"]).encode()) > 16384
     assert row["verified"] and row["authorized"] and row["admission_enabled"]
     assert not {"conditions", "attestation", "token", "provider"} & row.keys()
     disabled = dict(
@@ -73,7 +83,7 @@ async def test_private_resource_authorization(database: str, participant: Partic
         key=str(uuid4()),
         disabled=True,
         max_seconds=row["runtime_limit"],
-        unit_limits=row["unit_limits"],
+        unit_limits={},
     )
     assert (await case.call("reader", "configure_executor", 403, **disabled))[
         "code"
@@ -117,6 +127,7 @@ async def test_private_resource_authorization(database: str, participant: Partic
     rows = (await case.call("reader", "executors"))["items"]
     current = next(item for item in rows if item["ref"] == str(target))
     assert not current["admission_enabled"]
+    assert current["unit_limits"] == row["unit_limits"]
     blocked = await case.call("agent", "task", ref=task["task_id"])
     assert not blocked["resources"]["claimable"]
     refused = await p.post(
@@ -178,8 +189,12 @@ def test_offline_model_limits_and_rollback(
     ):
         with pytest.raises(Rejected, match="invalid_caps"):
             reads.executor_resources(token, key=uuid4(), change=invalid)
-    lower = replace(original, unit_limits={**limits, "action": 0})
+    lower = replace(original, unit_limits={"action": 0})
     assert reads.executor_resources(token, key=uuid4(), change=lower) == {"version": "1"}
+    assert reads.executor_resources(token)["items"][0]["unit_limits"] == {
+        **baseline["unit_limits"],
+        "action": "0",
+    }
     assert service.get_task(ctx, claim.task).resources.reason_code == "policy_blocked"
     with psycopg.connect(database, autocommit=True) as db:
         before = state(db)

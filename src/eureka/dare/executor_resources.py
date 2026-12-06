@@ -108,7 +108,7 @@ def configure(db: Connection, ctx: CommandContext, change: ResourceChange) -> di
     ):
         raise Rejected("scope_denied")
     target = db.execute(
-        "SELECT e.control_version,e.online,e.max_seconds,e.unit_ceilings"
+        "SELECT e.control_version,e.online,e.max_seconds,e.unit_ceilings,e.unit_limits"
         + _PROFILES
         + " AND (e.grant_id,e.consent_version)=(%s,%s)",
         (ctx.project, change.grant, change.consent),
@@ -126,7 +126,7 @@ def configure(db: Connection, ctx: CommandContext, change: ResourceChange) -> di
         if prior[1] != request:
             raise Rejected("command_conflict")
         return {"version": str(prior[0])}
-    version, online, runtime_ceiling, ceilings = target
+    version, online, runtime_ceiling, ceilings, current_limits = target
     if version != change.version:
         raise Rejected("version_conflict")
     if (
@@ -135,7 +135,7 @@ def configure(db: Connection, ctx: CommandContext, change: ResourceChange) -> di
             change.max_seconds is not None
             and (runtime_ceiling is None or not 1 <= change.max_seconds <= runtime_ceiling)
         )
-        or change.unit_limits.keys() != ceilings.keys()
+        or not change.unit_limits.keys() <= ceilings.keys()
         or any(not 0 <= maximum <= ceilings[unit] for unit, maximum in change.unit_limits.items())
     ):
         raise Rejected("invalid_caps")
@@ -150,7 +150,7 @@ def configure(db: Connection, ctx: CommandContext, change: ResourceChange) -> di
             version + 1,
             change.disabled,
             change.max_seconds,
-            Jsonb(change.unit_limits),
+            Jsonb({**current_limits, **change.unit_limits}),
             request,
         ),
     )

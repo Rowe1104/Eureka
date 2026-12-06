@@ -244,10 +244,14 @@ function ResourceEditor({
       max_seconds:
         row.runtime_ceiling === null ? null : Number(data.get("runtime")),
       unit_limits: Object.fromEntries(
-        Object.keys(row.unit_limits).map((unit) => [
-          unit,
-          data.get("unit:" + unit),
-        ]),
+        Object.entries(row.unit_limits)
+          .map(([unit, limit]) => ({
+            unit,
+            limit,
+            edited: data.get("unit:" + unit),
+          }))
+          .filter(({ limit, edited }) => edited !== limit)
+          .map(({ unit, edited }) => [unit, edited]),
       ),
     };
     setPending(true);
