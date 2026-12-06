@@ -10,6 +10,7 @@ class InputLimits:
 
 
 OFFLINE_MODEL_INPUT = InputLimits(items=32, utf8_bytes=4096)
+OFFLINE_MODEL_RESPONSE_BYTES = 128
 
 
 def input_limits(kind: str) -> InputLimits | None:

@@ -1,13 +1,13 @@
 """Opt-in private browser presentation adapter over enrolled ARP and staff services."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from eureka.arp_evidence import OfflineEvidence
@@ -15,6 +15,7 @@ from eureka.arp_offline import bounded, decode, error, header
 from eureka.dare.arp import Call, OfflineARP
 from eureka.dare.arp_access import Fields, digest
 from eureka.dare.domain.authority import Rejected
+from eureka.dare.executor_resources import ResourceChange
 from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
 
@@ -43,6 +44,7 @@ class Screen(BaseModel):
         "operations",
         "diagnostics",
         "budget",
+        "executors",
         "tasks",
         "task",
         "record",
@@ -69,6 +71,32 @@ class Screen(BaseModel):
     decision: Literal["approve", "reject"] | None = None
     reason: str = Field(default="", max_length=4096)
     key: UUID | None = None
+
+
+Quantity = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]{0,18})$", strict=True)]
+Unit = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class ExecutorEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    view: Literal["configure_executor"]
+    ref: UUID
+    key: UUID
+    consent_version: Quantity
+    version: Quantity
+    disabled: Annotated[bool, Field(strict=True)]
+    max_seconds: Annotated[int, Field(strict=True, ge=1, le=2147483647)] | None
+    unit_limits: dict[Unit, Quantity] = Field(max_length=128)
+
+    def change(self) -> ResourceChange:
+        consent, version = int(self.consent_version), int(self.version)
+        limits = {unit: int(value) for unit, value in self.unit_limits.items()}
+        if not consent or max(consent, version, *limits.values()) > 2**63 - 1:
+            raise Rejected("bad_request")
+        return ResourceChange(self.ref, consent, version, self.disabled, self.max_seconds, limits)
+
+
+_SCREEN = TypeAdapter(Screen | ExecutorEdit)
 
 
 def _browser_numbers(value: object) -> object:
@@ -104,8 +132,12 @@ def create_workspace(
         raise ValueError("A workspace requires one project and distinct browser credentials")
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
-    def render(screen: Screen, identity: BrowserIdentity) -> Fields:
+    def render(screen: Screen | ExecutorEdit, identity: BrowserIdentity) -> Fields:
         view, token = screen.view, identity.bearer
+        if isinstance(screen, ExecutorEdit):
+            return reads.executor_resources(token, key=screen.key, change=screen.change())
+        if view == "executors":
+            return reads.executor_resources(token, cursor=screen.cursor)
         if view == "entry":
             result = dict(identity=identity.name, **reads.browser_entry(token))
             if participation_url is not None:
@@ -165,7 +197,7 @@ def create_workspace(
             identity = roster.get(digest(code))
             if scheme != "Bearer" or not code or len(code) > 2048 or identity is None:
                 raise Rejected("invalid_credential")
-            screen = Screen.model_validate(decode(await bounded(request, 16384)))
+            screen = _SCREEN.validate_python(decode(await bounded(request, 16384)))
             result = await run_in_threadpool(render, screen, identity)
             return JSONResponse(_browser_numbers(result), headers={"Cache-Control": "no-store"})
         except ValidationError:

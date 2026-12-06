@@ -10,11 +10,9 @@ from uuid import UUID
 
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.materials import IssuedContext
-from eureka.executor_limits import OFFLINE_MODEL_INPUT
+from eureka.executor_limits import OFFLINE_MODEL_INPUT, OFFLINE_MODEL_RESPONSE_BYTES
 
 logger = logging.getLogger(__name__)
-
-MAX_RESPONSE_BYTES = 128
 
 
 class ModelAPI(Protocol):
@@ -62,7 +60,7 @@ class OfflineModelExecutor:
             if not isinstance(reply, bytes):
                 raise Rejected("invalid_model_response")
             output_bytes = len(reply)
-            if output_bytes > MAX_RESPONSE_BYTES:
+            if output_bytes > OFFLINE_MODEL_RESPONSE_BYTES:
                 raise Rejected("model_output_limit")
             result = _observation(reply)
         except Rejected as exc:

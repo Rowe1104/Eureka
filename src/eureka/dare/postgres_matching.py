@@ -4,11 +4,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from eureka.dare.confirmation_store import blind_executor, task_batch
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt, Claim, ResourceBound, TaskOffer, TaskResources
+from eureka.dare.executor_resources import executor_admissions
 from eureka.dare.method_store import permitted as method_permitted
 from eureka.dare.method_store import task_package
 from eureka.dare.postgres import _clock
@@ -66,12 +67,13 @@ def capable(
 
 def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) -> Match | None:
     row = db.execute(
-        """SELECT t.row_version,t.policy_id,t.state,t.formal,t.workflow_id,t.revision,w.state,
+        sql.SQL("""SELECT t.row_version,t.policy_id,t.state,t.formal,t.workflow_id,t.revision,w.state,
                   coalesce(r.cost_cap_ref,p.cap_id),p.template_ref,p.template_seconds,p.intent_seconds,
                   p.required,p.permitted,p.controlled_only,p.keep_conditions,p.independent_conditions,
-                  e.kind,e.attestation,e.online,e.verified,e.authorized,e.conditions,e.max_seconds,
+                  e.kind,e.attestation,e.admission_enabled,e.verified,e.authorized,e.conditions,
+                  e.runtime_limit,e.unit_limits,
                   r.id,g.claim_limit>(SELECT count(*) FROM lease WHERE project_id=g.project_id AND grant_id=g.id)
-           FROM executor_offer o JOIN executor_profile e USING(project_id,grant_id,consent_version)
+           FROM executor_offer o JOIN {} e USING(project_id,grant_id,consent_version)
            JOIN grant_record g ON (g.project_id,g.id)=(o.project_id,o.grant_id)
            JOIN execution_plan p ON (p.project_id,p.task_id)=(o.project_id,o.task_id)
            JOIN task t ON (t.project_id,t.id)=(p.project_id,p.task_id)
@@ -83,7 +85,9 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
                    (dc.project_id,dc.task_id,dc.cap_id)=(p.project_id,p.task_id,r.cost_cap_ref)))
                AND r.policy_id=t.policy_id AND r.task_version=t.row_version AND r.expires_at>clock_timestamp()
                AND r.global_generation=%s AND r.project_generation=%s
-           WHERE (o.project_id,o.grant_id,o.consent_version,o.task_id)=(%s,%s,%s,%s)""",
+           WHERE (o.project_id,o.grant_id,o.consent_version,o.task_id)=(%s,%s,%s,%s)""").format(
+            executor_admissions(db)
+        ),
         (
             ctx.global_generation,
             ctx.project_generation,
@@ -119,6 +123,7 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
         authorized,
         conditions,
         grant_seconds,
+        unit_limits,
         permit,
         grant_has_capacity,
     ) = row
@@ -131,11 +136,9 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
                JOIN budget_account a ON (a.project_id,a.id)=(b.project_id,b.account_id)
                WHERE b.project_id=%s AND b.cap_id=%s GROUP BY a.unit_ref
            ), template AS (SELECT * FROM plan_bound WHERE project_id=%s AND task_id=%s)
-           SELECT m.unit_ref,n,amount,template_max,intent_max,estimate,l.maximum FROM
-               (sealed FULL JOIN template USING(unit_ref)) m
-               LEFT JOIN executor_limit l ON l.unit_ref=m.unit_ref AND (l.project_id,l.grant_id,l.consent_version)=(%s,%s,%s)
-               ORDER BY m.unit_ref""",
-        (ctx.project, cap, ctx.project, task, ctx.project, ctx.grant, ctx.consent_version),
+           SELECT unit_ref,n,amount,template_max,intent_max,estimate
+           FROM sealed FULL JOIN template USING(unit_ref) ORDER BY unit_ref""",
+        (ctx.project, cap, ctx.project, task),
     ).fetchall()
     # A package without even a named unit cannot be represented by TaskResourceView.
     if not 1 <= len(rows) <= 128:
@@ -147,7 +150,8 @@ def task_match(db: Connection, ctx: CommandContext, task: UUID, policy: UUID) ->
     )
     bounds = []
     reason = "eligible"
-    for unit, count, amount, template_max, intent_max, estimate, limit in rows:
+    for unit, count, amount, template_max, intent_max, estimate in rows:
+        limit = unit_limits.get(unit)
         unknown = count != 1 or None in (amount, template_max, intent_max)
         bounds.append(ResourceBound(unit, None if unknown else amount, estimate, template))
         if unknown or runtime is None:
