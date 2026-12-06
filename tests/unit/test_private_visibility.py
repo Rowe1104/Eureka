@@ -13,7 +13,7 @@ from eureka.research_sdk import visibility
 
 def test_arm_materials_and_frozen_source() -> None:
     data = visibility.dataset()
-    protocol = next(Path("docs/科研协议").glob("*1.0.0.md"))
+    protocol = Path("docs/科研协议/失败记录可见性-1.0.0.md")
     assert (
         hashlib.sha256(protocol.read_text("utf8").encode()).hexdigest() == data["protocol_sha256"]
     )
