@@ -325,7 +325,15 @@ assert m["formal_analyses"]==a and m["new_independent_units"]==(u if a else None
       result=$("${reuse[@]}")
       [[ $("${reuse[@]}") == "$result" && $(snapshot) == "$before" ]]
       echo "M6 reused $result"
+      if [[ ${4:-} == --browser ]]; then
+        echo "Studio at http://127.0.0.1:$WEB_PORT/studio/knowledge (Compose project eureka-m2-$scenario-$suffix); press Enter to exercise withdrawal and revocation."
+        read -r
+      fi
       "${stack[@]}" exec -T api python - "$revision" < tools/check_failure_knowledge.py
+      if [[ ${4:-} == --browser ]]; then
+        echo "Reader revoked; press Enter after checking that Studio clears its session."
+        read -r
+      fi
       if denied=$("${reuse[@]}" 2>&1); then exit 1; fi
       grep -F 'knowledge_unavailable' <<< "$denied"
       [[ $(snapshot) == "$before" ]]

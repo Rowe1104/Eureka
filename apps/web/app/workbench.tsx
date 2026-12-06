@@ -18,6 +18,7 @@ const titles: Record<Screen, string> = {
   timeline: "Research timeline",
   decisions: "Research decisions",
   evidence: "Claims & evidence",
+  knowledge: "Research knowledge",
   coverage: "Observation coverage",
   tasks: "My tasks",
   operations: "Operations overview",
@@ -29,7 +30,14 @@ const titles: Record<Screen, string> = {
 const groups = [
   {
     name: ["Research", "科研"],
-    views: ["timeline", "goals", "decisions", "evidence", "coverage"],
+    views: [
+      "timeline",
+      "goals",
+      "decisions",
+      "evidence",
+      "coverage",
+      "knowledge",
+    ],
   },
   { name: ["Tasks", "任务"], views: ["tasks"] },
   {
@@ -57,6 +65,7 @@ function sessionViews(entry: Row): Set<Screen> {
     for (const view of ["timeline", "evidence", "coverage"] as const)
       views.add(view);
   if (entry.can_read_goals === true) views.add("goals");
+  if (entry.can_read_knowledge === true) views.add("knowledge");
   if (entry.can_read_methods === true) views.add("methods");
   if (entry.can_read_tasks === true) views.add("tasks");
   if (entry.can_read_operations === true) {

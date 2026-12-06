@@ -28,6 +28,22 @@ WITH visible AS MATERIALIZED (
 )
 """
 
+_KNOWLEDGE_RECORD = """
+SELECT e.id::text AS revision_ref, k.claim_id::text AS claim_ref, e.version, e.sha256,
+       k.first_observed_at, e.recorded_at, k.summary, k.scope,
+       rt.retracted_at, rt.reason AS retraction_reason,
+       ARRAY(SELECT DISTINCT source.id::text FROM provenance_edge p
+             JOIN visible source ON (source.project_id,source.id)=(p.project_id,p.to_version_id)
+             WHERE (p.project_id,p.from_version_id)=(e.project_id,e.id)
+               AND p.visibility=ANY(%(levels)s) ORDER BY source.id::text) AS source_refs
+FROM visible e
+JOIN knowledge_revision k ON (k.project_id,k.revision_id)=(e.project_id,e.id)
+JOIN claim_revision c ON (c.project_id,c.lead_id,c.rev)=(k.project_id,k.claim_id,k.claim_rev)
+JOIN visible claim ON claim.id=c.version_ref
+LEFT JOIN knowledge_retraction rt ON (rt.project_id,rt.revision_id)=(e.project_id,e.id)
+WHERE e.id=%(ref)s
+"""
+
 _TIMELINE = """
 SELECT e.id::text AS version_ref,e.entity_id::text AS entity_ref,e.kind,e.version,e.sha256,
     CASE WHEN EXISTS (SELECT FROM publication_withdrawal w JOIN publication_review r
@@ -254,6 +270,14 @@ def research_rows(
         return cur.execute(
             _VISIBLE + query, {"project": project, "levels": levels, "scopes": scopes}
         ).fetchall()
+
+
+def knowledge_record(db: Connection, project: UUID, ref: str) -> Fields | None:
+    with db.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            _VISIBLE + _KNOWLEDGE_RECORD,
+            {"project": project, "levels": ["public", "restricted"], "ref": ref},
+        ).fetchone()
 
 
 def operations(db: Connection, project: UUID) -> Fields:

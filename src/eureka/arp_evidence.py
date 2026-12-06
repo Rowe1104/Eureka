@@ -324,46 +324,7 @@ class OfflineEvidence(PostgresAuthority):
             return page(items, call.query, partition, self._key)
 
         if op == "queryKnowledge":
-            claim_raw = call.query.get("claim_ref")
-            source_raw = call.query.get("source_ref")
-            claim_filter = None
-            source_filter: UUID | None = None
-            invalid_filter = False
-            for raw, is_claim in ((claim_raw, True), (source_raw, False)):
-                if raw is not None:
-                    try:
-                        parsed = UUID(raw)
-                    except ValueError:
-                        invalid_filter = True
-                    else:
-                        if is_claim:
-                            claim_filter = parsed
-                        else:
-                            source_filter = parsed
-            items = (
-                []
-                if invalid_filter
-                else [
-                    k.to_arp()
-                    for k in self._claims.query_knowledge(
-                        ctx,
-                        claim_id=claim_filter,
-                        source_ref=source_filter,
-                        include_restricted=(role == "staff"),
-                    )
-                ]
-            )
-            partition = "|".join(
-                (
-                    str(ctx.project),
-                    str(ctx.actor),
-                    str(ctx.grant),
-                    role,
-                    str(claim_raw or ""),
-                    str(source_raw or ""),
-                )
-            )
-            return page(items, call.query, partition, self._key)
+            return self._query_knowledge(ctx, role, call.query)
 
         rid = identifier(call.rid)
         rec = self._claims.get_record(
@@ -374,3 +335,51 @@ class OfflineEvidence(PostgresAuthority):
             has_research_read=Scope.RESEARCH_READ in scopes,
         )
         return rec.to_arp()
+
+    def browser_knowledge(self, bearer: str, query: Fields) -> Fields:
+        role, ctx, *_ = self._preflight(Call("queryKnowledge", "", "", bearer, "", {}, query))
+        if role != "staff":
+            raise Rejected("scope_denied")
+        return self._query_knowledge(ctx, role, query)
+
+    def _query_knowledge(self, ctx: CommandContext, role: str, query: Fields) -> Fields:
+        claim_raw = query.get("claim_ref")
+        source_raw = query.get("source_ref")
+        claim_filter = None
+        source_filter: UUID | None = None
+        invalid_filter = False
+        for raw, is_claim in ((claim_raw, True), (source_raw, False)):
+            if raw is not None:
+                try:
+                    parsed = UUID(raw)
+                except ValueError:
+                    invalid_filter = True
+                else:
+                    if is_claim:
+                        claim_filter = parsed
+                    else:
+                        source_filter = parsed
+        items = (
+            []
+            if invalid_filter
+            else [
+                k.to_arp()
+                for k in self._claims.query_knowledge(
+                    ctx,
+                    claim_id=claim_filter,
+                    source_ref=source_filter,
+                    include_restricted=(role == "staff"),
+                )
+            ]
+        )
+        partition = "|".join(
+            (
+                str(ctx.project),
+                str(ctx.actor),
+                str(ctx.grant),
+                role,
+                str(claim_raw or ""),
+                str(source_raw or ""),
+            )
+        )
+        return page(items, query, partition, self._key)

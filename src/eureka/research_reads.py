@@ -16,7 +16,7 @@ from eureka.dare.arp_tasks import page
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.method_views import catalog
 from eureka.dare.postgres import _authorize, _clock, _grants, _retry_contention
-from eureka.dare.research_views import ResearchView, operations, research_rows
+from eureka.dare.research_views import ResearchView, knowledge_record, operations, research_rows
 
 READ_OPERATIONS = {"getProjectOperations", "getProjectBudgetAccounts"}
 _BUDGET_PAGE = 20
@@ -52,6 +52,7 @@ class ResearchReads(OfflineEvidence):
                 landing=landing,
                 can_read_research=Scope.RESEARCH_READ in scopes,
                 can_read_goals=role == "staff" and Scope.RESEARCH_READ in scopes,
+                can_read_knowledge=role == "staff" and Scope.RESEARCH_READ in scopes,
                 can_read_methods=role == "staff" and Scope.RESEARCH_READ in scopes,
                 can_read_tasks=role == "agent" and "tasks:read" in scopes,
                 can_read_operations=role == "staff" and Scope.OPERATIONS_READ in scopes,
@@ -86,6 +87,11 @@ class ResearchReads(OfflineEvidence):
             raise Rejected("not_found")
         return self._read(call)
 
+    def knowledge_history(self, bearer: str, ref: UUID) -> Fields:
+        return self._read(
+            Call("knowledge", str(self.project), "", bearer, "", {"ref": str(ref)}, {})
+        )
+
     @_retry_contention
     def _read(self, call: Call) -> Fields:
         with self._database_transaction(self.project, None, consistent_snapshot=True) as db:
@@ -98,7 +104,7 @@ class ResearchReads(OfflineEvidence):
                 raise Rejected("scope_denied")
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, scope)
-            if call.op in ("goals", "decisions", "methods") and role != "staff":
+            if call.op in ("goals", "decisions", "methods", "knowledge") and role != "staff":
                 raise Rejected("scope_denied")
             if call.op == "decisions":
                 if Scope.OPERATIONS_READ not in scopes:
@@ -125,7 +131,14 @@ class ResearchReads(OfflineEvidence):
             allowed = (
                 self._staff[digest(call.bearer)].budget_scope_refs if operations_read else None
             )
-            if call.op == "getProjectBudgetAccounts":
+            if call.op == "knowledge":
+                record = knowledge_record(db, ctx.project, call.body["ref"])
+                if record is None:
+                    raise Rejected("not_found")
+                result = {
+                    k: v.isoformat() if isinstance(v, datetime) else v for k, v in record.items()
+                }
+            elif call.op == "getProjectBudgetAccounts":
                 result = self._budget(db, ctx, partition, allowed, as_of, expires, call.query)
             elif call.op == "getProjectOperations":
                 stats = operations(db, ctx.project)
