@@ -69,6 +69,9 @@ echo "Acceptance images ready in $((SECONDS - build_started))s"
 
 study_started=$SECONDS
 bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
+for scenario in complete timeout failed; do
+  bash tools/check_visibility_compose.sh "$test_project-python:dev" "$scenario"
+done
 echo "Study acceptance completed in $((SECONDS - study_started))s"
 
 echo "Start the isolated test stack and verify its services"
