@@ -61,7 +61,7 @@ for scenario in normal null missing budget stop; do
       AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM research_permit)"
     "${stack[@]}" stop objects
     pg "UPDATE executor_profile SET online=true"
-    await_fact "SELECT EXISTS(SELECT FROM research_permit WHERE state='ISSUED')"
+    await_fact "SELECT EXISTS(SELECT FROM domain_event WHERE event_type='ResearchPermit.Issued')"
     await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE failures>0 AND retry_at IS NOT NULL)"
     node=$("${stack[@]}" ps -q private-study)
     "${stack[@]}" stop private-study
