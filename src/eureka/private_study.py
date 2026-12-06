@@ -45,6 +45,14 @@ from eureka.synthetic_proposer import (
 logger = logging.getLogger(__name__)
 
 
+def failure_reason(exc: Exception) -> str:
+    if isinstance(exc, Rejected):
+        return str(exc)
+    if isinstance(exc, psycopg.DatabaseError) and exc.sqlstate:
+        return "/".join(filter(None, (type(exc).__name__, exc.sqlstate, exc.diag.constraint_name)))
+    return type(exc).__name__
+
+
 @dataclass(frozen=True)
 class Job:
     event: UUID
@@ -68,10 +76,10 @@ class Study(PostgresResearch):
         self.confirmation = PostgresConfirmation(pg, paired_counter)
         self.sessions = PostgresSessions(pg, self.c.evidence_key.get_secret_value().encode())
 
-    def cmd(self, who: str, source: UUID, op: str, version: int = 0) -> CommandContext:
-        ctx = self.c.context(who, f"study-v1/{source}/{op}", version)
+    def cmd(self, who: str, job: Job, op: str, version: int = 0) -> CommandContext:
+        ctx = self.c.context(who, f"study-v1/{job.event}/{op}", version)
         return replace(
-            ctx, grant=self.program_grant if who == "program" else ctx.grant, causation_id=source
+            ctx, grant=self.program_grant if who == "program" else ctx.grant, causation_id=job.event
         )
 
     def next_job(self) -> Job | None:
@@ -135,9 +143,11 @@ class Study(PostgresResearch):
         self.claims.get_record(ctx, ref)
         return item.version, data
 
-    def session_pair(self, workflow: UUID, task: UUID, attempt: Attempt, claimed: int) -> int:
+    def session_pair(
+        self, job: Job, workflow: UUID, task: UUID, attempt: Attempt, claimed: int
+    ) -> int:
         for index, arm in enumerate(("control", "candidate")):
-            ctx = self.cmd("program", attempt.run, "open/" + arm, claimed + index)
+            ctx = self.cmd("program", job, "open/" + arm, claimed + index)
             with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
                 closed = db.execute(
                     """SELECT 1 FROM sample_session b JOIN confirmation_sample a
@@ -153,15 +163,13 @@ class Study(PostgresResearch):
             if assigned != arm:
                 raise Rejected("sample_arm_mismatch")
             self.sessions.step(
-                self.cmd("program", s.session_id, "action"),
+                self.cmd("program", job, "action/" + arm),
                 s.session_id,
                 s.token,
                 1,
                 {"delta": 1 if assigned == "candidate" else -1},
             )
-            self.sessions.close(
-                self.cmd("program", s.session_id, "close"), s.session_id, "complete"
-            )
+            self.sessions.close(self.cmd("program", job, "close/" + arm), s.session_id, "complete")
         return 2
 
     def execute(self, job: Job) -> str:
@@ -185,14 +193,14 @@ class Study(PostgresResearch):
             if not offer.claim or offer.claim.permit != job.entity:
                 raise Rejected("offer_changed")
             attempt = self.execution.claim(
-                self.cmd("program", job.event, "claim", offer.row_version), offer.claim
+                self.cmd("program", job, "claim", offer.row_version), offer.claim
             ).attempt
         elif state == "CONSUMED" and run and owner == ctx.actor:
             attempt = Attempt(lease, run, generation)
         else:
             return "permit_closed"
         claimed = version + 1
-        live = self.cmd("program", attempt.run, "output", claimed)
+        live = self.cmd("program", job, "output", claimed)
         issued = (
             self.execution.context(live, workflow, task, attempt) if name != "confirm" else None
         )
@@ -211,7 +219,7 @@ class Study(PostgresResearch):
             else:
                 raise Rejected("unsupported_study_method")
         else:
-            count = self.session_pair(workflow, task, attempt, claimed)
+            count = self.session_pair(job, workflow, task, attempt, claimed)
             live = replace(live, expected_version=claimed + 1)
         output = json.dumps({"count": count}).encode()
         assignment = self.execution.executor_assignment(live, workflow, task, attempt)
@@ -234,7 +242,7 @@ class Study(PostgresResearch):
             if str(exc) != "already_uploaded":
                 raise
         self.execution.submit_report(
-            self.cmd("program", attempt.run, "submit", live.expected_version),
+            self.cmd("program", job, "submit", live.expected_version),
             workflow,
             task,
             attempt,
@@ -261,7 +269,7 @@ class Study(PostgresResearch):
                 )
             )
         self.claims.begin_validation(
-            self.cmd("validator", job.event, "begin", job.version), workflow, task
+            self.cmd("validator", job, "begin", job.version), workflow, task
         )
         artifacts = tuple(UUID(ref) for ref in job.payload.get("artifacts", []))
         passed = False
@@ -292,7 +300,7 @@ class Study(PostgresResearch):
                 and (name != "confirm" or completed == 2)
             )
         self.claims.complete_validation(
-            self.cmd("validator", job.event, "validate", job.version + 1),
+            self.cmd("validator", job, "validate", job.version + 1),
             workflow,
             task,
             run_id=run,
@@ -303,7 +311,7 @@ class Study(PostgresResearch):
         return "validated" if passed else "rejected"
 
     def proposal(self, job: Job, body: Proposal, label: str) -> ProposalReceipt:
-        ctx = self.cmd("researcher", job.event, label)
+        ctx = self.cmd("researcher", job, label)
         with self._authorized(ctx, Scope.ADMIN) as (db, _, _):
             old = db.execute(
                 """SELECT p.revision FROM research_proposal p JOIN audit a
@@ -375,12 +383,12 @@ class Study(PostgresResearch):
                     )
                 )[0]
             sid = self.confirmation.freeze(
-                self.cmd("approve", job.event, "freeze"),
+                self.cmd("approve", job, "freeze"),
                 basis,
                 self.c.ref("study/protocol"),
                 digest,
             )
-            self.confirmation.allocate(self.cmd("generate", job.event, "allocate"), sid)
+            self.confirmation.allocate(self.cmd("generate", job, "allocate"), sid)
             frozen = replace(
                 body, requested_tasks=(replace(body.requested_tasks[0], snapshot=sid),)
             )
@@ -405,7 +413,7 @@ class Study(PostgresResearch):
     def counterexample(self, job: Job, corrected: int, shared: int) -> None:
         if abs(shared - corrected) > 1:
             self.claims.record_conflict(
-                self.cmd("researcher", job.event, "conflict"),
+                self.cmd("researcher", job, "conflict"),
                 ConflictSpec(
                     self.response_lead(),
                     1,
@@ -427,17 +435,17 @@ class Study(PostgresResearch):
                 )
             )[0]
         self.confirmation.score(
-            self.cmd("score", job.event, "score"),
+            self.cmd("score", job, "score"),
             batch,
             truth_key=(STUDY_STATE / "study-score.key").read_bytes(),
         )
-        analyst = self.cmd("analyze", job.event, "analyze")
+        analyst = self.cmd("analyze", job, "analyze")
         analysis = self.confirmation.analyze(analyst, batch)
         record = self.confirmation.analysis_record(analyst, analysis)["report"]
         if record["verdict"] != "insufficient":
             raise Rejected("unexpected_fixed_sample_verdict")
         self.claims.append_judgment(
-            self.cmd("researcher", job.event, "judgment"),
+            self.cmd("researcher", job, "judgment"),
             JudgmentSpec(
                 self.response_lead(),
                 analysis,
@@ -546,7 +554,7 @@ class Study(PostgresResearch):
                 }[job.consumer]
                 reason = handler(job)
             except (Rejected, psycopg.DatabaseError, ClientError, BotoCoreError) as exc:
-                reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
+                reason = failure_reason(exc)
                 self.finish(job, reason, retry=True)
                 logger.warning("study_wait source=%s reason=%s", job.event, reason)
             else:
@@ -575,7 +583,7 @@ def main() -> None:
         except (Rejected, psycopg.DatabaseError) as exc:
             logger.warning(
                 "study_scan_paused reason=%s",
-                str(exc) if isinstance(exc, Rejected) else type(exc).__name__,
+                failure_reason(exc),
             )
             stop.wait(5)
         else:
