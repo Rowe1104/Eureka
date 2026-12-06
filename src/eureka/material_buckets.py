@@ -20,7 +20,11 @@ def provision(client: S3Client) -> None:
     existing = {row.get("Name") for row in client.list_buckets().get("Buckets", [])}
     for bucket in (QUARANTINE, MATERIALS, HIDDEN):
         if bucket not in existing:
-            client.create_bucket(Bucket=bucket)
+            try:
+                client.create_bucket(Bucket=bucket)
+            except client.exceptions.BucketAlreadyOwnedByYou:
+                # Another provisioner created this bucket after ListBuckets.
+                pass
         client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
     # All authoritative references point outside quarantine. Its five-minute
     # upload leases have elapsed well before lifecycle expiration.
