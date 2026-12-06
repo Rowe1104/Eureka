@@ -16,11 +16,18 @@ from eureka.dare.arp_tasks import page
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.method_views import catalog
 from eureka.dare.postgres import _authorize, _clock, _grants, _retry_contention
-from eureka.dare.research_views import ResearchView, knowledge_record, operations, research_rows
+from eureka.dare.research_views import (
+    ResearchView,
+    knowledge_record,
+    operations,
+    research_events,
+    research_rows,
+)
 
 READ_OPERATIONS = {"getProjectOperations", "getProjectBudgetAccounts"}
 _BUDGET_PAGE = 20
 _BUDGET_TTL = timedelta(minutes=5)
+_EVENT_PAGE = 20
 
 
 class ResearchReads(OfflineEvidence):
@@ -30,7 +37,7 @@ class ResearchReads(OfflineEvidence):
     def browser_entry(self, bearer: str) -> Fields:
         """Check the current grant before disclosing the project or choosing a landing page."""
         with self._transaction(self.project, None) as db:
-            role, ctx, scopes, _, _ = self._authenticate(
+            role, ctx, scopes, expires, _ = self._authenticate(
                 db, Call("entry", "", "", bearer, "", {}, {})
             )
             if role == "executor":
@@ -47,9 +54,18 @@ class ResearchReads(OfflineEvidence):
                 landing = "governance"
             else:
                 raise Rejected("scope_denied")
+            can_read_events = role == "staff" and Scope.RESEARCH_READ in scopes
+            event_authorization = None
+            if can_read_events:
+                grant = _grants(db, ctx)[ctx.grant]
+                _authorize(db, ctx, grant, Scope.RESEARCH_READ)
+                event_authorization = self._event_authorization(
+                    ctx, bearer, scopes, grant.row_version, expires
+                )
             return dict(
                 project_id=str(ctx.project),
                 landing=landing,
+                event_authorization=event_authorization,
                 can_read_research=Scope.RESEARCH_READ in scopes,
                 can_read_goals=role == "staff" and Scope.RESEARCH_READ in scopes,
                 can_read_knowledge=role == "staff" and Scope.RESEARCH_READ in scopes,
@@ -82,6 +98,9 @@ class ResearchReads(OfflineEvidence):
             )
         )
 
+    def browser_events(self, bearer: str, cursor: str) -> Fields:
+        return self._read(Call("events", str(self.project), "", bearer, "", {}, {"cursor": cursor}))
+
     def dispatch(self, call: Call) -> Fields:
         if call.op not in READ_OPERATIONS:
             raise Rejected("not_found")
@@ -104,7 +123,10 @@ class ResearchReads(OfflineEvidence):
                 raise Rejected("scope_denied")
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, scope)
-            if call.op in ("goals", "decisions", "methods", "knowledge") and role != "staff":
+            if (
+                call.op in ("goals", "decisions", "methods", "knowledge", "events")
+                and role != "staff"
+            ):
                 raise Rejected("scope_denied")
             if call.op == "decisions":
                 if Scope.OPERATIONS_READ not in scopes:
@@ -131,7 +153,19 @@ class ResearchReads(OfflineEvidence):
             allowed = (
                 self._staff[digest(call.bearer)].budget_scope_refs if operations_read else None
             )
-            if call.op == "knowledge":
+            if call.op == "events":
+                authorization = self._event_authorization(
+                    ctx, call.bearer, scopes, grant.row_version, expires
+                )
+                result = self._event_page(
+                    research_events(db, ctx.project), call.query, authorization
+                )
+                result.update(
+                    project_id=str(ctx.project),
+                    as_of=as_of.isoformat(),
+                    event_authorization=authorization,
+                )
+            elif call.op == "knowledge":
                 record = knowledge_record(db, ctx.project, call.body["ref"])
                 if record is None:
                     raise Rejected("not_found")
@@ -188,6 +222,66 @@ class ResearchReads(OfflineEvidence):
         return hmac.new(
             self._key.encode(), json.dumps([partition, value]).encode(), hashlib.sha256
         ).hexdigest()
+
+    def _event_authorization(
+        self,
+        ctx: CommandContext,
+        bearer: str,
+        scopes: frozenset[str],
+        version: int,
+        expires: datetime,
+    ) -> str:
+        return self._mac(
+            "studio-events@1",
+            json.dumps(
+                [
+                    str(ctx.project),
+                    str(ctx.actor),
+                    str(ctx.grant),
+                    ctx.consent_version,
+                    ctx.global_generation,
+                    ctx.project_generation,
+                    version,
+                    expires.isoformat(),
+                    digest(bearer).hex(),
+                    sorted(scopes),
+                ]
+            ),
+        )
+
+    def _event_page(self, rows: list[Fields], query: Fields, authorization: str) -> Fields:
+        # The operations projection's delivery count has no ordering information.
+        # Verify the accepted prefix of the currently visible ordered event set instead.
+        # A late commit or visibility change inside that prefix requires a fresh view.
+        start, reset = 0, False
+        prefix = hashlib.sha256()
+        if token := query.get("cursor"):
+            try:
+                size, checkpoint, signature = token.split(".")
+                start = int(size)
+                if not hmac.compare_digest(
+                    signature.encode(), self._mac(authorization, f"{size}.{checkpoint}").encode()
+                ):
+                    raise ValueError
+            except ValueError:
+                raise Rejected("version_conflict") from None
+            for row in rows[:start]:
+                prefix.update(row["event_ref"].encode())
+            reset = start > len(rows) or prefix.hexdigest() != checkpoint
+            if reset:
+                start, prefix = 0, hashlib.sha256()
+        end = min(start + _EVENT_PAGE, len(rows))
+        items = rows[start:end]
+        for item in items:
+            prefix.update(item["event_ref"].encode())
+            item["occurred_at"] = item["occurred_at"].isoformat()
+        watermark = f"{end}.{prefix.hexdigest()}"
+        return dict(
+            items=items,
+            cursor=f"{watermark}.{self._mac(authorization, watermark)}",
+            has_more=end < len(rows),
+            reset=reset,
+        )
 
     def _budget(
         self,

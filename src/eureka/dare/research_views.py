@@ -280,6 +280,48 @@ def knowledge_record(db: Connection, project: UUID, ref: str) -> Fields | None:
         ).fetchone()
 
 
+def research_events(db: Connection, project: UUID) -> list[Fields]:
+    # Expose a milestone only through its visible exact version. Event envelopes also
+    # carry internal payload, actor and causal references that this view does not need.
+    with db.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            _VISIBLE
+            + """
+            , knowledge AS (
+                SELECT k.project_id,k.event_id,k.revision_id
+                FROM knowledge_revision k JOIN claim_revision c
+                    ON (k.project_id,k.claim_id,k.claim_rev)=(c.project_id,c.lead_id,c.rev)
+                JOIN visible claim ON (claim.project_id,claim.id)=(c.project_id,c.version_ref)
+            ), milestones AS (
+                SELECT project_id,event_id,version_ref FROM claim_revision
+                WHERE project_id=%(project)s
+                UNION ALL
+                SELECT project_id,event_id,id FROM evidence_judgment WHERE project_id=%(project)s
+                UNION ALL
+                SELECT project_id,event_id,revision_id FROM knowledge
+                UNION ALL
+                SELECT r.project_id,r.event_id,k.revision_id FROM knowledge k
+                JOIN knowledge_retraction r USING (project_id,revision_id)
+                UNION ALL
+                SELECT project_id,event_id,source_id FROM decision_observation WHERE project_id=%(project)s
+                UNION ALL
+                SELECT project_id,id,aggregate_id FROM domain_event
+                WHERE project_id=%(project)s AND event_type IN
+                    ('Artifact.Validated','Snapshot.Frozen','Analysis.Recorded')
+            )
+            SELECT e.id::text AS event_ref,e.event_type,e.occurred_at,v.id::text AS version_ref
+            FROM milestones m
+            JOIN visible v ON (v.project_id,v.id)=(m.project_id,m.version_ref)
+            JOIN domain_event e ON (e.project_id,e.id)=(m.project_id,m.event_id)
+            WHERE e.visibility IN ('governance','project') AND e.event_type IN
+                ('Hypothesis.Proposed','Lead.Revised','Judgment.Appended','Knowledge.Updated',
+                 'Observation.Registered','Artifact.Validated','Snapshot.Frozen','Analysis.Recorded')
+            ORDER BY e.occurred_at,e.id
+            """,
+            {"project": project, "levels": ["public", "restricted"]},
+        ).fetchall()
+
+
 def operations(db: Connection, project: UUID) -> Fields:
     # Statistics are authoritative at the query snapshot. The separately reported delivery
     # position tracks only visible task streams, including holes behind a newer stream.

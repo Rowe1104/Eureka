@@ -144,6 +144,14 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("scoped-operator", "decisions", 403)
     await case.call("participant", "methods", 403)
     await case.call("scoped-operator", "methods", 403)
+    await case.call("unknown", "events", 401)
+    await case.call("participant", "events", 403)
+    await case.call("scoped-operator", "events", 403)
+    await case.call("operator", "events", 400, project_id=str(uuid4()))
+    events = await case.call("operator", "events")
+    assert (await case.call("operator", "entry"))["event_authorization"] == events[
+        "event_authorization"
+    ]
     assert (await case.call("operator", "goals"))["items"]
     await case.call("operator", "decisions", 400, project_id=str(uuid4()))
     await case.call("participant", "budget", 403)
@@ -188,6 +196,7 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("operator", "decisions", 403)
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
     await case.call("operator", "methods", 403)
+    await case.call("operator", "events", 403, cursor=events["cursor"])
 
 
 @pytest.mark.anyio

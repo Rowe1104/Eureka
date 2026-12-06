@@ -2,6 +2,7 @@ import { WorkspaceError } from "./messages";
 export const screens = {
   goals: "研究目标",
   timeline: "科研时间线",
+  events: "科研事件",
   decisions: "科研决策",
   evidence: "主张与证据",
   knowledge: "科研知识",
@@ -51,6 +52,9 @@ export const labels: Record<string, string> = {
   kind: "类别",
   version: "版本",
   recorded_at: "记录时间",
+  occurred_at: "发生时间",
+  event_type: "事件类型",
+  event_ref: "事件引用",
   summary: "摘要",
   state: "状态",
   assessment: "判断",
