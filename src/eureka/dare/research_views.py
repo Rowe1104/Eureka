@@ -8,7 +8,7 @@ from psycopg.rows import dict_row
 
 from eureka.dare.arp_access import Fields
 
-ResearchView = Literal["timeline", "evidence", "coverage", "diagnostics"]
+ResearchView = Literal["timeline", "evidence", "coverage", "diagnostics", "goals", "decisions"]
 
 # Aggregated research views follow the visibility of listJudgments/queryKnowledge.
 # Knowledge with a non-readable source must not reappear through its graph node.
@@ -120,6 +120,16 @@ SELECT goal_id::text,subject_config,subject_version,window_key,task_family,due_a
 FROM cells ORDER BY goal_id,subject_config,window_key
 """
 
+_GOALS = """
+SELECT g.id::text AS goal_id,g.question,e.occurred_at AS recorded_at
+FROM research_goal g JOIN domain_event e ON (e.project_id,e.id)=(g.project_id,g.created_event)
+WHERE g.project_id=%(project)s AND EXISTS (
+    SELECT FROM planned_window w JOIN visible source ON source.id=w.source_id
+    WHERE (w.project_id,w.goal_id)=(g.project_id,g.id)
+)
+ORDER BY e.occurred_at,g.id
+"""
+
 
 _TASKS = """
 , tasks AS MATERIALIZED (
@@ -186,6 +196,48 @@ WHERE (%(scopes)s::uuid[] IS NULL OR a.scope_ref=ANY(%(scopes)s::uuid[]))
 ORDER BY recorded_at,kind,ref,detail
 """
 
+_DECISIONS = """
+SELECT i.id::text AS intent_ref,i.goal_id::text,i.proposal_id::text AS proposal_ref,
+    i.package->>'question' AS question,i.package->>'reason' AS proposal_reason,
+    i.package->>'task_type' AS task_type,i.status AS compilation_status,
+    p.source_versions AS source_versions,basis.id::text AS basis_ref,
+    t.id::text AS task_ref,t.state AS task_state,
+    r.id::text AS decision_ref,r.strategy_id::text AS strategy_ref,
+    coalesce(r.recorded_at,i.recorded_at) AS recorded_at,r.outcome,r.reason,
+    r.estimated_cost,r.cost_unit,r.ranker,r.lane,r.score,r.score_parts
+FROM research_intent i
+JOIN research_proposal p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+JOIN visible proposal ON proposal.id=p.id
+JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
+LEFT JOIN domain_event trigger ON (trigger.project_id,trigger.id)=(received.project_id,received.causation_id)
+LEFT JOIN visible basis ON basis.id=trigger.aggregate_id AND trigger.event_type='Artifact.Validated'
+LEFT JOIN decision_task dt ON (dt.project_id,dt.intent_id)=(i.project_id,i.id)
+LEFT JOIN tasks t ON t.id=dt.task_id
+LEFT JOIN LATERAL (
+    SELECT round.id,round.strategy_id,e.occurred_at AS recorded_at,
+        round.result->'intents'->i.id::text->>'outcome' AS outcome,
+        round.result->'intents'->i.id::text->>'reason_code' AS reason,
+        (candidate->>'cost')::bigint AS estimated_cost,round.snapshot->>'primary_unit' AS cost_unit,
+        coalesce(round.snapshot->>'ranker','score@1') AS ranker,candidate->>'lane' AS lane,
+        round.result->'intents'->i.id::text->'score' AS score,
+        round.result->'intents'->i.id::text->'score_parts' AS score_parts
+    FROM decision_round round
+    JOIN domain_event e ON (e.project_id,e.id)=(round.project_id,round.event_id)
+    CROSS JOIN LATERAL jsonb_array_elements(round.snapshot->'candidates') candidate
+    WHERE round.project_id=i.project_id AND candidate->>'intent'=i.id::text
+    ORDER BY EXISTS (SELECT FROM research_permit permit
+        WHERE (permit.project_id,permit.decision_ref,permit.intent_ref)=(round.project_id,round.id,i.id)
+          AND permit.state='CONSUMED') DESC,round.version DESC LIMIT 1
+) r ON true
+WHERE i.project_id=%(project)s AND (dt.task_id IS NULL OR t.id IS NOT NULL)
+  AND (trigger.event_type IS DISTINCT FROM 'Artifact.Validated' OR basis.id IS NOT NULL)
+  AND NOT EXISTS (SELECT FROM jsonb_array_elements(p.source_versions) s
+      WHERE NOT EXISTS (SELECT FROM visible v WHERE v.id::text=s->>'id'))
+  AND NOT EXISTS (SELECT FROM decision_observation o LEFT JOIN visible v ON v.id=o.source_id
+      WHERE (o.project_id,o.intent_id)=(i.project_id,i.id) AND v.id IS NULL)
+ORDER BY i.recorded_at DESC,i.id
+"""
+
 
 def research_rows(
     db: Connection, project: UUID, view: ResearchView, levels: list[str], scopes: list[UUID] | None
@@ -195,6 +247,8 @@ def research_rows(
         "evidence": _GRAPH,
         "coverage": _CELLS + _COVERAGE,
         "diagnostics": _TASKS + _DIAGNOSTICS,
+        "goals": _GOALS,
+        "decisions": _TASKS + _DECISIONS,
     }[view]
     with db.cursor(row_factory=dict_row) as cur:
         return cur.execute(

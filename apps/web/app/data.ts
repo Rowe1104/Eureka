@@ -1,6 +1,8 @@
 import { WorkspaceError } from "./messages";
 export const screens = {
+  goals: "研究目标",
   timeline: "科研时间线",
+  decisions: "科研决策",
   evidence: "主张与证据",
   coverage: "观测覆盖",
   tasks: "我的任务",
@@ -111,6 +113,22 @@ export const labels: Record<string, string> = {
   published_at: "发布时间",
   authorized_content: "授权内容",
   source_refs: "来源引用",
+  source_versions: "来源版本",
+  intent_ref: "意图引用",
+  proposal_ref: "提案引用",
+  proposal_reason: "提案依据",
+  compilation_status: "编译状态",
+  task_state: "任务状态",
+  decision_ref: "决策引用",
+  strategy_ref: "策略版本引用",
+  outcome: "决策结果",
+  estimated_cost: "预计成本",
+  cost_unit: "成本单位",
+  basis_ref: "触发观测引用",
+  ranker: "排序规则",
+  lane: "决策队列",
+  score: "得分",
+  score_parts: "评分分项",
 };
 export function display(value: unknown): string {
   if (value === null || value === undefined) return "未提供";

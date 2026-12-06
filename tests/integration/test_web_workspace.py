@@ -126,6 +126,8 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     case = research_case
     await case.call("unknown", "entry", 401)
     assert (await case.call("operator", "entry"))["identity"] == "operator"
+    assert (await case.call("operator", "entry"))["can_read_goals"] is True
+    assert (await case.call("operator", "entry"))["can_read_tasks"] is False
     assert (await case.call("participant", "entry"))["can_review"] is False
     assert (await case.call("operator", "entry"))["can_publish"] is False
     participant_page = await case.call("participant", "timeline")
@@ -135,6 +137,11 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     assert (await case.call("participant", "evidence"))["items"]
     assert (await case.call("participant", "coverage"))["items"]
     await case.call("participant", "operations", 403)
+    await case.call("participant", "goals", 403)
+    await case.call("participant", "decisions", 403)
+    await case.call("scoped-operator", "decisions", 403)
+    assert (await case.call("operator", "goals"))["items"]
+    await case.call("operator", "decisions", 400, project_id=str(uuid4()))
     await case.call("participant", "budget", 403)
     await case.call("participant", "record", 404, ref=case.refs["restricted"])
     assert (await case.call("operator", "record", ref=case.refs["restricted"]))["ref"] == case.refs[
@@ -174,6 +181,7 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     with psycopg.connect(database) as db:
         db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (case.refs["grant"],))
     await case.call("operator", "entry", 403)
+    await case.call("operator", "decisions", 403)
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
 
 

@@ -263,6 +263,7 @@ def create_private_apps(
                 "Private operator", digest(c.browser_code.get_secret_value()), staff_token
             ),
         ),
+        participation_url=f"{origin}/participate",
     )
     for app in (api, storage, workspace):
         app.add_api_route("/healthz", health)

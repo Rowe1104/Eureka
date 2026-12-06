@@ -70,7 +70,7 @@ echo "Acceptance images ready in $((SECONDS - build_started))s"
     echo "Private acceptance completed in $((SECONDS - private_started))s"
 ) 2>&1 | sed -u 's/^/[M1] /' &
 private_pid=$!
-bash tools/check_study_compose.sh "$test_project-python:dev"
+bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
 
 echo "Start the isolated test stack and verify its services"
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
