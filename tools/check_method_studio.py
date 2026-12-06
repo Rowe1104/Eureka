@@ -136,7 +136,11 @@ def check_wire(evidence: dict, strategy: dict, *, revoked: bool) -> None:
     assert items["strategy", strategy["baseline"]] == "active"
     assert {"cases", "seed", "outcomes", "selected"}.isdisjoint(json.dumps(trial).split('"'))
     protocol = next(ref for kind, ref in items if kind == "confirmation_protocol")
-    assert call("methods", kind="confirmation_protocol", ref=protocol)["trials"] == []
+    protocol_version = call("methods", kind="confirmation_protocol", ref=protocol)
+    assert protocol_version["trials"] == []
+    assert (
+        protocol_version["label"] == protocol_version["protocol_ref"] == "private-paired-counter@1"
+    )
     assert version.encode() not in request(web + "/methods")
     assert version.encode() not in request(web + "/studio/methods")
     print(

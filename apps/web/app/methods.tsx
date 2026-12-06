@@ -118,6 +118,14 @@ export function MethodVersion({ row, open }: { row: Row; open: OpenRecord }) {
             trials.filter(isRow).map(({ comparison, ...trial }, i) => (
               <div key={i}>
                 <Fields row={trial} />
+                {typeof trial.snapshot_ref === "string" && (
+                  <button
+                    className="link"
+                    onClick={() => open("record", String(trial.snapshot_ref))}
+                  >
+                    {t("Open frozen snapshot", "查看冻结快照")}
+                  </button>
+                )}
                 {Array.isArray(comparison) && (
                   <Grid
                     caption={t("Paired comparison results", "配对对照结果")}

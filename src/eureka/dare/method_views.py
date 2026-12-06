@@ -10,13 +10,14 @@ from eureka.dare.postgres_research import _sources
 _CATALOG = """
 WITH catalog AS (
     SELECT 'research_protocol' AS kind, p.id AS version_ref, p.policy_id,
-        p.protocol AS protocol_ref, p.baseline_type AS label,
+        p.protocol AS protocol_ref, p.protocol AS label,
         CASE WHEN p.policy_id=%(policy)s THEN 'configured' ELSE 'historical' END AS state,
-        jsonb_build_object('output_schema_ref',p.output_schema) AS details, NULL::uuid[] AS sources
+        jsonb_build_object('output_schema_ref',p.output_schema,'task_type',p.baseline_type) AS details,
+        NULL::uuid[] AS sources
     FROM research_pack p WHERE p.project_id=%(project)s
     UNION ALL
     SELECT 'confirmation_protocol', p.id, p.policy_id, p.archive->>'protocol',
-        p.archive->>'implementation',
+        p.archive->>'protocol',
         CASE WHEN w.protocol_id IS NOT NULL THEN 'withdrawn'
              WHEN p.policy_id=%(policy)s THEN 'configured' ELSE 'historical' END,
         jsonb_build_object('sha256',p.sha256,'withdrawal_reason',w.reason), NULL
@@ -24,7 +25,7 @@ WITH catalog AS (
       ON (w.project_id,w.protocol_id)=(p.project_id,p.id)
     WHERE p.project_id=%(project)s
     UNION ALL
-    SELECT 'configured_method', m.id, m.policy_id, m.protocol, m.output_schema,
+    SELECT 'configured_method', m.id, m.policy_id, m.protocol, m.phase || ' · ' || m.output_schema,
         CASE WHEN m.policy_id=%(policy)s THEN 'configured' ELSE 'historical' END,
         jsonb_build_object('phase',m.phase,'sha256',m.spec_sha256), NULL
     FROM approved_method m WHERE m.project_id=%(project)s
@@ -99,11 +100,16 @@ SELECT p.candidate_id::text AS trial_ref,p.plan->>'baseline' AS baseline_ranker,
     p.plan->'max_extra' AS thresholds,e.id::text AS evaluation_ref,e.passed,
     e.recorded_at::text AS evaluated_at,
     (SELECT jsonb_agg(jsonb_build_object('split',case_row->'split','scenario',case_row->'scenario',
-        'frozen_case',case_row->'frozen_case','delta',case_row->'delta',
-        'baseline',(case_row->'arms'->'baseline')-'selected',
-        'candidate',(case_row->'arms'->'candidate')-'selected',
-        'fifo',(case_row->'arms'->'fifo')-'selected') ORDER BY n)
-      FROM jsonb_array_elements(e.metrics) WITH ORDINALITY AS m(case_row,n)) AS comparison,
+        'frozen_case',case_row->'frozen_case') || scores ORDER BY n)
+      FROM jsonb_array_elements(e.metrics) WITH ORDINALITY AS m(case_row,n)
+      CROSS JOIN LATERAL (
+        SELECT jsonb_object_agg(arm,(
+            SELECT jsonb_object_agg(metric,value) FROM jsonb_each(measures) AS measure(metric,value)
+            WHERE metric IN ('cost','false_upgrades','misses','discovery_delay','starvation')
+        )) AS scores
+        FROM jsonb_each(case_row->'arms' || jsonb_build_object('delta',case_row->'delta')) AS a(arm,measures)
+        WHERE arm IN ('baseline','candidate','fifo','delta')
+      ) summary) AS comparison,
     r.id::text AS independent_review_ref,r.reviewer::text AS reviewer_ref,
     r.record->>'assessment' AS assessment,r.recorded_at::text AS reviewed_at,
     r.record->>'frozen_evaluation_ref' AS plan_sha256,r.record->>'metrics_ref' AS metrics_ref

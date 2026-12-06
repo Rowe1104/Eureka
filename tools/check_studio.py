@@ -85,6 +85,7 @@ def main(scenario: str) -> None:
         for r in protocols["items"]
     )
     assert len(protocol["sha256"]) == 64
+    assert protocol["label"] == protocol["protocol_ref"]
     assert judgment["snapshot_ref"] in {trial["snapshot_ref"] for trial in protocol["trials"]}
     assert {"archive", "objects", "key_sha256"}.isdisjoint(protocol)
     workspace("record", 404, ref=str(uuid4()))
