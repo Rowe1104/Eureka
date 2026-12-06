@@ -164,7 +164,7 @@ def test_event_envelope_and_database_isolation(database: str) -> None:
     child = left.authority.update_policy(
         replace(next_command(left.ctx, 2), causation_id=ref), manifest()
     )
-    root = Path("docs/开发基线/contracts")
+    root = Path("docs/standards/contracts")
     schema = json.loads((root / "event-envelope.schema.json").read_text(encoding="utf8"))
     with inspect_as_kernel(database, left.ctx.project) as db:
         env, payload = db.execute(

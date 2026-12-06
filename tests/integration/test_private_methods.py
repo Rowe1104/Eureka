@@ -75,7 +75,7 @@ def test_private_method_lifecycle(
     formal = governor()
     cap = {"method_attempt": 1}
     schema = Draft202012Validator(
-        json.loads(Path("docs/开发基线/contracts/method-strategy.schema.json").read_text("utf8"))
+        json.loads(Path("docs/standards/contracts/method-strategy.schema.json").read_text("utf8"))
     )
     with psycopg.connect(database, autocommit=True) as db:
         protocol = ResearchProtocol("behavior")
