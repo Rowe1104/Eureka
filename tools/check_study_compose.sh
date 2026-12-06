@@ -310,7 +310,15 @@ assert m["formal_analyses"]==a and m["new_independent_units"]==(u if a else None
       docker image tag "$web_image" "eureka-m2-$scenario-$suffix-web:dev"
     fi
     "${stack[@]}" up -d --wait --wait-timeout 120 --no-build --no-deps api private-workspace web
-    "${stack[@]}" exec -T api python -m eureka.private_runtime browser-code |
+    {
+      "${stack[@]}" exec -T api python -m eureka.private_runtime browser-code
+      if [[ $scenario == normal ]]; then
+        pg "SELECT jsonb_build_object('ref',r.id,'project',r.project_id,'strategy',r.strategy_id,
+          'revision',p.revision,'snapshot',r.snapshot,'result',r.result)
+          FROM decision_round r JOIN decision_policy p
+          ON (p.project_id,p.id)=(r.project_id,r.strategy_id)"
+      fi
+    } |
       PYTHONPATH=src EUREKA_WEB_ORIGIN="http://127.0.0.1:$WEB_PORT" ARP_ORIGIN="https://127.0.0.1:$ARP_PORT" \
         python3 tools/check_studio.py "$scenario"
     [[ $(pg "SELECT count(*) FROM publication_release") == 0 ]]
