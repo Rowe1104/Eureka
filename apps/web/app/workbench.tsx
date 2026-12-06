@@ -13,6 +13,7 @@ import { ResearchEvents } from "./events";
 import Governance, { initialDraft } from "./governance";
 import { failure, message, WorkspaceError } from "./messages";
 import { ResearchPage, type Position } from "./research-page";
+import { ExecutorResources } from "./executor-resources";
 
 const titles: Record<Screen, string> = {
   goals: "Research goals",
@@ -26,6 +27,7 @@ const titles: Record<Screen, string> = {
   operations: "Operations overview",
   diagnostics: "Tasks & permits",
   budget: "Budget accounts",
+  executors: "Executor resources",
   governance: "Publication governance",
   methods: "Protocols, methods & strategies",
 };
@@ -45,7 +47,7 @@ const groups = [
   { name: ["Tasks", "任务"], views: ["tasks"] },
   {
     name: ["Operations", "运行"],
-    views: ["operations", "diagnostics", "budget"],
+    views: ["operations", "diagnostics", "budget", "executors"],
   },
   { name: ["Governance", "治理"], views: ["governance", "methods"] },
 ] as const;
@@ -57,6 +59,7 @@ type Session = {
   landing: Screen;
   review: boolean;
   publish: boolean;
+  manageExecutors: boolean;
   views: Set<Screen>;
   signal: AbortSignal;
   participation: string | null;
@@ -74,7 +77,12 @@ function sessionViews(entry: Row): Set<Screen> {
   if (entry.can_read_methods === true) views.add("methods");
   if (entry.can_read_tasks === true) views.add("tasks");
   if (entry.can_read_operations === true) {
-    for (const view of ["operations", "diagnostics", "budget"] as const)
+    for (const view of [
+      "operations",
+      "diagnostics",
+      "budget",
+      "executors",
+    ] as const)
       views.add(view);
     if (entry.can_read_goals === true) views.add("decisions");
   }
@@ -119,6 +127,7 @@ function Studio({
               session.eventAuthorization ||
             (entry.can_review === true) !== session.review ||
             (entry.can_publish === true) !== session.publish ||
+            (entry.can_manage_executors === true) !== session.manageExecutors ||
             views.size !== session.views.size ||
             [...views].some((view) => !session.views.has(view)))
         )
@@ -254,6 +263,11 @@ function Studio({
           request={request}
           leave={leave}
         />
+      ) : screen === "executors" ? (
+        <ExecutorResources
+          request={request}
+          canManage={session.manageExecutors}
+        />
       ) : (
         <ResearchPage
           key={screen}
@@ -328,6 +342,7 @@ export default function Workbench({
             : (r.landing as Screen),
         review: r.can_review === true,
         publish: r.can_publish === true,
+        manageExecutors: r.can_manage_executors === true,
         views,
         eventAuthorization:
           typeof r.event_authorization === "string"

@@ -4,11 +4,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from eureka.dare.confirmation_store import blind_executor, formal_package
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.decision import Candidate, Snapshot
+from eureka.dare.executor_resources import executor_admissions
 from eureka.dare.method_store import permitted
 from eureka.dare.postgres import _one
 from eureka.dare.postgres_events import REGISTRY
@@ -76,21 +77,20 @@ def _executors(
         (ctx.project, sources),
     ).fetchall()
     rows = db.execute(
-        """SELECT e.grant_id,e.consent_version,g.actor_id,e.kind,e.attestation,e.verified,e.authorized,
-        e.conditions,e.max_seconds,m.input_mode,ARRAY(SELECT artifact_id FROM grant_input i WHERE
+        sql.SQL("""SELECT e.grant_id,e.consent_version,g.actor_id,e.kind,e.attestation,e.verified,e.authorized,
+        e.conditions,e.runtime_limit,m.input_mode,ARRAY(SELECT artifact_id FROM grant_input i WHERE
         (i.project_id,i.grant_id,i.consent_version)=(e.project_id,e.grant_id,e.consent_version)),
-        (SELECT jsonb_object_agg(unit_ref,maximum) FROM executor_limit l WHERE
-        (l.project_id,l.grant_id,l.consent_version)=(e.project_id,e.grant_id,e.consent_version)),
+        e.unit_limits,
         NOT EXISTS(SELECT FROM lease active WHERE active.project_id=g.project_id AND active.actor_id=g.actor_id
             AND active.closed_at IS NULL AND active.expires_at>clock_timestamp())
-        FROM executor_profile e JOIN grant_record g ON (g.project_id,g.id,g.consent_version)=
+        FROM {} e JOIN grant_record g ON (g.project_id,g.id,g.consent_version)=
         (e.project_id,e.grant_id,e.consent_version) JOIN grant_material m
         ON (m.project_id,m.grant_id,m.consent_version)=(e.project_id,e.grant_id,e.consent_version)
-        WHERE e.project_id=%s AND e.online AND NOT g.pending AND g.revoked_at IS NULL
+        WHERE e.project_id=%s AND e.admission_enabled AND NOT g.pending AND g.revoked_at IS NULL
         AND g.expires_at>clock_timestamp() AND g.scopes @> ARRAY['project:read','tasks:work']
         AND g.claim_limit>(SELECT count(*) FROM lease WHERE project_id=g.project_id AND grant_id=g.id)
         AND m.policy_ref=%s AND m.destination_ref=%s AND m.input_mode=%s AND %s=ANY(m.allowed_kinds)
-        ORDER BY e.grant_id""",
+        ORDER BY e.grant_id""").format(executor_admissions(db)),
         (
             ctx.project,
             binding["material_policy"],

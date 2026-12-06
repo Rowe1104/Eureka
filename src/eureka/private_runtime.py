@@ -248,21 +248,39 @@ def create_private_apps(
     )
     args = (deployment.connections.pg, project, c.evidence_key.get_secret_value(), staff)
     evidence = OfflineEvidence(*args, member=member)
-    reads = ResearchReads(*args, member=member)
     governance = Governance(*args)
+    identities: tuple[BrowserIdentity, ...] = (
+        BrowserIdentity("Private operator", digest(c.browser_code.get_secret_value()), staff_token),
+    )
+    studio_staff: tuple[StaffCredential, ...] = staff
+    if c.resource_admin is not None:
+        token = c.resource_admin.token.get_secret_value()
+        studio_staff += (
+            StaffCredential(
+                c.context("manager"),
+                digest(token),
+                frozenset({Scope.READ, Scope.OPERATIONS_READ, Scope.ADMIN}),
+                c.expires,
+            ),
+        )
+        identities += (
+            BrowserIdentity(
+                "Resource administrator",
+                digest(c.resource_admin.browser_code.get_secret_value()),
+                token,
+            ),
+        )
+    reads = ResearchReads(*args, member=member)
+    studio_reads = ResearchReads(*args[:3], studio_staff, member=member)
     api, storage = create_offline_apps(
         arp, CONTRACT, origin, objects_origin, evidence=evidence, reads=reads, governance=governance
     )
     workspace = create_workspace(
-        reads,
+        studio_reads,
         arp,
         evidence,
         governance,
-        (
-            BrowserIdentity(
-                "Private operator", digest(c.browser_code.get_secret_value()), staff_token
-            ),
-        ),
+        identities,
         participation_url=f"{origin}/participate",
     )
     for app in (api, storage, workspace):
@@ -322,6 +340,7 @@ def main() -> None:
             "probe",
             "status",
             "browser-code",
+            "resource-admin-code",
             "owner-token",
             "ca",
         ),
@@ -343,6 +362,11 @@ def main() -> None:
             print(json.dumps(Deployment.load().status(), default=str))
         elif args.action == "ca":
             print(CA.read_text(), end="")
+        elif args.action == "resource-admin-code":
+            admin = PrivateConfig.load().resource_admin
+            if admin is None:
+                raise Rejected("resource_admin_not_configured")
+            print(admin.browser_code.get_secret_value())
         else:
             c = PrivateConfig.load()
             print(

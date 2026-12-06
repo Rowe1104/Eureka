@@ -434,6 +434,7 @@ def bootstrap(
     *,
     failure_visibility: bool = False,
     method_trial: bool = False,
+    resource_admin: bool = False,
 ) -> UUID:
     if method_trial and (study is None or study.comparable or failure_visibility):
         raise Rejected("configuration_lab_requires_synthetic_gap")
@@ -453,6 +454,14 @@ def bootstrap(
         if existing and existing != [(project,)]:
             raise Rejected("private_project_mismatch")
         vault(config, bool(existing))
+        if resource_admin and config.resource_admin is None:
+            manifest = STATE / "private.json"
+            values = json.loads(manifest.read_bytes())
+            values["resource_admin"] = {
+                "token": secrets.token_urlsafe(48),
+                "browser_code": secrets.token_urlsafe(48),
+            }
+            write_private(manifest, json.dumps(values).encode())
         if existing:
             if (study is not None or failure_visibility) and db.execute(
                 "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
@@ -522,13 +531,18 @@ def main() -> None:
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
         parser.add_argument(
+            "--resource-admin",
+            action="store_true",
+            help="bind a separate Studio access code to the existing synthetic project manager",
+        )
+        parser.add_argument(
             "--configuration-lab",
             action="store_true",
             help="provision a bounded method lab for an isolated synthetic gap",
         )
         args = parser.parse_args()
         print(
-            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility, method_trial=args.configuration_lab)}"
+            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility, method_trial=args.configuration_lab, resource_admin=args.resource_admin)}"
         )
     except psycopg.Error as exc:
         raise SystemExit(

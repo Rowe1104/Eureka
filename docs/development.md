@@ -251,3 +251,21 @@ python -m eureka.arp_client revoke
 重启后登录同一项目核对原任务和观察源。回退时关闭私有栈，保留这些卷，使用上一个已批准的构建和独立的开发项目名。M1 没有新的数据库迁移，历史账本和对象版本随原卷保留。数据库或对象事故的复原走 DEV-027 配对恢复；此本地宿主的卷隔离不代表生产故障域隔离。引导身份有效期为 30 日，证书有效期为一年，长期续期与灾难恢复后的私有部署重绑定留待独立运行工作。
 
 `bash tools/check_private_compose.sh` 在独立 Compose 项目运行空库引导、真实登录领交与同卷复验，也是现有 Compose Actions 的新增步骤。验收只使用合成内容和无外部模型的计量路径。M2 多轮、M3-min 的扩展联调、M4 独立参与者和相应 C1/C2/G0-D 另行核收。
+
+### 私有 Studio 的执行器资源
+
+在 Studio 的「运行 → 执行器资源」查看当前项目有效登记的执行器、验证与授权能力及当前准入限额。普通运营身份只读。离线模型的输入项数、UTF-8 输入字节数和响应字节数来自现有执行器实现。
+
+如已批准在**隔离合成栈**中启用资源配置，用当前项目的 Compose 命令执行以下操作。首次引导或已有私有项目均可使用同一入口。重复引导保留原访问码，已有宿主须重启工作台服务以加载凭据。
+
+```bash
+umask 077
+mkdir -p .local/private-client
+"${private[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --resource-admin
+"${private[@]}" restart private-workspace
+"${private[@]}" exec -T private-workspace python -m eureka.private_runtime resource-admin-code > .local/private-client/resource-admin-code
+```
+
+访问码映射到该合成项目已有的管理员授权，仅在私有 Studio 使用。通过私密渠道交付访问码。保存设置时重新核对当前授权、目标登记和配置版本。停用、运行时限、各单位限额只影响后续决策与认领。新配置上限受原登记约束，正在运行的租约、Run 分配和预留按原条件结算。工作台只提供已登记资源的准入设置。
+
+恢复时以当前配置版本重新保存上一组限额或恢复准入，并保留历史修订。迁移 `m018_executor_controls` 在空配置表时可降级。已有控制记录时保留数据卷、迁移头及施行这些限制的应用版本，必要时停止认领并向前修复。通过 `tests/integration/test_executor_resources.py` 复验项目、授权、配置持久化与实际离线模型结算。

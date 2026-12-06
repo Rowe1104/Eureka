@@ -36,6 +36,12 @@ CAPS = {"actions": 1, "seconds": 50}
 STAFF_SCOPES = (Scope.READ, Scope.RESEARCH_READ, Scope.OPERATIONS_READ, Scope.PUBLICATION_REVIEW)
 
 
+class ResourceAdmin(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    token: SecretStr
+    browser_code: SecretStr
+
+
 class PrivateConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     version: int
@@ -50,6 +56,7 @@ class PrivateConfig(BaseModel):
     owner_token: SecretStr
     staff_token: SecretStr
     browser_code: SecretStr
+    resource_admin: ResourceAdmin | None = None
 
     @classmethod
     def load(cls, directory: Path = STATE) -> PrivateConfig:
@@ -59,6 +66,13 @@ class PrivateConfig(BaseModel):
             for name, field_info in cls.model_fields.items()
             if field_info.annotation is SecretStr
         ]
+        if result.resource_admin:
+            values.extend(
+                (
+                    result.resource_admin.token.get_secret_value(),
+                    result.resource_admin.browser_code.get_secret_value(),
+                )
+            )
         if (
             result.version != 1
             or result.created.utcoffset() is None

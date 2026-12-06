@@ -11,6 +11,7 @@ export const screens = {
   diagnostics: "任务与许可",
   operations: "运行看板",
   budget: "预算账户",
+  executors: "执行器资源",
   governance: "发布治理",
   methods: "协议、方法与策略",
 } as const;

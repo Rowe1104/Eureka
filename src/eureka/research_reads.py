@@ -14,8 +14,9 @@ from eureka.dare.arp import Call
 from eureka.dare.arp_access import Fields, digest
 from eureka.dare.arp_tasks import page
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.executor_resources import ResourceChange, configure, profiles
 from eureka.dare.method_views import catalog
-from eureka.dare.postgres import _authorize, _clock, _grants, _retry_contention
+from eureka.dare.postgres import _authorize, _clock, _global, _grants, _project, _retry_contention
 from eureka.dare.research_views import (
     ResearchView,
     knowledge_record,
@@ -72,6 +73,8 @@ class ResearchReads(OfflineEvidence):
                 can_read_methods=role == "staff" and Scope.RESEARCH_READ in scopes,
                 can_read_tasks=role == "agent" and "tasks:read" in scopes,
                 can_read_operations=role == "staff" and Scope.OPERATIONS_READ in scopes,
+                can_manage_executors=role == "staff"
+                and {Scope.OPERATIONS_READ, Scope.ADMIN} <= scopes,
                 can_review=role == "staff" and Scope.PUBLICATION_REVIEW in scopes,
                 can_publish=role == "staff" and Scope.PUBLICATION_APPROVE in scopes,
             )
@@ -100,6 +103,54 @@ class ResearchReads(OfflineEvidence):
 
     def browser_events(self, bearer: str, cursor: str) -> Fields:
         return self._read(Call("events", str(self.project), "", bearer, "", {}, {"cursor": cursor}))
+
+    @_retry_contention
+    def executor_resources(
+        self,
+        bearer: str,
+        *,
+        cursor: str = "",
+        key: UUID | None = None,
+        change: ResourceChange | None = None,
+    ) -> Fields:
+        call = Call(
+            "studioExecutorResources",
+            str(self.project),
+            f"studio-executors/{key}" if key else "",
+            bearer,
+            "",
+            {},
+            {},
+        )
+        with self._transaction(self.project, None) as db:
+            if change is not None:
+                if digest(bearer) not in self._staff:
+                    raise Rejected("scope_denied")
+                _global(db)
+                _project(db, self.project, exclusive=True)
+            role, ctx, scopes, expires, _ = self._authenticate(db, call)
+            if role != "staff" or Scope.OPERATIONS_READ not in scopes:
+                raise Rejected("scope_denied")
+            if change is not None and (Scope.ADMIN not in scopes or key is None):
+                raise Rejected("scope_denied")
+            grant = _grants(db, ctx)[ctx.grant]
+            _authorize(db, ctx, grant, Scope.OPERATIONS_READ)
+            if change is not None:
+                _authorize(db, ctx, grant, Scope.ADMIN)
+                result = configure(db, ctx, change)
+            else:
+                partition = self._event_authorization(
+                    ctx, bearer, scopes, grant.row_version, expires
+                )
+                result = page(
+                    profiles(db, ctx.project),
+                    {"cursor": cursor},
+                    "executors:" + partition,
+                    self._key,
+                )
+            if expires <= _clock(db):
+                raise Rejected("revoked")
+            return result
 
     def dispatch(self, call: Call) -> Fields:
         if call.op not in READ_OPERATIONS:
