@@ -6,6 +6,7 @@ suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 pg() { "${stack[@]}" exec -T postgres sh -ec 'psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<< "$1"; }
 await_fact() {
   local deadline=$((SECONDS + 110))
+  if [[ -n ${observation_end:-} ]] && (( observation_end < deadline )); then deadline=$observation_end; fi
   until [[ $(pg "$1") == t ]]; do
     if (( SECONDS >= deadline )); then
       echo "M2 missing fact $1"
@@ -15,6 +16,17 @@ await_fact() {
     fi
     sleep 1
   done
+}
+sample() {
+  pg "SELECT jsonb_build_object('elapsed_seconds',$((SECONDS - observation_start)),
+    'phase','$1','accepted',(SELECT count(*) FROM task WHERE state='ACCEPTED'),
+    'decision_rounds',(SELECT count(*) FROM decision_round),
+    'ready',(SELECT count(*) FROM task WHERE state='READY'),
+    'pending_outbox',(SELECT count(*) FROM outbox WHERE delivered_at IS NULL),
+    'terminal_outbox',(SELECT count(*) FROM outbox WHERE terminal_reason IS NOT NULL),
+    'study_retries',(SELECT count(*) FROM event_followup WHERE terminal_reason LIKE 'study:retry:%'),
+    'parked',(SELECT count(*) FROM event_followup WHERE terminal_reason LIKE 'study:parked:%'),
+    'unknown_actions',(SELECT count(*) FROM experiment_action WHERE state='UNKNOWN'))"
 }
 snapshot() {
   pg "SELECT jsonb_build_array((SELECT count(*) FROM task),(SELECT count(*) FROM research_permit),
@@ -33,6 +45,7 @@ cleanup() {
 runtime_image=${1:-}
 web_image=${2:-}
 for scenario in normal null missing budget stop; do
+  unset observation_end
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
   trap cleanup EXIT
@@ -66,6 +79,9 @@ for scenario in normal null missing budget stop; do
         CREATE TRIGGER study_receipt_fault BEFORE UPDATE ON experiment_action FOR EACH ROW
         WHEN (OLD.delta=-1 AND OLD.state='INTENT' AND NEW.state='COMMITTED')
         EXECUTE FUNCTION study_receipt_fault()"
+    observation_start=$SECONDS
+    observation_end=$((observation_start + 180))
+    sample start
     "${stack[@]}" up -d --wait --no-deps worker recovery private-study
     await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%no_executor%')
       AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM research_permit)"
@@ -73,6 +89,7 @@ for scenario in normal null missing budget stop; do
     pg "UPDATE executor_profile SET online=true"
     await_fact "SELECT EXISTS(SELECT FROM domain_event WHERE event_type='ResearchPermit.Issued')"
     await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE failures>0 AND retry_at IS NOT NULL)"
+    sample storage_outage
     node=$("${stack[@]}" ps -q private-study)
     "${stack[@]}" stop private-study
     "${stack[@]}" up -d --wait --no-deps objects
@@ -137,6 +154,24 @@ PY
       await_fact "SELECT EXISTS(SELECT FROM event_projection WHERE namespace='projection:'||replace('$namespace','-',''))
         AND NOT EXISTS(SELECT FROM outbox WHERE delivered_at IS NULL)"
       [[ $(snapshot) == "$before" ]]
+      sample drained
+      # Keep consumers live through three additional five-second idle intervals.
+      for _ in 1 2 3; do
+        sleep 5
+        sample idle
+        [[ $(snapshot) == "$before" ]]
+      done
+      (( SECONDS <= observation_end ))
+      [[ $(pg "SELECT NOT EXISTS(SELECT FROM outbox WHERE delivered_at IS NULL OR terminal_reason IS NOT NULL)
+        AND NOT EXISTS(SELECT FROM event_followup WHERE terminal_reason LIKE 'study:parked:%'
+          OR terminal_reason LIKE 'study:retry:%')
+        AND NOT EXISTS(SELECT FROM experiment_action WHERE state='UNKNOWN')
+        AND NOT EXISTS(SELECT FROM task WHERE state='READY')") == t ]]
+      for service in worker recovery private-study; do
+        [[ $(docker inspect --format '{{.State.Running}}' "$("${stack[@]}" ps -q "$service")") == true ]]
+      done
+      echo "M4 observed_seconds=$((SECONDS - observation_start)) idle_min_seconds=15 limit_seconds=180"
+      unset observation_end
       ;;
     null)
       await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE terminal_reason='study:watch')

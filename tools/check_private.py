@@ -3,17 +3,53 @@
 import json
 import ssl
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from html import unescape
 from os import environ
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import monotonic, sleep
 from typing import cast
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from eureka.arp_client import Data, Pilot, save
+from eureka.arp_client import Data, Pilot, Refused, save
+
+
+def race_claim(path: Path, api: str, objects: str, task: str) -> None:
+    """Two connections share a synthetic consent but send distinct claim intents."""
+    ready = Barrier(2, timeout=15)
+
+    class Contender(Pilot):
+        def call(self, route: str, body: Data | None = None, *, lease: bool = False) -> Data:
+            if route.endswith("/claim"):
+                ready.wait()
+            return super().call(route, body, lease=lease)
+
+    def claim(directory: str) -> Data | None:
+        local = Path(directory) / "session.json"
+        save(local, json.loads(path.read_bytes()))
+        pilot = Contender(local, api, objects, environ["ARP_CA"])
+        try:
+            assert pilot.step("claim", task)["task_id"] == task
+        except Refused as exc:
+            if exc.status != 409:
+                raise
+            return None
+        return pilot.state
+
+    with (
+        TemporaryDirectory() as first,
+        TemporaryDirectory() as second,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        winners = [state for state in pool.map(claim, (first, second)) if state is not None]
+    assert len(winners) == 1
+    save(path, winners[0])
+    print("M4 wire claim: two distinct intents, one winner, one HTTP 409")
 
 
 def request(
@@ -41,6 +77,13 @@ def request(
 def main(phase: str) -> None:
     api, objects, web = (environ[k] for k in ("ARP_ORIGIN", "ARP_OBJECTS", "EUREKA_WEB_ORIGIN"))
     root = Path(environ["ARP_STATE"])
+    if phase == "stopped":
+        browser = (root / "browser").read_text().strip()
+        request(
+            web + "/workspace", token=browser, origin=web, payload={"view": "timeline"}, code=403
+        )
+        print("M4 stopped: the previously authorized Studio credential was refused")
+        return
     for base in (api, objects):
         assert json.loads(request(base + "/healthz")) == {"status": "ok"}
         assert json.loads(request(base + "/readyz")) == {"status": "ready"}
@@ -96,7 +139,7 @@ def main(phase: str) -> None:
         sleep(0.5)
     assert len(tasks) == 1, workspace("operations")
     task = tasks[0]["task_id"]
-    assert step("claim", task)["task_id"] == task
+    race_claim(path, api, objects, task)
     context = step("context")["items"]
     assert [i["content"] for i in context] == ['{"observation":1}']
     assert step("heartbeat")["expires_at"]
