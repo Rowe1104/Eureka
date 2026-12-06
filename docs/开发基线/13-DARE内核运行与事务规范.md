@@ -166,4 +166,4 @@ S1/S2 使用冻结的合成场景（真变化、共享评分器偏差、纯空�
 
 ## DEV-028 持续运行装配
 
-[26 第 3 节](26-系统运行集成与持续科研设计.md#3-持续科研运行设计m2) 将本规范四循环接到已实现的 EventWorker、event_followup、Recovery、PostgresDecisions.run_pending 和领域命令。现有决策扫描和授权绑定必须复用；补齐缺失的实际科研消费者及持久进度，不另造平行事件、任务或预算系统。正常运行不能依赖 pytest fixture 逐项调用内部命令；外部效果未知、稳定命令 ID、独立确认、禁止无授权执行及版本化规则不变。实际多轮合成验收由 [27 M2/M4](27-后续开发任务与集成验收计划.md) 承担，不能将其视为真实智能有效性或科学结论。
+[26 第 3 节](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/26-%E7%B3%BB%E7%BB%9F%E8%BF%90%E8%A1%8C%E9%9B%86%E6%88%90%E4%B8%8E%E6%8C%81%E7%BB%AD%E7%A7%91%E7%A0%94%E8%AE%BE%E8%AE%A1.md#3-持续科研运行设计m2) 将本规范四循环接到已实现的 EventWorker、event_followup、Recovery、PostgresDecisions.run_pending 和领域命令。现有决策扫描和授权绑定必须复用；补齐缺失的实际科研消费者及持久进度，不另造平行事件、任务或预算系统。正常运行不能依赖 pytest fixture 逐项调用内部命令；外部效果未知、稳定命令 ID、独立确认、禁止无授权执行及版本化规则不变。实际多轮合成验收由 [27 M2/M4](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/27-%E5%90%8E%E7%BB%AD%E5%BC%80%E5%8F%91%E4%BB%BB%E5%8A%A1%E4%B8%8E%E9%9B%86%E6%88%90%E9%AA%8C%E6%94%B6%E8%AE%A1%E5%88%92.md) 承担，不能将其视为真实智能有效性或科学结论。

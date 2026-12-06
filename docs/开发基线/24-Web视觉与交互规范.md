@@ -1,6 +1,6 @@
 # Eureka Web — Essence 视觉与交互设计规范
 
-以已迭代确认的 Essence 原型为视觉基准：[完整首页与 Explore 参考](web-essence/essence-observatory.html)。全站应统一，而非只有首页使用新风格、其他页面仍为传统后台。参考 UI UX Pro Max 的 Minimalism & Swiss Style、Data-Dense（仅授权运营视图）、可访问性及关系图规范；不强制安装某个 UI 库或设计技能。设计主张：**以内容、排版、留白、比例和节奏体现科技感。**
+以已迭代确认的 Essence 原型为视觉基准：[完整首页与 Explore 参考](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/web-essence/essence-observatory.html)。全站应统一，而非只有首页使用新风格、其他页面仍为传统后台。参考 UI UX Pro Max 的 Minimalism & Swiss Style、Data-Dense（仅授权运营视图）、可访问性及关系图规范；不强制安装某个 UI 库或设计技能。设计主张：**以内容、排版、留白、比例和节奏体现科技感。**
 
 ## 1. 视觉系统
 
@@ -63,4 +63,4 @@
 
 ## 5. 安全可用性与验收
 
-低权限页面不能通过颜色、禁用按钮、隐藏 DOM、图例总量或空态暴露他人记录。无权限操作不提供可触发入口；服务端仍校验，UI 不是安全边界。消息使用真实返回码和安全 correlation ID；禁止凭据、隐藏真值、未脱敏材料、原始错误栈和第三方跟踪。禁止在页面、浏览器持久化、SSR/缓存中注入访问码与私有响应。危险写操作严格保留原有版本/摘要/独立性/幂等语义。以 [页面交接](25-Web页面设计与实施交接.md) 回归检查与现有 DEV-025/TC-11/12/32、MVP-X05 为准。
+低权限页面不能通过颜色、禁用按钮、隐藏 DOM、图例总量或空态暴露他人记录。无权限操作不提供可触发入口；服务端仍校验，UI 不是安全边界。消息使用真实返回码和安全 correlation ID；禁止凭据、隐藏真值、未脱敏材料、原始错误栈和第三方跟踪。禁止在页面、浏览器持久化、SSR/缓存中注入访问码与私有响应。危险写操作严格保留原有版本/摘要/独立性/幂等语义。以 [页面交接](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/25-Web%E9%A1%B5%E9%9D%A2%E8%AE%BE%E8%AE%A1%E4%B8%8E%E5%AE%9E%E6%96%BD%E4%BA%A4%E6%8E%A5.md) 回归检查与现有 DEV-025/TC-11/12/32、MVP-X05 为准。

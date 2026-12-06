@@ -6,7 +6,7 @@
 | 核查基线 | main@9a53e94f69a9a4131721eaf2bc57dfdc81bdf60e；DEV-025 候选 PR #31 @11fdc6348ef6a201f358ae654788da102323c87b |
 | 范围 | 全站信息架构、公共体验、授权科研空间、参与与治理、前端与权威服务边界 |
 | 实施 | 复用现有 Next.js / React / TypeScript 与 DEV-024/025/026；不重写 DARE 或业务接口，不新增正式 DEV 编号 |
-| 配套 | [视觉与交互规范](24-Web视觉与交互规范.md)、[页面设计与实施交接](25-Web页面设计与实施交接.md)、[原型目录](web-essence/README.md) |
+| 配套 | [视觉与交互规范](24-Web视觉与交互规范.md)、[页面设计与实施交接](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/25-Web%E9%A1%B5%E9%9D%A2%E8%AE%BE%E8%AE%A1%E4%B8%8E%E5%AE%9E%E6%96%BD%E4%BA%A4%E6%8E%A5.md)、[原型目录](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/web-essence/README.md) |
 
 ## 1. 产品定位与原则
 
