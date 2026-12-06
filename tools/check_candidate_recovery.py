@@ -1,18 +1,18 @@
 """Exercise the completed disposable private ARP project with the DEV-027 recovery tools."""
 
 import json
+import re
 import sys
 from contextlib import closing
 from dataclasses import replace
-from os import environ
+from os import environ, fsync, umask
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 import boto3
 import psycopg
 from alembic.config import Config
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
+from psycopg.conninfo import make_conninfo
 
 from eureka.dare.domain.authority import Consent, Rejected, Scope
 from eureka.dare.global_operations import GlobalOperations
@@ -21,6 +21,16 @@ from eureka.disaster_recovery import recover, retire
 from eureka.material_buckets import provision
 from eureka.paired_backup import Pair, new_target
 from eureka.private_config import Connections, PrivateConfig, database, objects
+
+ARCHIVE = Path("/run/m4-archive")
+KEY_FILE = Path("/run/m4-key/backup.key")
+
+
+def record(path: Path, data: bytes) -> None:
+    with path.open("xb") as output:
+        output.write(data)
+        output.flush()
+        fsync(output.fileno())
 
 
 def stop(config: PrivateConfig, source: str, ledger: IndependentLedger) -> None:
@@ -52,6 +62,7 @@ def stop(config: PrivateConfig, source: str, ledger: IndependentLedger) -> None:
 
 
 def main(phase: str) -> None:
+    umask(0o077)
     config = PrivateConfig.load()
     source = database(environ["POSTGRES_USER"], environ["POSTGRES_PASSWORD"])
     vault = Connections.runtime(config).vault
@@ -60,13 +71,28 @@ def main(phase: str) -> None:
     if phase == "stop":
         stop(config, source, ledger)
         return
-    assert phase == "recover"
+    pair_id = config.ref("dr-pair")
+    if phase == "archive":
+        backup_key = Fernet.generate_key()
+        record(KEY_FILE, backup_key)
+        pair = Pair(ARCHIVE, pair_id, backup_key)
+        with closing(objects()) as original:
+            pair.backup(source, original, ledger)
+        # Persist the destination before retirement, so a fresh process can resume the same pair.
+        with psycopg.connect(new_target(source, Config("alembic.ini"))) as db:
+            record(ARCHIVE / "target", db.info.dbname.encode())
+        retire(source, ledger)
+        return
+    assert phase in ("wrong-key", "recover")
+    pair = Pair(ARCHIVE, pair_id, KEY_FILE.read_bytes())
+    target_name = (ARCHIVE / "target").read_text()
+    assert re.fullmatch(r"eureka_restore_[0-9a-f]{32}", target_name)
+    target = make_conninfo(source, dbname=target_name)
+    incident = retire(source, ledger)
     operator = config.context("dr-operator")
     reviewer = config.context("dr-reviewer")
     endpoint = "http://restore-objects:8333"
     with (
-        TemporaryDirectory() as directory,
-        closing(objects()) as original,
         closing(boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1")) as restored,
         closing(
             boto3.client(
@@ -78,10 +104,24 @@ def main(phase: str) -> None:
             )
         ) as reader,
     ):
-        pair = Pair(Path(directory), uuid4(), Fernet.generate_key())
-        pair.backup(source, original, ledger)
-        incident = retire(source, ledger)
-        target = new_target(source, Config("alembic.ini"))
+        if phase == "wrong-key":
+            try:
+                recover(
+                    Pair(ARCHIVE, pair_id, Fernet.generate_key()),
+                    target,
+                    restored,
+                    ledger,
+                    incident,
+                    material_reader=reader,
+                )
+            except InvalidToken:
+                with psycopg.connect(target) as db:
+                    assert db.execute(
+                        "SELECT state,phase FROM global_gate,recovery_control"
+                    ).fetchone() == ("stopped", "loading")
+                print("M4 retired source: wrong key refused; destination remains locked")
+                return
+            raise AssertionError("incorrect archive key accepted")
         provision(restored)
         report = recover(pair, target, restored, ledger, incident, material_reader=reader)
         assert report["objects"] == 2 and report["residual_unknown"] == 0
@@ -90,8 +130,15 @@ def main(phase: str) -> None:
         generation = int(str(report["generation"]))
         review = replace(reviewer, global_generation=generation, expected_version=generation)
         apply = replace(operator, global_generation=generation, expected_version=generation)
-        approval = fresh.approve_resume(review, "isolated candidate verification", target_ledger)
-        fresh.resume_all(replace(apply, command_id=uuid4()), approval, target_ledger)
+        with psycopg.connect(target) as db:
+            gate = db.execute("SELECT state,generation FROM global_gate").fetchone()
+        if gate == ("stopped", generation):
+            approval = fresh.approve_resume(
+                review, "isolated candidate verification", target_ledger
+            )
+            fresh.resume_all(
+                replace(apply, command_id=config.ref("dr-resume")), approval, target_ledger
+            )
         assert fresh.current_policy(replace(operator, global_generation=generation + 1))
         try:
             fresh.current_policy(config.context("staff"))

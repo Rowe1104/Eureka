@@ -27,7 +27,7 @@ stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private
 
 # The final drill retires its source. Only use volumes created by this invocation.
 existing_volumes=$(docker volume ls --format '{{.Name}}')
-for volume in postgres objects deny-vault restore-objects private-config private-trust study-config; do
+for volume in postgres objects deny-vault restore-objects private-config private-trust study-config m4-archive m4-key; do
   if grep -Fxq "${project}_$volume" <<< "$existing_volumes"; then
     rmdir -- "$state"
     echo "Refusing to run a retirement drill on existing $volume" >&2
@@ -137,8 +137,15 @@ PY
 echo 'M4 stop the live candidate, retire its source and verify a paired recovery'
 "${stack[@]}" up -d --wait --wait-timeout 60 --no-deps restore-objects
 dr=("${stack[@]}" run -T --rm --no-deps -e VAULT_HOST=deny-vault
-    -v "${project}_private-config:/run/eureka-private:ro" verify python -)
-"${dr[@]}" stop < tools/check_candidate_recovery.py
+    -v "${project}_private-config:/run/eureka-private:ro")
+"${dr[@]}" verify python - stop < tools/check_candidate_recovery.py
 python3 tools/check_private.py stopped
 "${stack[@]}" stop web private-workspace api private-objects worker recovery
-"${dr[@]}" recover < tools/check_candidate_recovery.py
+media=(-v "${project}_m4-archive:/run/m4-archive" -v "${project}_m4-key:/run/m4-key")
+"${stack[@]}" run -T --rm --no-deps --user 0 "${media[@]}" verify \
+  install -d -m 0700 -o 65532 -g 65532 /run/m4-archive /run/m4-key
+"${dr[@]}" "${media[@]}" verify python - archive < tools/check_candidate_recovery.py
+for phase in wrong-key recover; do
+  "${dr[@]}" -v "${project}_m4-archive:/run/m4-archive:ro" -v "${project}_m4-key:/run/m4-key:ro" \
+    verify python - "$phase" < tools/check_candidate_recovery.py
+done
