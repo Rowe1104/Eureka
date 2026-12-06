@@ -223,6 +223,12 @@ def source_version(config: PrivateConfig, name: str = "source", data: bytes = SO
         return version
 
 
+def manifest_digest(study: StudyInput | None, action_limit: int) -> str:
+    if study is None:
+        return _digest(["private-counter", 1, RULES, CAPS])
+    return _digest(["private-paired-study", 1, study.model_dump(), action_limit, RULES])
+
+
 def install_project(
     db: Connection, config: PrivateConfig, version: str, study: StudyInput | None, action_limit: int
 ) -> UUID:
@@ -251,9 +257,7 @@ def install_project(
     commands.create_project(
         manager,
         Manifest(
-            _digest(["private-paired-study", 1, study.model_dump(), action_limit, RULES])
-            if study
-            else _digest(["private-counter", 1, RULES, CAPS]),
+            manifest_digest(study, action_limit),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
         ),
@@ -390,8 +394,11 @@ def bootstrap(study: StudyInput | None = None, action_limit: int = 2) -> UUID:
             raise Rejected("private_project_mismatch")
         vault(config, bool(existing))
         if existing:
-            if study is not None:
-                raise Rejected("study_requires_fresh_project")
+            if study is not None and db.execute(
+                "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
+                (project,),
+            ).fetchone() != (manifest_digest(study, action_limit),):
+                raise Rejected("study_bootstrap_conflict")
             return project
         login(db, API_ROLE, config.api_password.get_secret_value())
         runtime = sql.Identifier(API_ROLE)

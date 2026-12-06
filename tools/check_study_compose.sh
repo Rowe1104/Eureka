@@ -28,7 +28,7 @@ cleanup() {
   "${stack[@]}" down --timeout 5
   return "$status"
 }
-for scenario in normal null missing budget; do
+for scenario in normal null missing budget stop; do
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
   trap cleanup EXIT
@@ -43,6 +43,11 @@ for scenario in normal null missing budget; do
   input=$(printf '{"previous":10,"current":14,"previous_score":10,"current_score":%d,"previous_config":"input@1","current_config":"%s"}' "$score" "$config")
   "${stack[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --study "$input" --action-limit "$cap"
   if [[ $scenario == normal ]]; then
+    "${stack[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --study "$input" --action-limit "$cap"
+    if "${stack[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --study "$input" --action-limit 1; then
+      echo 'M2 accepted a changed study bootstrap' >&2
+      exit 1
+    fi
     pg "UPDATE executor_profile SET online=false"
     "${stack[@]}" up -d --no-deps worker recovery
     await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%no_executor%')
@@ -57,6 +62,10 @@ for scenario in normal null missing budget; do
     "${stack[@]}" start objects
     "${stack[@]}" up -d --no-deps --force-recreate private-study
     [[ $node != "$("${stack[@]}" ps -q private-study)" ]]
+  elif [[ $scenario == stop ]]; then
+    "${stack[@]}" up -d --no-deps worker recovery
+    await_fact "SELECT EXISTS(SELECT FROM research_permit WHERE state='ISSUED')
+      AND NOT EXISTS(SELECT FROM run)"
   else
     "${stack[@]}" up -d --no-deps worker recovery private-study
   fi
@@ -120,7 +129,9 @@ PY
     budget)
       await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%\"blocked\": \"budget\"%')
         AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=2 AND NOT EXISTS(SELECT FROM confirmed_unit)"
-      "${stack[@]}" exec -T private-study python - <<'PY'
+      ;;
+    stop)
+      "${stack[@]}" run --rm -T --no-deps private-study python - <<'PY'
 from eureka.private_runtime import Deployment
 from eureka.dare.domain.authority import Denial
 from eureka.dare.postgres import PostgresAuthority
@@ -131,17 +142,24 @@ fact=op.begin_denial(ctx,Denial.PAUSE,ctx.project)
 op.confirm_denial(fact,d.ledger.append_and_verify(fact))
 PY
       before=$(snapshot)
-      "${stack[@]}" restart private-study
-      await_fact "SELECT state='paused' AND generation>0 FROM project"
+      "${stack[@]}" up -d --no-deps private-study
+      await_fact "SELECT EXISTS(SELECT FROM project WHERE state='paused' AND generation>0)
+        AND EXISTS(SELECT FROM decision_scan_progress WHERE failures>0 AND last_error='stale_generation')
+        AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM reservation)"
+      for _ in {1..15}; do
+        if "${stack[@]}" logs private-study | grep -F 'study_scan_paused reason=stale_generation'; then break; fi
+        sleep 1
+      done
+      "${stack[@]}" logs private-study | grep -F 'study_scan_paused reason=stale_generation'
       [[ $(snapshot) == "$before" ]]
       ;;
   esac
-  if [[ $scenario != budget ]]; then "${stack[@]}" exec -T private-study python -m eureka.private_study status; fi
+  if [[ $scenario != stop ]]; then "${stack[@]}" exec -T private-study python -m eureka.private_study status; fi
   # Scenario oracle and denominators live in the acceptance domain. The runner has no access.
   expected=0
   intervention_restarts=0
   if [[ $scenario == normal ]]; then expected=2; intervention_restarts=1; fi
-  if [[ $scenario == budget ]]; then expected=1; intervention_restarts=1; fi
+  if [[ $scenario == budget ]]; then expected=1; fi
   derived=$(pg "SELECT count(DISTINCT t.id) FROM task t JOIN decision_task dt ON dt.task_id=t.id
     JOIN research_intent i ON i.id=dt.intent_id JOIN research_proposal p ON p.id=i.proposal_id
     JOIN domain_event e ON e.id=p.received JOIN event_followup f ON f.event_id=e.causation_id

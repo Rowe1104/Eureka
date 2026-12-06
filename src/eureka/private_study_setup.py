@@ -14,9 +14,10 @@ from eureka import paired_counter as paired
 from eureka.dare.arp_access import Enrollment, authenticate, bootstrap, digest, registration
 from eureka.dare.domain.authority import Consent, Scope
 from eureka.dare.domain.research import Coverage, Goal
+from eureka.dare.materials import validate_fields
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_research import PostgresResearch
-from eureka.private_config import DESTINATION, MATERIAL_POLICY, STATE, PrivateConfig
+from eureka.private_config import DESTINATION, MATERIAL_POLICY, STUDY_STATE, PrivateConfig
 from eureka.synthetic_proposer import CAPS, PROTOCOL
 
 
@@ -115,6 +116,17 @@ def install(
 
     project = c.ref("project")
     raw = observation.model_dump_json().encode()
+    schema = c.ref("study/observation-schema")
+    fields: dict[str, object] = dict.fromkeys(
+        ("previous", "current", "previous_score", "current_score"), "integer"
+    )
+    configs = sorted({observation.previous_config, observation.current_config})
+    fields.update(previous_config=configs, current_config=configs)
+    validate_fields(raw, fields)
+    db.execute(
+        "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+        (project, schema, Jsonb(fields)),
+    )
     version = put(c, "study/source", raw)
     db.execute(
         """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,
@@ -125,11 +137,11 @@ def install(
             version,
             hashlib.sha256(raw).hexdigest(),
             len(raw),
-            policy,
+            schema,
         ),
     )
     key = secrets.token_bytes(32)
-    write_private(STATE / "study-score.key", key)
+    write_private(STUDY_STATE / "study-score.key", key)
     arc = archive(c, key)
     db.execute(
         "INSERT INTO confirmation_protocol VALUES (%s,%s,%s,%s,%s)",
@@ -227,7 +239,7 @@ def install(
         ),
         executor_kind="controlled_program",
     )
-    write_private(STATE / "study-program.grant", str(subject.ctx.grant).encode())
+    write_private(STUDY_STATE / "study-program.grant", str(subject.ctx.grant).encode())
     for unit, limit in (("action", action_limit), ("world_tick", 2), ("slot", 1)):
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(

@@ -32,7 +32,7 @@ from eureka.dare.postgres_confirmation import PostgresConfirmation
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_sessions import PostgresSessions
-from eureka.private_config import STATE
+from eureka.private_config import STUDY_STATE
 from eureka.private_runtime import Deployment
 from eureka.private_study_setup import StudyInput
 from eureka.synthetic_proposer import (
@@ -60,7 +60,7 @@ class Study(PostgresResearch):
         pg = deployment.connections.pg
         super().__init__(pg)
         self.c = deployment.config
-        self.program_grant = UUID((STATE / "study-program.grant").read_text())
+        self.program_grant = UUID((STUDY_STATE / "study-program.grant").read_text())
         self.store = deployment.store
         self.proposer = proposer
         self.execution = PostgresExecution(pg, self.store)
@@ -352,6 +352,14 @@ class Study(PostgresResearch):
         body = self.proposer.propose(
             ResearchContext(question, source, sv, job.entity, version, count, name, data.comparable)
         )
+        # Only this immutable source and a single bounded next experiment were delegated.
+        # The host owns the freeze and may never pass a proposer-supplied snapshot through.
+        if (
+            body.sources != (source,)
+            or len(body.requested_tasks) > 1
+            or any(step.snapshot is not None for step in body.requested_tasks)
+        ):
+            raise Rejected("proposal_outside_study_context")
         receipt = self.proposal(job, body, "proposal")
         if name == "rescore":
             self.counterexample(job, count, data.current_score - data.previous_score)
@@ -421,7 +429,7 @@ class Study(PostgresResearch):
         self.confirmation.score(
             self.cmd("score", job.event, "score"),
             batch,
-            truth_key=(STATE / "study-score.key").read_bytes(),
+            truth_key=(STUDY_STATE / "study-score.key").read_bytes(),
         )
         analyst = self.cmd("analyze", job.event, "analyze")
         analysis = self.confirmation.analyze(analyst, batch)
