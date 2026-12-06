@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { rowsFor, type Row, type Screen } from "./data";
+import { DecisionRound } from "./decisions";
 import { useEssence } from "./essence";
 import {
   KnowledgeResults,
@@ -15,6 +16,7 @@ import { View } from "./views";
 export type Position = {
   cursor: string;
   record: RecordPosition | null;
+  returnRecord?: RecordPosition;
   filters?: KnowledgeFilters;
   history?: { snapshot: string; previous: string[] };
 };
@@ -30,8 +32,11 @@ export function ResearchPage({
   move: (pos: Position) => void;
 }) {
   const { t } = useEssence(),
-    { cursor, record, filters, history } = position,
-    historyView = screen === "timeline" || screen === "evidence",
+    { cursor, record, returnRecord, filters, history } = position,
+    historyView =
+      screen === "timeline" ||
+      screen === "evidence" ||
+      screen === "decision_rounds",
     [refresh, reload] = useState(0),
     [historyReset, setHistoryReset] = useState(false),
     [reference, setReference] = useState(""),
@@ -104,6 +109,7 @@ export function ResearchPage({
       ...position,
       history: pageHistory,
       record: view === "methods" ? { view, ref, kind } : { view, ref },
+      returnRecord: record?.view === "decision_rounds" ? record : returnRecord,
     });
   function turnPage(nextCursor: string, previous: string[]) {
     if (!pageHistory) return;
@@ -123,14 +129,20 @@ export function ResearchPage({
             returnFocus.current = !!record;
             navigate(
               record
-                ? { ...position, record: null }
+                ? {
+                    ...position,
+                    record: returnRecord ?? null,
+                    returnRecord: undefined,
+                  }
                 : { cursor: "", record: null, filters },
             );
           }}
         >
-          {record
-            ? t("Back to this page", "返回本页列表")
-            : t("Refresh to latest", "刷新到最新")}
+          {returnRecord
+            ? t("Back to round", "返回本轮")
+            : record
+              ? t("Back to this page", "返回本页列表")
+              : t("Refresh to latest", "刷新到最新")}
         </button>
         {screen === "evidence" && (
           <form
@@ -205,15 +217,19 @@ export function ResearchPage({
                   ? t("Task details", "任务详情")
                   : record.view === "methods"
                     ? t("Exact version", "精确版本")
-                    : record.view === "knowledge"
-                      ? t("Exact knowledge revision", "精确知识修订")
-                      : t("Authorized record", "授权记录")}
+                    : record.view === "decision_rounds"
+                      ? t("Decision comparison", "决策比较")
+                      : record.view === "knowledge"
+                        ? t("Exact knowledge revision", "精确知识修订")
+                        : t("Authorized record", "授权记录")}
               </h2>
               {record.view === "knowledge" && (
                 <KnowledgeReuse row={result.data} />
               )}
               {record.view === "methods" ? (
                 <MethodVersion row={result.data} open={open} />
+              ) : record.view === "decision_rounds" ? (
+                <DecisionRound row={result.data} open={open} />
               ) : (
                 <Fields row={result.data} />
               )}

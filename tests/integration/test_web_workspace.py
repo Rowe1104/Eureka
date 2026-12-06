@@ -1,10 +1,11 @@
 """Browser presentation calls against real private credentials and PostgreSQL projections."""
 
+import json
 import secrets
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -18,6 +19,7 @@ from eureka.dare.domain.authority import CommandContext, Consent, Scope
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_decisions import PostgresDecisions
+from eureka.dare.postgres_strategies import PostgresStrategies
 from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
 from eureka.web_workspace import BrowserIdentity, create_workspace
@@ -28,7 +30,9 @@ from .test_arp import anyio_backend as anyio_backend
 from .test_arp import participant as participant
 from .test_claims import _seed_artifact
 from .test_confirmation import run_confirmation
+from .test_decisions import trial
 from .test_research_reads import credential
+from .test_strategy_versioning import grant
 
 
 @dataclass
@@ -236,6 +240,129 @@ async def test_research_workspace_revisits_current_snapshot(
         db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (case.refs["grant"],))
     await case.call("operator", view, 403, cursor=first["next_cursor"])
     await case.call("operator", "record", 403, ref=row[ref_field])
+
+
+@pytest.mark.anyio
+async def test_decision_round_comparison(
+    research_case: WebCase, participant: Participant, database: str
+) -> None:
+    case, t = research_case, participant.trial
+    decisions = PostgresDecisions(database)
+    first = await case.call("operator", "decision_rounds")
+    assert first["total"] == len(first["items"]) == 1
+    old = first["items"][0]
+    old_ref = old["decision_ref"]
+    assert (old["strategy_ref"], old["strategy_version"], old["ranker"]) == (
+        str(t.policy),
+        1,
+        "score@1",
+    )
+    await case.call("participant", "decision_rounds", 403, ref=old_ref)
+    await case.call("scoped-operator", "decision_rounds", 403)
+    await case.call("operator", "decision_rounds", 400, ref=old_ref, cursor="unexpected")
+
+    strategies = PostgresStrategies(database)
+    proposer = grant(database, t.ctx, Scope.ADMIN)
+    reviewer = grant(database, t.ctx, Scope.ADMIN)
+    new_strategy = strategies.propose(next_command(proposer, 0), "cost-aware@1")
+    strategies.evaluate(next_command(proposer, 0), new_strategy)
+    strategies.review(next_command(reviewer, 0), new_strategy, "pass")
+    strategies.activate(next_command(t.ctx, 0), new_strategy, "Synthetic strategy comparison")
+    target = t.ids["p2"]
+    with psycopg.connect(database) as db:
+        basis = _seed_artifact(db, t.ctx.project, t.research.policy)
+    decisions.record_observation(
+        next_command(t.ctx, 0), target, basis, ("retained", "gone"), "independent", "confirmation"
+    )
+    decisions.decide(next_command(t.ctx, 1))
+    listing = await case.call("operator", "decision_rounds")
+    head, previous = listing["items"]
+    assert previous == old
+    assert (head["strategy_ref"], head["strategy_version"], head["ranker"]) == (
+        str(new_strategy),
+        2,
+        "cost-aware@1",
+    )
+    expected_ids = set(map(str, t.ids.values()))
+    recorded = []
+    for summary in (old, head):
+        detail = await case.call("operator", "decision_rounds", ref=summary["decision_ref"])
+        assert all(detail[key] == field for key, field in summary.items())
+        exact = await case.call("operator", "methods", kind="strategy", ref=detail["strategy_ref"])
+        assert (exact["version_ref"], exact["version"], exact["label"]) == (
+            detail["strategy_ref"],
+            detail["strategy_version"],
+            detail["ranker"],
+        )
+        oracle = decisions.replay(t.ctx, UUID(detail["decision_ref"]))
+        candidates = {candidate["intent_ref"]: candidate for candidate in detail["candidates"]}
+        assert set(candidates) == expected_ids
+        assert detail["cost_unit"] == "actions"
+        for intent, row in candidates.items():
+            actual = oracle["intents"][intent]
+            assert (row["outcome"], row["reason"], row["score"], row["score_parts"]) == (
+                actual["outcome"],
+                actual["reason_code"],
+                actual["score"],
+                actual["score_parts"],
+            )
+            assert row["estimated_cost"] == 1
+        recorded.append(candidates)
+    assert recorded[0][str(target)]["score"] != recorded[1][str(target)]["score"]
+
+    foreign = trial(database, (1,))
+    decisions.decide(next_command(foreign.ctx, 0))
+    foreign_ref = decisions.trace(foreign.ctx, foreign.proposal)["decision_ref"]
+    await case.call("operator", "decision_rounds", 404, ref=foreign_ref)
+    await case.call("operator", "methods", 404, ref=str(foreign.policy), kind="strategy")
+    assert (await case.call("operator", "decision_rounds"))["items"] == listing["items"]
+
+    # Visibility fault in the isolated fixture. The affected observation did not
+    # participate in the older round, whose comparison must still be readable.
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (basis,))
+    detail = await case.call("operator", "decision_rounds", ref=head["decision_ref"])
+    assert detail["candidates"] == [recorded[1][str(t.ids["p1"])]]
+    assert str(target) not in json.dumps(detail)
+    assert str(basis) not in json.dumps(detail)
+    assert "winner" not in detail and "total" not in detail
+    detail = await case.call("operator", "decision_rounds", ref=old_ref)
+    assert {row["intent_ref"] for row in detail["candidates"]} == expected_ids
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (t.proposal,))
+    assert (await case.call("operator", "decision_rounds"))["total"] == 0
+    await case.call("operator", "decision_rounds", 404, ref=head["decision_ref"])
+
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (t.ctx.grant,))
+    await case.call("operator", "decision_rounds", 403)
+    await case.call("operator", "decision_rounds", 403, ref=old_ref)
+    await case.call("operator", "methods", 403, kind="strategy", ref=old["strategy_ref"])
+
+
+@pytest.mark.anyio
+async def test_round_with_missing_historical_fields(research_case: WebCase, database: str) -> None:
+    case = research_case
+    summary = (await case.call("operator", "decision_rounds"))["items"][0]
+    ref = summary["decision_ref"]
+    with psycopg.connect(database) as db:
+        # Simulate missing optional fields in an isolated copy of a stored round.
+        db.execute(
+            """UPDATE decision_round SET snapshot = (snapshot - 'primary_unit') ||
+                jsonb_build_object('candidates',(SELECT jsonb_agg(c - 'cost' - 'lane')
+                    FROM jsonb_array_elements(snapshot->'candidates') c)),
+                result = result - 'intents' WHERE id=%s""",
+            (ref,),
+        )
+    detail = await case.call("operator", "decision_rounds", ref=ref)
+    assert detail["ranker"] == "score@1" and detail["cost_unit"] is None
+    assert len(detail["candidates"]) == 2
+    for row in detail["candidates"]:
+        assert row["question"] and row["task_type"]
+        assert all(
+            row[key] is None
+            for key in ("lane", "estimated_cost", "outcome", "reason", "score", "score_parts")
+        )
 
 
 @pytest.mark.anyio
