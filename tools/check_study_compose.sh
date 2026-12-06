@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# The harness only supplies the initial public data, changes availability, stops or replays.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+pg() { "${stack[@]}" exec -T postgres sh -ec 'psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<< "$1"; }
+await_fact() {
+  local deadline=$((SECONDS + 110))
+  until [[ $(pg "$1") == t ]]; do
+    if (( SECONDS >= deadline )); then
+      echo "M2 missing fact $1"
+      pg "SELECT consumer,terminal_reason,failures,count(*) FROM event_followup GROUP BY 1,2,3 ORDER BY 1,2"
+      pg "SELECT id,result FROM decision_round ORDER BY version DESC LIMIT 1"
+      return 1
+    fi
+    sleep 1
+  done
+}
+snapshot() {
+  pg "SELECT jsonb_build_array((SELECT count(*) FROM task),(SELECT count(*) FROM research_permit),
+    (SELECT count(*) FROM research_proposal),(SELECT count(*) FROM run),(SELECT count(*) FROM confirmed_unit),
+    (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM budget_ledger),
+    (SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM budget_account b))"
+}
+cleanup() {
+  local status=$?
+  if ((status!=0)); then "${stack[@]}" logs --no-color --tail=35 private-study recovery worker; fi
+  "${stack[@]}" down --timeout 5
+  return "$status"
+}
+for scenario in normal null missing budget; do
+  stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
+         --profile study -p "eureka-m2-$scenario-$suffix")
+  trap cleanup EXIT
+  echo "M2 study scenario=$scenario"
+  "${stack[@]}" up --detach --wait postgres objects deny-vault
+  "${stack[@]}" run --build --rm --no-deps migrate
+  "${stack[@]}" run --rm --no-deps material-buckets
+  score=17 config=input@1 cap=2
+  if [[ $scenario == null ]]; then score=11; fi
+  if [[ $scenario == missing ]]; then config=unknown; fi
+  if [[ $scenario == budget ]]; then cap=1; fi
+  input=$(printf '{"previous":10,"current":14,"previous_score":10,"current_score":%d,"previous_config":"input@1","current_config":"%s"}' "$score" "$config")
+  "${stack[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --study "$input" --action-limit "$cap"
+  if [[ $scenario == normal ]]; then
+    pg "UPDATE executor_profile SET online=false"
+    "${stack[@]}" up -d --no-deps worker recovery
+    await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%no_executor%')
+      AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM research_permit)"
+    pg "UPDATE executor_profile SET online=true"
+    await_fact "SELECT EXISTS(SELECT FROM research_permit WHERE state='ISSUED')"
+    "${stack[@]}" stop objects
+    "${stack[@]}" up -d --no-deps private-study
+    await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE failures>0 AND retry_at IS NOT NULL)"
+    node=$("${stack[@]}" ps -q private-study)
+    "${stack[@]}" stop private-study
+    "${stack[@]}" start objects
+    "${stack[@]}" up -d --no-deps --force-recreate private-study
+    [[ $node != "$("${stack[@]}" ps -q private-study)" ]]
+  else
+    "${stack[@]}" up -d --no-deps worker recovery private-study
+  fi
+  case "$scenario" in
+    normal)
+      await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE terminal_reason='study:judged')"
+      pg "SELECT id,assessment,independent_units,cost_units,source_refs FROM evidence_judgment"
+      await_fact "SELECT (SELECT count(*) FROM task WHERE state='ACCEPTED')=3
+        AND (SELECT count(*) FROM run WHERE state='closed')=3
+        AND (SELECT count(*) FROM research_permit WHERE state='CONSUMED')=3
+        AND (SELECT count(*) FROM task_validation WHERE passed)=3
+        AND (SELECT count(*) FROM confirmed_unit)=1 AND (SELECT count(*) FROM confirmation_sample)=2
+        AND (SELECT count(*) FROM frozen_snapshot f JOIN confirmation_batch b ON b.snapshot_id=f.id
+             JOIN confirmation_scores s ON s.batch_id=b.id WHERE f.frozen_at<b.allocated_at AND b.allocated_at<s.scored_at)=1
+        AND (SELECT count(*) FROM evidence_judgment WHERE assessment='inconclusive' AND independent_units=1)=1
+        AND NOT EXISTS(SELECT FROM evidence_judgment WHERE assessment='supports')
+        AND EXISTS(SELECT FROM domain_event WHERE event_type='Conflict.Detected')
+        AND (SELECT count(*) FROM budget_account WHERE unit_ref IN ('action','world_tick') AND spent=2)=2
+        AND NOT EXISTS(SELECT FROM budget_account WHERE held<>0 OR unknown_held<>0)
+        AND (SELECT count(*) FROM action_dispatch d JOIN budget_ledger l USING(project_id,effect_id)
+          WHERE l.kind='settle' AND l.spent_delta=1 AND l.unknown_delta=-1)=4
+        AND NOT EXISTS(SELECT FROM domain_event e LEFT JOIN outbox o ON e.id=o.event_id WHERE o.id IS NULL)"
+      # Compare the exact bytes from every immutable output with the preregistered measurements.
+      "${stack[@]}" exec -T private-study python - <<'PY'
+import json
+from eureka.private_runtime import Deployment
+from eureka.dare.domain.materials import MaterialObject
+from eureka.dare.domain.authority import Scope
+from eureka.dare.postgres import PostgresAuthority
+d=Deployment.load()
+ctx=d.config.context("staff")
+with PostgresAuthority(d.connections.pg)._authorized(ctx,Scope.RESEARCH_READ) as (db,_,_):
+    rows=db.execute("""SELECT i.package->>'task_type',a.id,a.object_version,a.sha256,a.byte_length,a.media_type,a.schema_id
+      FROM artifact_version a JOIN run r ON (r.project_id,r.id)=(a.project_id,a.producer_run)
+      JOIN decision_task t ON (t.project_id,t.task_id)=(r.project_id,r.task_id)
+      JOIN research_intent i ON (i.project_id,i.id)=(t.project_id,t.intent_id)
+      JOIN source_edge e ON (a.project_id,a.id)=(e.project_id,e.output_id)
+      WHERE a.project_id=%s AND e.input_id=%s""",(ctx.project,d.config.ref("study/source"))).fetchall()
+    assert len(rows)==3
+    print("M2 source versions",[(r[0],str(r[1]),r[2],r[3]) for r in rows])
+assert {name:json.loads(d.store.read(ctx.project,MaterialObject(*obj)))["count"] for name,*obj in rows}=={"observe":7,"rescore":4,"confirm":2}
+PY
+      before=$(snapshot)
+      event=$(pg "SELECT event_id FROM event_followup WHERE terminal_reason='study:judged'")
+      project=$(pg 'SELECT id FROM project')
+      "${stack[@]}" exec -T worker python -m eureka.worker repair "$project" "$event"
+      namespace=$(pg 'SELECT gen_random_uuid()')
+      "${stack[@]}" exec -T worker python -m eureka.worker rebuild "$project" "$namespace"
+      await_fact "SELECT EXISTS(SELECT FROM event_projection WHERE namespace='projection:'||replace('$namespace','-',''))
+        AND NOT EXISTS(SELECT FROM outbox WHERE delivered_at IS NULL)"
+      [[ $(snapshot) == "$before" ]]
+      ;;
+    null)
+      await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE terminal_reason='study:watch')
+        AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=1 AND NOT EXISTS(SELECT FROM confirmed_unit)"
+      ;;
+    missing)
+      await_fact "SELECT EXISTS(SELECT FROM research_intent WHERE status='missing_method')
+        AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=1 AND NOT EXISTS(SELECT FROM frozen_snapshot)"
+      ;;
+    budget)
+      await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%\"blocked\": \"budget\"%')
+        AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=2 AND NOT EXISTS(SELECT FROM confirmed_unit)"
+      "${stack[@]}" exec -T private-study python - <<'PY'
+from eureka.private_runtime import Deployment
+from eureka.dare.domain.authority import Denial
+from eureka.dare.postgres import PostgresAuthority
+d=Deployment.load()
+op=PostgresAuthority(d.connections.pg)
+ctx=d.config.context("manager","stop synthetic study")
+fact=op.begin_denial(ctx,Denial.PAUSE,ctx.project)
+op.confirm_denial(fact,d.ledger.append_and_verify(fact))
+PY
+      before=$(snapshot)
+      "${stack[@]}" restart private-study
+      await_fact "SELECT state='paused' AND generation>0 FROM project"
+      [[ $(snapshot) == "$before" ]]
+      ;;
+  esac
+  if [[ $scenario != budget ]]; then "${stack[@]}" exec -T private-study python -m eureka.private_study status; fi
+  trap - EXIT
+  cleanup
+done

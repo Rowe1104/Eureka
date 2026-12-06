@@ -1650,7 +1650,7 @@ def test_empty_database_m011_roundtrip(empty_database: str) -> None:
     command.upgrade(cfg, "head")
     with psycopg.connect(empty_database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m016_disaster",)
+            ("m017_study_followup",)
         ]
 
 

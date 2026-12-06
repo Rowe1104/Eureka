@@ -62,6 +62,17 @@ services:
     networks: !override [arp-ingress, database, storage, vault]
     ports: ["127.0.0.1:${ARP_PORT:-18443}:8443"]
 
+  private-study:
+    <<: *private-app
+    profiles: [study]
+    healthcheck:
+      test: ["CMD", "python", "-m", "eureka.private_study", "check"]
+      interval: 15s
+      timeout: 10s
+    security_opt: [no-new-privileges:true]
+    command: ["python", "-m", "eureka.private_study"]
+    networks: [database, storage, vault]
+
   private-objects:
     <<: *private-app
     security_opt: [no-new-privileges:true]
