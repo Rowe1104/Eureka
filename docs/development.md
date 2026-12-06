@@ -259,9 +259,11 @@ python -m eureka.arp_client revoke
 如已批准在**隔离合成栈**中启用资源配置，用当前项目的 Compose 命令执行以下操作。首次引导或已有私有项目均可使用同一入口。重复引导保留原访问码，已有宿主须重启工作台服务以加载凭据。
 
 ```bash
-${stack[@]} run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --resource-admin
-${stack[@]} restart private-workspace
-${stack[@]} exec -T private-workspace python -m eureka.private_runtime resource-admin-code
+umask 077
+mkdir -p .local/private-client
+"${private[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --resource-admin
+"${private[@]}" restart private-workspace
+"${private[@]}" exec -T private-workspace python -m eureka.private_runtime resource-admin-code > .local/private-client/resource-admin-code
 ```
 
 访问码映射到该合成项目已有的管理员授权，仅在私有 Studio 使用。通过私密渠道交付访问码。保存设置时重新核对当前授权、目标登记和配置版本。停用、运行时限、各单位限额只影响后续决策与认领。新配置上限受原登记约束，正在运行的租约、Run 分配和预留按原条件结算。工作台只提供已登记资源的准入设置。
