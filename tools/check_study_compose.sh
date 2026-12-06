@@ -111,6 +111,7 @@ for scenario in "${scenarios[@]}"; do
   case "$scenario" in
     normal)
       await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE terminal_reason='study:judged')"
+      [[ $("${stack[@]}" exec -T private-study python -m eureka.private_study method-gaps) == '[]' ]]
       pg "SELECT id,assessment,independent_units,cost_units,source_refs FROM evidence_judgment"
       await_fact "SELECT (SELECT count(*) FROM task WHERE state='ACCEPTED')=3
         AND (SELECT count(*) FROM run WHERE state='closed')=3
@@ -183,8 +184,36 @@ PY
         AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=1 AND NOT EXISTS(SELECT FROM confirmed_unit)"
       ;;
     missing)
-      await_fact "SELECT EXISTS(SELECT FROM research_intent WHERE status='missing_method')
-        AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=1 AND NOT EXISTS(SELECT FROM frozen_snapshot)"
+      waiting="SELECT (SELECT count(*) FROM research_intent WHERE status='missing_method')=1
+        AND (SELECT count(*) FROM event_followup WHERE terminal_reason='study:missing_method')=1
+        AND (SELECT count(*) FROM task WHERE state='ACCEPTED')=1
+        AND (SELECT count(*) FROM run WHERE state='closed')=1
+        AND (SELECT count(*) FROM research_permit WHERE state='CONSUMED')=1
+        AND NOT EXISTS(SELECT FROM method_candidate) AND NOT EXISTS(SELECT FROM method_compile)
+        AND NOT EXISTS(SELECT FROM frozen_snapshot) AND NOT EXISTS(SELECT FROM confirmed_unit)"
+      await_fact "$waiting"
+      project=$(pg 'SELECT id FROM project')
+      event=$(pg "SELECT event_id FROM event_followup WHERE terminal_reason='study:missing_method'")
+      gaps=("${stack[@]}" exec -T private-study python -m eureka.private_study method-gaps)
+      report=$("${gaps[@]}")
+      "${stack[@]}" exec -T private-study python - "$report" \
+        "$(<docs/开发基线/contracts/method-strategy.schema.json)" < tools/check_method_gap.py
+      before=$(snapshot)
+      "${stack[@]}" exec -T worker python -m eureka.worker repair "$project" "$event"
+      namespace=$(pg 'SELECT gen_random_uuid()')
+      "${stack[@]}" exec -T worker python -m eureka.worker rebuild "$project" "$namespace"
+      await_fact "SELECT EXISTS(SELECT FROM event_projection WHERE namespace='projection:'||replace('$namespace','-',''))
+        AND NOT EXISTS(SELECT FROM outbox WHERE delivered_at IS NULL)"
+      [[ $("${gaps[@]}") == "$report" && $(snapshot) == "$before" ]]
+      "${stack[@]}" stop private-study
+      # Simulate loss of the handler acknowledgement after its proposal transaction committed.
+      pg "UPDATE event_followup SET terminal_reason='awaiting_handler' WHERE event_id='$event' AND consumer='Research'"
+      "${stack[@]}" down --timeout 5
+      "${stack[@]}" up -d --wait postgres objects deny-vault
+      "${stack[@]}" up -d --wait --no-deps worker recovery private-study
+      await_fact "$waiting"
+      [[ $("${gaps[@]}") == "$report" && $(snapshot) == "$before" ]]
+      echo "M6-04 PASS waits after projection replay and same-volume restart $report"
       ;;
     budget)
       await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%\"blocked\": \"budget\"%')

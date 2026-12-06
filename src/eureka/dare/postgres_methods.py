@@ -26,6 +26,28 @@ from eureka.dare.postgres_research import MethodBinding, _goal, _pack, _record, 
 from eureka.research_sdk.private_method import declaration, signed_plan
 
 
+def method_proposal(
+    project: UUID, intent: UUID, proposal: UUID, claim: UUID, package: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the 1.0 proposal from the sealed intent, before binding a method spec."""
+    return dict(
+        kind="method_proposal",
+        project_ref=str(project),
+        proposal_ref=str(proposal),
+        intent_ref=str(intent),
+        claim_revision_ref=f"{claim}:1",
+        missing_capability=package["task_type"],
+        question=package["question"],
+        discriminator=package["discriminator"],
+        source_refs=[s["id"] for s in package["source_versions"]],
+        budget_bounds=[
+            dict(unit_ref=k, maximum=n, basis_ref=str(intent))
+            for k, n in sorted(package["requested_caps"].items())
+        ],
+        max_runtime_seconds=package["requested_seconds"],
+    )
+
+
 def _gap(
     db: Connection, ctx: CommandContext, intent: UUID, policy: UUID
 ) -> tuple[UUID, dict[str, Any], UUID]:
@@ -257,22 +279,7 @@ class PostgresMethods(PostgresAuthority):
                 (ctx.project, version, method, number),
             ).fetchone():
                 raise Rejected("version_conflict")
-            proposal = dict(
-                kind="method_proposal",
-                project_ref=str(ctx.project),
-                proposal_ref=str(version),
-                intent_ref=str(intent),
-                claim_revision_ref=f"{claim}:1",
-                missing_capability=pkg["task_type"],
-                question=pkg["question"],
-                discriminator=pkg["discriminator"],
-                source_refs=[s["id"] for s in pkg["source_versions"]],
-                budget_bounds=[
-                    dict(unit_ref=k, maximum=n, basis_ref=str(intent))
-                    for k, n in pkg["requested_caps"].items()
-                ],
-                max_runtime_seconds=pkg["requested_seconds"],
-            )
+            proposal = method_proposal(ctx.project, intent, version, claim, pkg)
             spec = declaration(ctx.project, version, method, pkg["protocol"], bundle)
             if not all(
                 re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}", ref)
