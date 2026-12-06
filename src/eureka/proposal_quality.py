@@ -13,9 +13,9 @@ from eureka.dare.domain.authority import Rejected
 from eureka.dare.domain.research import Proposal
 from eureka.private_study import Study
 from eureka.private_study_setup import StudyInput
+from eureka.rescore_margin_proposer import RescoreMarginProposer
 from eureka.research_sdk.analyzer_v1 import digest
 from eureka.research_sdk.private_method import CONFIGURATION_TASK
-from eureka.rescore_margin_proposer import RescoreMarginProposer
 from eureka.synthetic_proposer import ResearchContext, ResearchProposer, SyntheticProposer
 
 VERSION = "proposal-quality@1"
@@ -157,7 +157,11 @@ def compare(split: str, baseline: ResearchProposer, candidate: ResearchProposer)
                     family=family,
                     index=index,
                     source=case.source.model_dump(),
-                    context=asdict(context),
+                    context={
+                        **asdict(context),
+                        "source": str(context.source),
+                        "artifact": str(context.artifact),
+                    },
                     reference=case.reference,
                     latent_change=case.latent_change,
                     answers=answers,
@@ -170,6 +174,7 @@ def compare(split: str, baseline: ResearchProposer, candidate: ResearchProposer)
         split=split,
         baseline=baseline.version,
         candidate=candidate.version,
+        roster_sha256=digest([{k: v for k, v in row.items() if k != "answers"} for row in rows]),
         assigned_pairs=len(rows),
         counts=counts,
         paired={k: pairs[k] for k in ("win", "loss", "tie")},
@@ -192,7 +197,7 @@ def main() -> None:
     report = compare(args.split, SyntheticProposer(), RescoreMarginProposer())
     if not args.rows:
         del report["rows"]
-    print(json.dumps(report, default=str, sort_keys=True, indent=2))
+    print(json.dumps(report, sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":

@@ -49,6 +49,21 @@ class BrokenProposer(SyntheticProposer):
         return replace(super().propose(context), sources=(context.artifact,))
 
 
+def test_frozen_holdout_replays_every_pair() -> None:
+    report = compare("holdout", SyntheticProposer(), RescoreMarginProposer())
+    assert (
+        report["roster_sha256"]
+        == "b279747dbf65e3f82529fc93e0e63ea4e3b0159d534ad45f4856f1af3f875763"
+    )
+    assert report["assigned_pairs"] == sum(report["paired"].values()) == 128
+    assert report["paired"] == {"win": 1, "loss": 7, "tie": 120}
+    for arm, expected in (("baseline", 106), ("candidate", 100)):
+        tally = report["counts"][arm]
+        assert tally["valid"] == tally["calls"] == 128
+        assert tally["correct"] == expected
+        assert tally["wrong_action"] == 128 - expected
+
+
 def test_failed_calls_remain_in_denominator() -> None:
     report = compare("development", SyntheticProposer(), BrokenProposer())
     counts = report["counts"]["candidate"]
