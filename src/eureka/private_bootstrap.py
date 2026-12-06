@@ -1,5 +1,6 @@
 """Explicit, one-time bootstrap of the versioned local counter project."""
 
+import argparse
 import hashlib
 import json
 import secrets
@@ -45,6 +46,8 @@ from eureka.private_config import (
     database,
     objects,
 )
+from eureka.private_study_setup import StudyInput
+from eureka.private_study_setup import install as install_study
 
 RULES = {
     "required_capabilities": ["observe"],
@@ -196,14 +199,14 @@ class BootstrapCommands(PostgresResearch):
             self.db.execute("RESET ROLE")
 
 
-def source_version(config: PrivateConfig) -> str:
-    key = f"{config.ref('project')}/{config.ref('source')}"
+def source_version(config: PrivateConfig, name: str = "source", data: bytes = SOURCE) -> str:
+    key = f"{config.ref('project')}/{config.ref(name)}"
     with closing(objects()) as s3:
         try:
             s3.put_object(
                 Bucket=MATERIALS,
                 Key=key,
-                Body=SOURCE,
+                Body=data,
                 ContentType="application/json",
                 IfNoneMatch="*",
             )
@@ -212,7 +215,7 @@ def source_version(config: PrivateConfig) -> str:
                 raise
         item = s3.get_object(Bucket=MATERIALS, Key=key)
         with closing(item["Body"]) as body:
-            if body.read(len(SOURCE) + 1) != SOURCE or item["ContentType"] != "application/json":
+            if body.read(len(data) + 1) != data or item["ContentType"] != "application/json":
                 raise Rejected("private_source_mismatch")
         version = item.get("VersionId")
         if not version or version == "null":
@@ -220,7 +223,15 @@ def source_version(config: PrivateConfig) -> str:
         return version
 
 
-def install_project(db: Connection, config: PrivateConfig, version: str) -> UUID:
+def manifest_digest(study: StudyInput | None, action_limit: int) -> str:
+    if study is None:
+        return _digest(["private-counter", 1, RULES, CAPS])
+    return _digest(["private-paired-study", 1, study.model_dump(), action_limit, RULES])
+
+
+def install_project(
+    db: Connection, config: PrivateConfig, version: str, study: StudyInput | None, action_limit: int
+) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
     db.execute(
@@ -242,14 +253,21 @@ def install_project(db: Connection, config: PrivateConfig, version: str) -> UUID
         (config.ref("agent"), config.ref("owner")),
     )
     commands = BootstrapCommands(db)
+    study_scopes = (Scope.POLICY, Scope.JUDGMENT_APPEND) if study else ()
     commands.create_project(
         manager,
         Manifest(
-            _digest(["private-counter", 1, RULES, CAPS]),
+            manifest_digest(study, action_limit),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
         ),
-        Consent(manager.grant, manager.actor, 1, (*STAFF_SCOPES, Scope.ADMIN), config.expires),
+        Consent(
+            manager.grant,
+            manager.actor,
+            1,
+            (*STAFF_SCOPES, Scope.ADMIN, *study_scopes),
+            config.expires,
+        ),
     )
     db.execute("UPDATE actor SET may_create_project=false WHERE id=%s", (manager.actor,))
     for name, scopes in (
@@ -263,13 +281,17 @@ def install_project(db: Connection, config: PrivateConfig, version: str) -> UUID
             Consent(ctx.grant, ctx.actor, 1, scopes, config.expires),
         )
     policy = commands.current_policy(manager)
-    install_counter(db, config, policy, version)
+    install_counter(db, config, policy, version, primary_unit="action" if study else "actions")
     goal = Goal(
         config.ref("goal"),
         "Count observations in the synthetic counter input",
         config.ref("pack"),
         (Coverage(SUBJECT, WINDOW, config.created, config.ref("source"), SUBJECT),),
     )
+    if study is not None:
+        goal = install_study(
+            db, config, commands, policy, RULES, study, action_limit, source_version
+        )
     created = commands.create_goal(config.context("manager", "create goal"), goal)
     commands.mark_window_due(
         config.context("manager", "initial window", 1), goal.id, SUBJECT, WINDOW, created
@@ -283,7 +305,9 @@ def install_project(db: Connection, config: PrivateConfig, version: str) -> UUID
     return project
 
 
-def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str) -> None:
+def install_counter(
+    db: Connection, c: PrivateConfig, policy: UUID, version: str, *, primary_unit: str
+) -> None:
     project, source, template, method = (
         c.ref(name) for name in ("project", "source", "template", "method")
     )
@@ -320,8 +344,8 @@ def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str
     )
     db.execute(
         """INSERT INTO decision_policy VALUES (%s,%s,%s,1,ARRAY['followup','challenge','followup','new_direction'],
-                  'actions',4,5,60,60)""",
-        (project, c.ref("selection"), policy),
+                  %s,4,5,60,60)""",
+        (project, c.ref("selection"), policy, primary_unit),
     )
     db.execute(
         """INSERT INTO decision_template VALUES (%s,%s,false,'{}',%s,ARRAY['observe'],false,%s,%s,%s,NULL)""",
@@ -356,7 +380,7 @@ def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str
         )
 
 
-def bootstrap() -> UUID:
+def bootstrap(study: StudyInput | None = None, action_limit: int = 2) -> UUID:
     pg = database(environ["POSTGRES_USER"], environ["POSTGRES_PASSWORD"])
     with psycopg.connect(pg) as db:
         db.execute("SELECT pg_advisory_xact_lock(208028)")
@@ -370,6 +394,11 @@ def bootstrap() -> UUID:
             raise Rejected("private_project_mismatch")
         vault(config, bool(existing))
         if existing:
+            if study is not None and db.execute(
+                "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
+                (project,),
+            ).fetchone() != (manifest_digest(study, action_limit),):
+                raise Rejected("study_bootstrap_conflict")
             return project
         login(db, API_ROLE, config.api_password.get_secret_value())
         runtime = sql.Identifier(API_ROLE)
@@ -401,12 +430,18 @@ def bootstrap() -> UUID:
                     sql.Literal(hashlib.sha256(value.get_secret_value().encode()).hexdigest()),
                 )
             )
-        return install_project(db, config, source_version(config))
+        return install_project(db, config, source_version(config), study, action_limit)
 
 
 def main() -> None:
     try:
-        print(f"private_project={bootstrap()}")
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
+        )
+        parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
+        args = parser.parse_args()
+        print(f"private_project={bootstrap(args.study, args.action_limit)}")
     except psycopg.Error as exc:
         raise SystemExit(
             f"private_bootstrap_failed reason={type(exc).__name__} "

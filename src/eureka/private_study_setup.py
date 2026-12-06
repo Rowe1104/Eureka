@@ -1,0 +1,326 @@
+"""Provision the explicit, finite synthetic study before its first observation window."""
+
+import hashlib
+import secrets
+from collections.abc import Callable
+from typing import Any
+from uuid import UUID
+
+from psycopg import Connection
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
+
+from eureka import paired_counter as paired
+from eureka.dare.arp_access import Enrollment, authenticate, bootstrap, digest, registration
+from eureka.dare.domain.authority import Consent, Scope
+from eureka.dare.domain.research import Coverage, Goal
+from eureka.dare.materials import validate_fields
+from eureka.dare.postgres import _digest
+from eureka.dare.postgres_research import PostgresResearch
+from eureka.private_config import DESTINATION, MATERIAL_POLICY, STUDY_STATE, PrivateConfig
+from eureka.synthetic_proposer import CAPS, PROTOCOL
+
+
+class StudyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    previous: int = Field(ge=-10000, le=10000)
+    current: int = Field(ge=-10000, le=10000)
+    previous_score: int = Field(ge=-10000, le=10000)
+    current_score: int = Field(ge=-10000, le=10000)
+    previous_config: str = Field(min_length=1, max_length=64)
+    current_config: str = Field(min_length=1, max_length=64)
+
+    @property
+    def comparable(self) -> bool:
+        return self.previous_config != "unknown" and self.previous_config == self.current_config
+
+
+def archive(c: PrivateConfig, key: bytes) -> dict[str, Any]:
+    plan = {k: k + "@1" for k in paired.PROFILE_REFS}
+    refs = {k: k + "@1" for k in paired.EXTRA_REFS}
+    obj: dict[str, Any] = {v: {"version": 1} for v in [*plan.values(), *refs.values()]}
+    obj.update(
+        {
+            plan["analysis_code_ref"]: "paired-counter-difference@1",
+            plan["unit_rule_ref"]: "paired-world@1",
+            plan["holdout_allocation_rule_ref"]: "roster-order-control-first@1",
+            plan["comparator_ref"]: ["control", "candidate"],
+            plan["stopping_rule_ref"]: "all-slots-or-terminal-task@1",
+            plan["effect_rule_ref"]: {"effect_bp": 500, "tolerance_bp": 0},
+            plan["error_control_ref"]: {"alpha_bp": 500, "comparisons": 1},
+            plan["comparison_family_ref"]: ["candidate-control"],
+            plan["sampling_plan_ref"]: [
+                dict(
+                    source=str(c.ref("holdout")),
+                    unit=str(c.ref("unit")),
+                    factors={"team": "exploration", "grader": "shared"},
+                    history="sealed",
+                )
+            ],
+            plan["exposure_ledger_ref"]: {"sources": [], "units": []},
+            plan["exploration_ledger_ref"]: {
+                "branches": [
+                    dict(
+                        direction="paired sign",
+                        state="selected",
+                        reason="difference persists under independent rescoring",
+                    )
+                ]
+            },
+            refs["scorer"]: "first-counter-action-hit@1",
+            refs["generator"]: "keyed-world-bit@1",
+            refs["plugin"]: "paired-counter@1",
+            refs["environment"]: paired.ANALYSIS_ENVIRONMENT,
+            refs["conditions"]: {
+                **dict.fromkeys(
+                    (
+                        "environment",
+                        "model",
+                        "tools",
+                        "prompt",
+                        "memory",
+                        "network",
+                        "human_assistance",
+                    ),
+                    "offline@1",
+                ),
+                "team": "controlled",
+                "grader": paired.IMPLEMENTATION_SHA256,
+                "independent": ["team", "grader"],
+            },
+        }
+    )
+    return dict(
+        plan={**plan, "analysis_mode": "fixed_sample", "kind": "confirmation_plan"},
+        bindings=refs,
+        objects=obj,
+        protocol=PROTOCOL,
+        key_sha256=hashlib.sha256(key).hexdigest(),
+        miss_credit_bp=0,
+        implementation=paired.IMPLEMENTATION,
+        implementation_sha256=paired.IMPLEMENTATION_SHA256,
+    )
+
+
+def install(
+    db: Connection,
+    c: PrivateConfig,
+    commands: PostgresResearch,
+    policy: UUID,
+    rules: dict[str, Any],
+    observation: StudyInput,
+    action_limit: int,
+    put: Callable[[PrivateConfig, str, bytes], str],
+) -> Goal:
+    from eureka.private_bootstrap import write_private
+
+    project = c.ref("project")
+    raw = observation.model_dump_json().encode()
+    schema = c.ref("study/observation-schema")
+    fields: dict[str, object] = dict.fromkeys(
+        ("previous", "current", "previous_score", "current_score"), "integer"
+    )
+    configs = sorted({observation.previous_config, observation.current_config})
+    fields.update(previous_config=configs, current_config=configs)
+    validate_fields(raw, fields)
+    db.execute(
+        "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+        (project, schema, Jsonb(fields)),
+    )
+    version = put(c, "study/source", raw)
+    db.execute(
+        """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,
+        media_type,visibility,schema_id) VALUES (%s,%s,%s,%s,%s,'application/json','public',%s)""",
+        (
+            project,
+            c.ref("study/source"),
+            version,
+            hashlib.sha256(raw).hexdigest(),
+            len(raw),
+            schema,
+        ),
+    )
+    key = secrets.token_bytes(32)
+    write_private(STUDY_STATE / "study-score.key", key)
+    arc = archive(c, key)
+    db.execute(
+        "INSERT INTO confirmation_protocol VALUES (%s,%s,%s,%s,%s)",
+        (project, c.ref("study/protocol"), policy, Jsonb(arc), _digest(arc)),
+    )
+    for who, scopes in (
+        ("researcher", (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN, Scope.JUDGMENT_APPEND)),
+        ("validator", (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN)),
+        ("approve", (Scope.READ, Scope.POLICY)),
+        ("generate", (Scope.READ,)),
+        ("score", (Scope.READ,)),
+        ("analyze", (Scope.READ,)),
+    ):
+        ctx = c.context(who)
+        db.execute(
+            "INSERT INTO actor VALUES (%s,%s,'governance',false,false)",
+            (ctx.actor, c.ref(who + "/team")),
+        )
+        commands.issue_grant(
+            c.context("manager", "grant " + who),
+            Consent(ctx.grant, ctx.actor, 1, scopes, c.expires),
+        )
+        if who in ("approve", "generate", "score", "analyze"):
+            db.execute(
+                "INSERT INTO confirmation_role VALUES (%s,%s,%s,1,%s,%s,%s)",
+                (project, ctx.actor, ctx.grant, who, who + "-service", who + "@1"),
+            )
+    # Admit the program through the same signed membership, material consent and capability
+    # intersection used at registration. Its implementation kind is bound by this host.
+    owner = c.context("owner")
+    actor = c.ref("program")
+    capabilities = ["measure", "isolated_validation"]
+    db.execute(
+        "INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (actor, c.ref("program/team"))
+    )
+    db.execute(
+        "INSERT INTO agent VALUES (%s,%s,'paired-program','1','{}',%s,'offline')",
+        (actor, owner.actor, capabilities),
+    )
+    limits = dict(
+        max_tasks=6,
+        max_concurrent_tasks=1,
+        max_actions=2,
+        max_runtime_seconds=60,
+        max_upload_bytes=8192,
+        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in CAPS.items()],
+    )
+    conditions = {
+        k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
+    }
+    conditions["input"] = "fixed"
+    token = c.owner_token.get_secret_value()
+    member = Enrollment(
+        owner,
+        digest(token),
+        actor,
+        policy,
+        limits,
+        ("counter",),
+        MATERIAL_POLICY,
+        DESTINATION,
+        c.ref("program/attestation"),
+        conditions,
+        ("observe", "rescore", "confirm"),
+        ("tasks:read", "tasks:work", "sessions:manage"),
+    )
+    signed = dict(
+        project_id=str(project),
+        policy_version=str(policy),
+        mode="timed",
+        expires_at=c.expires.isoformat(),
+        scopes=list(member.allowed_scopes),
+        allowed_tools=["counter"],
+        limits=limits,
+        data_scope=dict(
+            policy_ref=MATERIAL_POLICY,
+            destination_ref=DESTINATION,
+            input_mode="public_inputs",
+            allowed_artifact_kinds=["structured_observation"],
+        ),
+    )
+    ticket = bootstrap(db, member, authenticate(db, member, token, c.ref("study/consent")), signed)
+    subject = authenticate(db, member, ticket["bootstrap_token"], c.ref("study/register"))
+    registration(
+        db,
+        member,
+        subject,
+        dict(
+            protocol_version="1.0",
+            client_name="private-paired-program",
+            client_version="1",
+            tools=["counter"],
+            capabilities=capabilities,
+            limits=limits,
+        ),
+        executor_kind="controlled_program",
+    )
+    write_private(STUDY_STATE / "study-program.grant", str(subject.ctx.grant).encode())
+    for unit, limit in (("action", action_limit), ("world_tick", 2), ("slot", 1)):
+        kind = "actor_slot" if unit == "slot" else "resource"
+        db.execute(
+            """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,
+            window_ref,starts_at,ends_at,limit_units) VALUES (%s,%s,%s,%s,%s,0,%s,'-infinity',coalesce(%s::timestamptz,'infinity'),%s)""",
+            (
+                project,
+                c.ref("study/budget/" + unit),
+                kind,
+                actor if unit == "slot" else project,
+                unit,
+                c.ref("study/window"),
+                c.expires if kind == "resource" else None,
+                limit,
+            ),
+        )
+    for name in ("observe", "rescore", "confirm", "recover_configuration"):
+        formal = name == "confirm"
+        phase = "formal" if formal else "pilot"
+        method = c.ref("study/method/" + name) if name != "recover_configuration" else None
+        tpl = c.ref("study/template/" + name)
+        required = ["measure", "isolated_validation"]
+        requirements = {
+            **rules,
+            "required_capabilities": required,
+            "verification": "recompute-pair@1",
+        }
+        if method:
+            db.execute(
+                "INSERT INTO approved_method VALUES (%s,%s,%s,%s,%s,'obs@1',%s)",
+                (project, method, policy, PROTOCOL, phase, _digest([name, requirements])),
+            )
+        db.execute(
+            "INSERT INTO research_template VALUES (%s,%s,%s,%s,%s,%s,'obs@1',%s,%s,60,%s)",
+            (
+                project,
+                tpl,
+                policy,
+                PROTOCOL,
+                name,
+                phase,
+                method,
+                Jsonb(requirements),
+                Jsonb(CAPS if formal else dict.fromkeys(CAPS, 1)),
+            ),
+        )
+        db.execute(
+            """INSERT INTO decision_template VALUES (%s,%s,false,'{}',%s,%s,true,%s,%s,%s,NULL)""",
+            (
+                project,
+                tpl,
+                Jsonb({"input": "fixed", "grader": "shared"}),
+                required,
+                MATERIAL_POLICY,
+                DESTINATION,
+                policy,
+            ),
+        )
+        if formal:
+            db.execute(
+                "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,2)",
+                (project, policy, str(tpl)),
+            )
+    source = c.ref("study/source")
+    profile = dict(
+        kind="observation_pack",
+        version_ref="paired-observation@1",
+        source_refs=[str(source)],
+        subject_identity_rule_ref="pair@1",
+        probe_ref="score-difference@1",
+        comparison_policy_ref="paired@1",
+        window_policy_ref="initial@1",
+        budget_policy_ref="fixed-local-actions@1",
+    )
+    db.execute(
+        "INSERT INTO research_pack VALUES (%s,%s,%s,%s,%s,'observe','obs@1',60,%s,3)",
+        (project, c.ref("study/pack"), policy, PROTOCOL, Jsonb(profile), Jsonb(CAPS)),
+    )
+    return Goal(
+        c.ref("goal"),
+        "Does the score change persist on the same input under independent rescoring?",
+        c.ref("study/pack"),
+        (Coverage("synthetic-counter@1", "initial", c.created, source, PROTOCOL),),
+    )

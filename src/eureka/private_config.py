@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 STATE = Path("/run/eureka-private")
+STUDY_STATE = Path("/run/eureka-study")
 CA = Path("/run/eureka-trust/ca.pem")
 CONTRACT = Path("/app/arp-openapi.yaml")
 API_ROLE = "eureka_private_api"

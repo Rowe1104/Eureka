@@ -47,7 +47,7 @@ services:
     security_opt: [no-new-privileges:true]
     command: ["python", "-m", "eureka.private_bootstrap"]
     networks: [database, storage, vault]
-    volumes: [private-config:/run/eureka-private, private-trust:/run/eureka-trust]
+    volumes: [private-config:/run/eureka-private, private-trust:/run/eureka-trust, study-config:/run/eureka-study]
     environment:
       <<: *runtime
       POSTGRES_USER: ${POSTGRES_USER:?set the private provisioning identity}
@@ -61,6 +61,18 @@ services:
     command: ["python", "-m", "eureka.private_runtime", "api"]
     networks: !override [arp-ingress, database, storage, vault]
     ports: ["127.0.0.1:${ARP_PORT:-18443}:8443"]
+
+  private-study:
+    <<: *private-app
+    profiles: [study]
+    volumes: [private-config:/run/eureka-private:ro, study-config:/run/eureka-study:ro]
+    healthcheck:
+      test: ["CMD", "python", "-m", "eureka.private_study", "check"]
+      interval: 15s
+      timeout: 10s
+    security_opt: [no-new-privileges:true]
+    command: ["python", "-m", "eureka.private_study"]
+    networks: [database, storage, vault]
 
   private-objects:
     <<: *private-app
@@ -92,5 +104,6 @@ networks:
       com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
+  study-config:
   private-config:
   private-trust:
