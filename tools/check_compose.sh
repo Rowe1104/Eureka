@@ -30,6 +30,8 @@ if S3_SECRET_KEY= "${test_stack[@]}" config --quiet 2>/dev/null; then
   exit 1
 fi
 
+bash tools/check_private_compose.sh
+
 echo "Start the isolated test stack and verify its services"
 "${test_stack[@]}" up --build --detach --wait --wait-timeout 120
 "${test_stack[@]}" build verify
@@ -71,5 +73,3 @@ docker logs "$worker" 2>&1 | grep -F worker_stopped
 "${test_stack[@]}" down --timeout 10
 "${test_stack[@]}" up --detach --wait --wait-timeout 120
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=persisted verify
-
-bash tools/check_private_compose.sh

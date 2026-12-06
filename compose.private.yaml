@@ -9,7 +9,6 @@ x-runtime: &runtime
 x-private-app: &private-app
   image: ${COMPOSE_PROJECT_NAME}-python:dev
   init: true
-  security_opt: [no-new-privileges:true]
   volumes: [private-config:/run/eureka-private:ro, private-trust:/run/eureka-trust:ro]
   environment:
     <<: *runtime
@@ -60,17 +59,19 @@ services:
   api:
     <<: *private-app
     command: ["python", "-m", "eureka.private_runtime", "api"]
-    networks: [database, storage, vault]
+    networks: !override [database, storage, vault]
     ports: ["127.0.0.1:${ARP_PORT:-18443}:8443"]
 
   private-objects:
     <<: *private-app
+    security_opt: [no-new-privileges:true]
     command: ["python", "-m", "eureka.private_runtime", "objects"]
     networks: [database, storage, vault]
     ports: ["127.0.0.1:${ARP_OBJECTS_PORT:-18444}:8443"]
 
   private-workspace:
     <<: *private-app
+    security_opt: [no-new-privileges:true]
     command: ["python", "-m", "eureka.private_runtime", "workspace"]
     networks: [frontend, database, storage, vault]
 

@@ -13,6 +13,8 @@ stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private
 
 cleanup() {
   status=$?
+  trap - EXIT
+  set +e
   if (( status != 0 )); then
     "${stack[@]}" ps --all
     "${stack[@]}" logs --no-color --tail=50 api private-objects private-workspace web worker recovery
@@ -20,6 +22,7 @@ cleanup() {
   "${stack[@]}" down --timeout 10
   rm -f -- "$state"/{ca.pem,browser,owner,session.json,handoff.json,snapshot,stopped}
   rmdir -- "$state"
+  exit "$status"
 }
 trap cleanup EXIT
 
