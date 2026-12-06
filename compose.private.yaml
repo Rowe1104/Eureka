@@ -59,14 +59,14 @@ services:
   api:
     <<: *private-app
     command: ["python", "-m", "eureka.private_runtime", "api"]
-    networks: !override [database, storage, vault]
+    networks: !override [arp-ingress, database, storage, vault]
     ports: ["127.0.0.1:${ARP_PORT:-18443}:8443"]
 
   private-objects:
     <<: *private-app
     security_opt: [no-new-privileges:true]
     command: ["python", "-m", "eureka.private_runtime", "objects"]
-    networks: [database, storage, vault]
+    networks: [arp-ingress, database, storage, vault]
     ports: ["127.0.0.1:${ARP_OBJECTS_PORT:-18444}:8443"]
 
   private-workspace:
@@ -84,6 +84,12 @@ services:
     depends_on:
       private-workspace:
         condition: service_healthy
+
+networks:
+  arp-ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   private-config:
