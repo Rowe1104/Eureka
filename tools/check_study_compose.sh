@@ -178,7 +178,17 @@ PY
       [[ $(snapshot) == "$before" ]]
       ;;
   esac
-  if [[ $scenario != stop ]]; then "${stack[@]}" exec -T private-study python -m eureka.private_study status; fi
+  if [[ $scenario != stop ]]; then
+    metrics=$("${stack[@]}" exec -T private-study python -m eureka.private_study status)
+    echo "$metrics"
+    analysis_count=$(pg "SELECT count(*) FROM confirmation_analysis WHERE mode='formal'")
+    unit_count=$(pg "SELECT count(*) FROM confirmed_unit")
+    python3 -c 'import json,sys
+m=json.load(sys.stdin)
+a,u=map(int,sys.argv[1:])
+assert m["formal_analyses"]==a and m["new_independent_units"]==(u if a else None),m' \
+      "$analysis_count" "$unit_count" <<< "$metrics"
+  fi
   # Scenario oracle and denominators live in the acceptance domain. The runner has no access.
   expected=0
   intervention_restarts=0

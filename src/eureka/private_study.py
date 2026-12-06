@@ -480,14 +480,17 @@ class Study(PostgresResearch):
                 WHERE g.project_id=%s AND g.id=%s AND g.pack_id=%s
             ), runs AS (SELECT r.* FROM run r JOIN tasks t ON (r.project_id,r.task_id)=(t.project_id,t.id)),
             proposals AS (SELECT * FROM research_proposal WHERE project_id=%s AND goal_id=%s),
-            analysis AS (SELECT a.* FROM confirmation_analysis a JOIN frozen_snapshot f
-                ON (a.project_id,a.snapshot_id)=(f.project_id,f.id) WHERE a.project_id=%s AND f.package->>'goal'=%s)
+            formal AS (SELECT e.project_id,e.aggregate_id FROM domain_event e JOIN frozen_snapshot f
+                ON e.project_id=f.project_id AND convert_from(e.payload_bytes,'UTF8')::jsonb->>'snapshot'=f.id::text
+                WHERE e.project_id=%s AND f.package->>'goal'=%s AND e.event_type='Analysis.Recorded'
+                AND convert_from(e.payload_bytes,'UTF8')::jsonb->>'mode'='formal')
             SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM tasks WHERE state='ACCEPTED'),
             (SELECT count(*) FROM runs),(SELECT count(*) FROM runs r JOIN lease l ON
             (l.project_id,l.id)=(r.project_id,r.lease_id) WHERE l.actor_id<>%s),
             (SELECT count(*) FROM proposals),(SELECT count(*) FROM proposals WHERE
-            jsonb_array_length(source_versions)>0),(SELECT count(*) FROM analysis WHERE mode='formal'),
-            (SELECT sum((report->>'new_units')::integer) FROM analysis),
+            jsonb_array_length(source_versions)>0),(SELECT count(*) FROM formal),
+            CASE WHEN EXISTS(SELECT FROM formal) THEN (SELECT count(*) FROM confirmed_unit u JOIN formal a
+                ON (u.project_id,u.analysis_id)=(a.project_id,a.aggregate_id)) END,
             (SELECT sum(jsonb_array_length(f.archive->'objects'->(f.archive->'plan'->>'sampling_plan_ref')))
               FROM frozen_snapshot f WHERE project_id=%s AND package->>'goal'=%s),
             (SELECT max(occurred_at) FROM domain_event WHERE project_id=%s)""",
