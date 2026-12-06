@@ -2,6 +2,7 @@ import { useState } from "react";
 import { isRow, type Row, type Screen } from "./data";
 import { Evidence } from "./evidence";
 import { Grid, Fields, useFormat } from "./presentation";
+import { MethodCatalog, type OpenRecord } from "./methods";
 export { Fields } from "./presentation";
 function Coverage({ rows }: { rows: Row[] }) {
   const { t, value } = useFormat(),
@@ -138,7 +139,7 @@ export function View({
 }: {
   screen: Screen;
   rows: Row[];
-  open: (view: "task" | "record", ref: string) => void;
+  open: OpenRecord;
 }) {
   const { field, value, t } = useFormat();
   if (!rows.length)
@@ -152,6 +153,7 @@ export function View({
     );
   if (screen === "evidence")
     return <Evidence rows={rows} open={(ref) => open("record", ref)} />;
+  if (screen === "methods") return <MethodCatalog rows={rows} open={open} />;
   if (screen === "coverage") return <Coverage rows={rows} />;
   if (screen === "budget") return <Budget rows={rows} />;
   if (screen === "goals")

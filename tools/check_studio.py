@@ -78,6 +78,15 @@ def main(scenario: str) -> None:
     assert (judgment["independent_units"], judgment["cost_units"]) == (1, 2)
     assert judgment["next_question"] and judgment["incomparable_count"] == 0
     assert workspace("record", ref=judgment["version_ref"])["source_refs"]
+    protocols = workspace("methods")
+    protocol = workspace("methods", kind="confirmation_protocol", ref=judgment["protocol_ref"])
+    assert any(
+        r["version_ref"] == protocol["version_ref"] and r["kind"] == protocol["kind"]
+        for r in protocols["items"]
+    )
+    assert len(protocol["sha256"]) == 64
+    assert judgment["snapshot_ref"] in {trial["snapshot_ref"] for trial in protocol["trials"]}
+    assert {"archive", "objects", "key_sha256"}.isdisjoint(protocol)
     workspace("record", 404, ref=str(uuid4()))
     assert workspace("evidence")["items"]
     coverage = workspace("coverage")["items"]

@@ -10,6 +10,7 @@ export const screens = {
   operations: "运行看板",
   budget: "预算账户",
   governance: "发布治理",
+  methods: "协议、方法与策略",
 } as const;
 export type Screen = keyof typeof screens;
 export type Row = Record<string, unknown>;

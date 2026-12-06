@@ -34,6 +34,7 @@ class Screen(BaseModel):
         "entry",
         "goals",
         "decisions",
+        "methods",
         "timeline",
         "coverage",
         "evidence",
@@ -48,6 +49,16 @@ class Screen(BaseModel):
         "publish",
     ]
     cursor: str = Field(default="", max_length=512)
+    kind: (
+        Literal[
+            "research_protocol",
+            "confirmation_protocol",
+            "configured_method",
+            "method_candidate",
+            "strategy",
+        ]
+        | None
+    ) = None
     ref: UUID | None = None
     projection: str = Field(default="", max_length=128, pattern=r"^([a-f0-9]{64})?$")
     review: UUID | None = None
@@ -98,6 +109,12 @@ def create_workspace(
             return result
         if view in ("timeline", "evidence", "coverage", "diagnostics", "goals", "decisions"):
             return reads.query(view, project, token, cursor=screen.cursor)
+        if view == "methods":
+            if (screen.ref is None) != (screen.kind is None) or (screen.ref and screen.cursor):
+                raise Rejected("bad_request")
+            return reads.methods(
+                token, screen.cursor, screen.kind or "", str(screen.ref) if screen.ref else ""
+            )
         query = {"cursor": screen.cursor} if screen.cursor else {}
         if view in ("operations", "budget"):
             op = "getProjectOperations" if view == "operations" else "getProjectBudgetAccounts"

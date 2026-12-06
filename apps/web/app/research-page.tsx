@@ -8,11 +8,12 @@ import {
   type WorkspaceError,
 } from "./messages";
 import { Equivalent, Fields } from "./presentation";
+import { MethodVersion, type OpenRecord, type RecordPosition } from "./methods";
 import { View } from "./views";
 
 export type Position = {
   cursor: string;
-  record: { view: "task" | "record"; ref: string } | null;
+  record: RecordPosition | null;
 };
 export function ResearchPage({
   screen,
@@ -39,7 +40,12 @@ export function ResearchPage({
     const controller = new AbortController();
     request(
       record?.view ?? screen,
-      record ? { ref: record.ref } : { cursor },
+      record
+        ? {
+            ref: record.ref,
+            ...(record.view === "methods" && { kind: record.kind }),
+          }
+        : { cursor },
       controller.signal,
     )
       .then((data) => {
@@ -67,9 +73,11 @@ export function ResearchPage({
     move(next);
     reload((x) => x + 1);
   }
-  function open(view: "task" | "record", ref: string) {
-    navigate({ cursor, record: { view, ref } });
-  }
+  const open: OpenRecord = (...[view, ref, kind]) =>
+    navigate({
+      cursor,
+      record: view === "methods" ? { view, ref, kind } : { view, ref },
+    });
   const data = result?.data;
   return (
     <>
@@ -139,9 +147,15 @@ export function ResearchPage({
               <h2 ref={detailHeading} tabIndex={-1}>
                 {record.view === "task"
                   ? t("Task details", "任务详情")
-                  : t("Authorized record", "授权记录")}
+                  : record.view === "methods"
+                    ? t("Exact version", "精确版本")
+                    : t("Authorized record", "授权记录")}
               </h2>
-              <Fields row={result.data} />
+              {record.view === "methods" ? (
+                <MethodVersion row={result.data} open={open} />
+              ) : (
+                <Fields row={result.data} />
+              )}
               {Array.isArray(result.data.source_refs) &&
                 result.data.source_refs.map(
                   (ref) =>
