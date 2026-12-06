@@ -32,7 +32,7 @@ jobs:
           fi
           tmp_diff=$(mktemp)
           trap 'rm -f "$tmp_diff"' EXIT
-          git -c core.quotepath=false diff --name-only -z "origin/${BASE_REF}...HEAD" > "$tmp_diff"
+          git -c core.quotepath=false diff --no-renames --name-only -z "origin/${BASE_REF}...HEAD" > "$tmp_diff"
           changed_files=()
           while IFS= read -r -d '' file; do
             changed_files+=("$file")
