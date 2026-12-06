@@ -25,6 +25,16 @@ export ARP_CA="$state/ca.pem" ARP_STATE="$state"
 export EUREKA_WEB_ORIGIN="http://127.0.0.1:$WEB_PORT" PYTHONPATH=src
 stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml -p "$project")
 
+# The final drill retires its source. Only use volumes created by this invocation.
+existing_volumes=$(docker volume ls --format '{{.Name}}')
+for volume in postgres objects deny-vault restore-objects private-config private-trust study-config m4-archive m4-key; do
+  if grep -Fxq "${project}_$volume" <<< "$existing_volumes"; then
+    rmdir -- "$state"
+    echo "Refusing to run a retirement drill on existing $volume" >&2
+    exit 1
+  fi
+done
+
 cleanup() {
   local status=$? down_status=0
   trap - EXIT
@@ -33,7 +43,7 @@ cleanup() {
     "${stack[@]}" ps --all
     "${stack[@]}" logs --no-color --tail=50 api private-objects private-workspace web worker recovery
   fi
-  "${stack[@]}" down --timeout 10
+  "${stack[@]}" --profile verify down --timeout 10
   down_status=$?
   rm -f -- "$state"/{ca.pem,browser,owner,session.json,handoff.json,snapshot,stopped}
   rmdir -- "$state"
@@ -44,7 +54,7 @@ trap cleanup EXIT
 echo 'M1 Phase 1: empty PostgreSQL and S3, explicit bootstrap, private TLS and runtime'
 "${stack[@]}" config --quiet
 if (( $# == 0 )); then
-  "${stack[@]}" build migrate web
+  "${stack[@]}" build migrate web verify
 fi
 "${stack[@]}" up --detach --wait --wait-timeout 120 postgres objects deny-vault
 "${stack[@]}" run --rm --no-deps migrate
@@ -82,6 +92,10 @@ python3 tools/check_private.py submit
   AND (SELECT count(*) FROM recovery_binding)=1 AND (SELECT count(*) FROM decision_wakeup)>0
   AND (SELECT count(*) FROM task WHERE state='SUBMITTED')=1
   AND (SELECT count(*) FROM run WHERE state='closed')=1
+  AND (SELECT count(*) FROM lease)=1 AND NOT EXISTS(SELECT FROM lease WHERE closed_at IS NULL)
+  AND NOT EXISTS(SELECT FROM budget_account a WHERE (a.spent,a.held,a.unknown_held) <>
+    (SELECT coalesce(sum(spent_delta),0),coalesce(sum(held_delta),0),coalesce(sum(unknown_delta),0)
+     FROM budget_ledger l WHERE (l.project_id,l.account_id)=(a.project_id,a.id)))
   AND (SELECT count(*) FROM artifact_version)=2
   AND (SELECT count(*) FROM deny_confirmation)=1
   AND NOT EXISTS (SELECT FROM budget_account WHERE held<>0 OR unknown_held<>0)
@@ -119,3 +133,19 @@ with psycopg.connect(d.connections.pg) as pg, closing(objects()) as s3:
 assert len(d.ledger.history().entries) == 1
 print("M1 persisted: project, source and output object versions, independent denial receipt")
 PY
+
+echo 'M4 stop the live candidate, retire its source and verify a paired recovery'
+"${stack[@]}" up -d --wait --wait-timeout 60 --no-deps restore-objects
+dr=("${stack[@]}" run -T --rm --no-deps -e VAULT_HOST=deny-vault
+    -v "${project}_private-config:/run/eureka-private:ro")
+"${dr[@]}" verify python - stop < tools/check_candidate_recovery.py
+python3 tools/check_private.py stopped
+"${stack[@]}" stop web private-workspace api private-objects worker recovery
+media=(-v "${project}_m4-archive:/run/m4-archive" -v "${project}_m4-key:/run/m4-key")
+"${stack[@]}" run -T --rm --no-deps --user 0 "${media[@]}" verify \
+  install -d -m 0700 -o 65532 -g 65532 /run/m4-archive /run/m4-key
+"${dr[@]}" "${media[@]}" verify python - archive < tools/check_candidate_recovery.py
+for phase in wrong-key recover; do
+  "${dr[@]}" -v "${project}_m4-archive:/run/m4-archive:ro" -v "${project}_m4-key:/run/m4-key:ro" \
+    verify python - "$phase" < tools/check_candidate_recovery.py
+done
