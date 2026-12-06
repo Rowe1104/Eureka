@@ -49,6 +49,10 @@ class ResearchReads(OfflineEvidence):
             return dict(
                 project_id=str(ctx.project),
                 landing=landing,
+                can_read_research=Scope.RESEARCH_READ in scopes,
+                can_read_goals=role == "staff" and Scope.RESEARCH_READ in scopes,
+                can_read_tasks=role == "agent" and "tasks:read" in scopes,
+                can_read_operations=role == "staff" and Scope.OPERATIONS_READ in scopes,
                 can_review=role == "staff" and Scope.PUBLICATION_REVIEW in scopes,
                 can_publish=role == "staff" and Scope.PUBLICATION_APPROVE in scopes,
             )
@@ -56,7 +60,7 @@ class ResearchReads(OfflineEvidence):
     def query(
         self, view: ResearchView, project: UUID, bearer: str, *, limit: int = 20, cursor: str = ""
     ) -> Fields:
-        if view not in ("timeline", "evidence", "coverage", "diagnostics") or not 1 <= limit <= 100:
+        if not 1 <= limit <= 100:
             raise Rejected("bad_request")
         return self._read(
             Call(view, str(project), "", bearer, "", {}, {"limit": limit, "cursor": cursor})
@@ -77,7 +81,14 @@ class ResearchReads(OfflineEvidence):
             scope = Scope.OPERATIONS_READ if operations_read else Scope.RESEARCH_READ
             if scope not in scopes:
                 raise Rejected("scope_denied")
-            _authorize(db, ctx, _grants(db, ctx)[ctx.grant], scope)
+            grant = _grants(db, ctx)[ctx.grant]
+            _authorize(db, ctx, grant, scope)
+            if call.op in ("goals", "decisions") and role != "staff":
+                raise Rejected("scope_denied")
+            if call.op == "decisions":
+                if Scope.OPERATIONS_READ not in scopes:
+                    raise Rejected("scope_denied")
+                _authorize(db, ctx, grant, Scope.OPERATIONS_READ)
             if call.rid != str(ctx.project):
                 raise Rejected("not_found")
             db.execute("SELECT set_config('eureka.actor_id',%s,true)", (str(ctx.actor),))

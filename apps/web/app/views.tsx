@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Row, Screen } from "./data";
+import { isRow, type Row, type Screen } from "./data";
 import { Evidence } from "./evidence";
 import { Grid, Fields, useFormat } from "./presentation";
 export { Fields } from "./presentation";
@@ -62,7 +62,8 @@ function Coverage({ rows }: { rows: Row[] }) {
                       <>
                         <strong>{value(cell.status)}</strong>
                         <br />
-                        {t("Observations", "观测")} {value(cell.observations)}
+                        {t("Registered observations", "已登记观测")}{" "}
+                        {value(cell.observations)}
                       </>
                     ) : (
                       t("No record on this page", "本页无记录")
@@ -153,6 +154,71 @@ export function View({
     return <Evidence rows={rows} open={(ref) => open("record", ref)} />;
   if (screen === "coverage") return <Coverage rows={rows} />;
   if (screen === "budget") return <Budget rows={rows} />;
+  if (screen === "goals")
+    return (
+      <ol className="timeline">
+        {rows.map((row) => (
+          <li key={String(row.goal_id)}>
+            <h3>{value(row.question)}</h3>
+            <Fields
+              row={{ goal_id: row.goal_id, recorded_at: row.recorded_at }}
+            />
+          </li>
+        ))}
+      </ol>
+    );
+  if (screen === "decisions")
+    return (
+      <ol className="timeline">
+        {rows.map((row) => (
+          <li key={String(row.intent_ref)}>
+            <div className="eyebrow">{value(row.task_type)}</div>
+            <h3>{value(row.question)}</h3>
+            <p>{value(row.proposal_reason)}</p>
+            <Fields
+              row={{
+                compilation_status: row.compilation_status,
+                outcome: row.outcome,
+                reason: row.reason,
+                estimated_cost: row.estimated_cost,
+                cost_unit: row.cost_unit,
+                ranker: row.ranker,
+                lane: row.lane,
+                score: row.score,
+                task_state: row.task_state,
+                decision_ref: row.decision_ref,
+                strategy_ref: row.strategy_ref,
+              }}
+            />
+            {typeof row.basis_ref === "string" && (
+              <div>
+                <button
+                  className="link"
+                  onClick={() => open("record", String(row.basis_ref))}
+                >
+                  {t("Open triggering observation", "查看触发观测")} ·{" "}
+                  {row.basis_ref}
+                </button>
+              </div>
+            )}
+            {Array.isArray(row.source_versions) &&
+              row.source_versions.filter(isRow).map(
+                (source) =>
+                  typeof source.id === "string" && (
+                    <div key={source.id}>
+                      <button
+                        className="link"
+                        onClick={() => open("record", String(source.id))}
+                      >
+                        {t("Open exact source", "查看精确来源")} · {source.id}
+                      </button>
+                    </div>
+                  ),
+              )}
+          </li>
+        ))}
+      </ol>
+    );
   if (screen === "diagnostics")
     return (
       <Grid
@@ -209,6 +275,10 @@ export function View({
             "assessment",
             "disposition",
             "independent_units",
+            "effective_denominator",
+            "planned_denominator",
+            "incomparable_count",
+            "cost_units",
             "next_question",
             "publication_state",
             "retracted_at",

@@ -142,6 +142,20 @@ export function ResearchPage({
                   : t("Authorized record", "授权记录")}
               </h2>
               <Fields row={result.data} />
+              {Array.isArray(result.data.source_refs) &&
+                result.data.source_refs.map(
+                  (ref) =>
+                    typeof ref === "string" && (
+                      <div key={ref}>
+                        <button
+                          className="link"
+                          onClick={() => open("record", ref)}
+                        >
+                          {t("Open exact source", "查看精确来源")} · {ref}
+                        </button>
+                      </div>
+                    ),
+                )}
             </>
           ) : (
             <>

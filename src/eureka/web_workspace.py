@@ -32,6 +32,8 @@ class Screen(BaseModel):
     model_config = ConfigDict(extra="forbid")
     view: Literal[
         "entry",
+        "goals",
+        "decisions",
         "timeline",
         "coverage",
         "evidence",
@@ -71,6 +73,8 @@ def create_workspace(
     evidence: OfflineEvidence,
     governance: Governance,
     identities: tuple[BrowserIdentity, ...],
+    *,
+    participation_url: str | None = None,
 ) -> FastAPI:
     project = reads.project
     roster = {identity.access_digest: identity for identity in identities}
@@ -88,8 +92,11 @@ def create_workspace(
     def render(screen: Screen, identity: BrowserIdentity) -> Fields:
         view, token = screen.view, identity.bearer
         if view == "entry":
-            return dict(identity=identity.name, **reads.browser_entry(token))
-        if view in ("timeline", "evidence", "coverage", "diagnostics"):
+            result = dict(identity=identity.name, **reads.browser_entry(token))
+            if participation_url is not None:
+                result["participation_url"] = participation_url
+            return result
+        if view in ("timeline", "evidence", "coverage", "diagnostics", "goals", "decisions"):
             return reads.query(view, project, token, cursor=screen.cursor)
         query = {"cursor": screen.cursor} if screen.cursor else {}
         if view in ("operations", "budget"):

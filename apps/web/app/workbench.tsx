@@ -14,7 +14,9 @@ import { failure, message, WorkspaceError } from "./messages";
 import { ResearchPage, type Position } from "./research-page";
 
 const titles: Record<Screen, string> = {
+  goals: "Research goals",
   timeline: "Research timeline",
+  decisions: "Research decisions",
   evidence: "Claims & evidence",
   coverage: "Observation coverage",
   tasks: "My tasks",
@@ -24,7 +26,10 @@ const titles: Record<Screen, string> = {
   governance: "Publication governance",
 };
 const groups = [
-  { name: ["Research", "科研"], views: ["timeline", "evidence", "coverage"] },
+  {
+    name: ["Research", "科研"],
+    views: ["timeline", "goals", "decisions", "evidence", "coverage"],
+  },
   { name: ["Tasks", "任务"], views: ["tasks"] },
   {
     name: ["Operations", "运行"],
@@ -40,7 +45,27 @@ type Session = {
   landing: Screen;
   review: boolean;
   publish: boolean;
+  views: Set<Screen>;
+  signal: AbortSignal;
+  participation: string | null;
 };
+
+function sessionViews(entry: Row): Set<Screen> {
+  const views = new Set<Screen>();
+  if (entry.can_read_research === true)
+    for (const view of ["timeline", "evidence", "coverage"] as const)
+      views.add(view);
+  if (entry.can_read_goals === true) views.add("goals");
+  if (entry.can_read_tasks === true) views.add("tasks");
+  if (entry.can_read_operations === true) {
+    for (const view of ["operations", "diagnostics", "budget"] as const)
+      views.add(view);
+    if (entry.can_read_goals === true) views.add("decisions");
+  }
+  if (entry.can_review === true || entry.can_publish === true)
+    views.add("governance");
+  return views;
+}
 
 function Studio({
   session,
@@ -53,49 +78,83 @@ function Studio({
     [screen, setScreen] = useState(session.landing),
     [positions, setPositions] = useState<Partial<Record<Screen, Position>>>({}),
     [draft, setDraft] = useState(initialDraft);
-  const active = useRef(true);
   useEffect(() => {
-    active.current = true;
     history.replaceState(history.state, "", "#" + session.landing);
     function back() {
-      const key = location.hash.slice(1);
-      if (Object.hasOwn(screens, key)) setScreen(key as Screen);
+      const key = location.hash.slice(1) as Screen;
+      if (session.views.has(key)) setScreen(key);
       else setScreen(session.landing);
     }
     window.addEventListener("popstate", back);
     return () => {
-      active.current = false;
       window.removeEventListener("popstate", back);
     };
-  }, [session.landing]);
-  const request = useCallback(
-    async (view: string, input: Row = {}, signal?: AbortSignal) => {
+  }, [session]);
+  const verify = useCallback(
+    async (signal: AbortSignal) => {
       try {
-        return await query(session.access, view, input, signal);
+        const entry = await query(session.access, "entry", {}, signal);
+        const views = sessionViews(entry);
+        if (
+          !signal.aborted &&
+          (entry.project_id !== session.project ||
+            entry.identity !== session.name ||
+            (entry.can_review === true) !== session.review ||
+            (entry.can_publish === true) !== session.publish ||
+            views.size !== session.views.size ||
+            [...views].some((view) => !session.views.has(view)))
+        )
+          leave(new WorkspaceError("REVOKED"));
       } catch (e) {
         const err = failure(e);
-        if (active.current && !signal?.aborted) {
-          if (err.code === "REVOKED") leave(err);
-          else if (err.code === "INVALID_CREDENTIAL") {
-            try {
-              await query(session.access, "entry", {}, signal);
-            } catch (check) {
-              const denied = failure(check);
-              if (
-                active.current &&
-                !signal?.aborted &&
-                ["INVALID_CREDENTIAL", "REVOKED", "SCOPE_DENIED"].includes(
-                  denied.code,
-                )
-              )
-                leave(denied);
-            }
-          }
+        if (
+          !signal.aborted &&
+          [
+            "INVALID_CREDENTIAL",
+            "REVOKED",
+            "SCOPE_DENIED",
+            "PROJECT_PAUSED",
+          ].includes(err.code)
+        )
+          leave(err);
+      }
+    },
+    [session, leave],
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, session.signal]);
+    let timer: ReturnType<typeof setTimeout>;
+    async function recheck() {
+      await verify(signal);
+      if (!signal.aborted) timer = setTimeout(recheck, 15_000);
+    }
+    timer = setTimeout(recheck, 15_000);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [session.signal, verify]);
+  const request = useCallback(
+    async (view: string, input: Row = {}, signal?: AbortSignal) => {
+      const scoped = signal
+        ? AbortSignal.any([signal, session.signal])
+        : session.signal;
+      try {
+        const result = await query(session.access, view, input, scoped);
+        scoped.throwIfAborted();
+        return result;
+      } catch (e) {
+        const err = failure(e);
+        if (!scoped.aborted) {
+          if (["REVOKED", "PROJECT_PAUSED"].includes(err.code)) leave(err);
+          else if (["INVALID_CREDENTIAL", "SCOPE_DENIED"].includes(err.code))
+            await verify(scoped);
         }
         throw err;
       }
     },
-    [session.access, leave],
+    [session, leave, verify],
   );
   function navigate(key: Screen) {
     if (screen !== key) {
@@ -103,8 +162,13 @@ function Studio({
       setScreen(key);
     }
   }
-  const current =
-    groups.find((g) => g.views.some((v) => v === screen)) ?? groups[0];
+  const available = groups
+    .map(({ name, views }) => ({
+      name,
+      views: views.filter((view) => session.views.has(view)),
+    }))
+    .filter(({ views }) => views.length);
+  const current = available.find(({ views }) => views.includes(screen));
   return (
     <section className="studio">
       <div className="byline">
@@ -113,13 +177,18 @@ function Studio({
         </span>
         <span>
           {session.name}{" "}
+          {session.participation && (
+            <a className="text-link" href={session.participation}>
+              {t("Agent authorization", "Agent 授权")}
+            </a>
+          )}{" "}
           <button className="outline" onClick={() => leave()}>
             {t("Sign out", "退出")}
           </button>
         </span>
       </div>
       <nav className="groups" aria-label={t("Studio sections", "科研空间分区")}>
-        {groups.map((g) => (
+        {available.map((g) => (
           <button
             key={g.views[0]}
             data-group={g.views[0]}
@@ -130,7 +199,7 @@ function Studio({
           </button>
         ))}
       </nav>
-      {current.views.length > 1 && (
+      {current && current.views.length > 1 && (
         <nav
           className="local-nav"
           aria-label={t("Section views", "当前分区视图")}
@@ -177,10 +246,10 @@ export default function Workbench() {
     [session, setSession] = useState<Session | null>(null),
     [error, setError] = useState<WorkspaceError | null>(null),
     [busy, setBusy] = useState(false);
-  const epoch = useRef(0),
+  const connection = useRef<AbortController | null>(null),
     form = useRef<HTMLFormElement>(null);
   const leave = useCallback((reason?: WorkspaceError) => {
-    epoch.current++;
+    connection.current?.abort();
     setSession(null);
     setBusy(false);
     setError(reason ?? null);
@@ -195,25 +264,28 @@ export default function Workbench() {
     window.addEventListener("pagehide", clear);
     document.addEventListener("visibilitychange", visibility);
     return () => {
-      epoch.current++;
+      connection.current?.abort();
       window.removeEventListener("pagehide", clear);
       document.removeEventListener("visibilitychange", visibility);
     };
   }, [leave]);
   async function enter(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const ticket = ++epoch.current,
-      access = String(new FormData(e.currentTarget).get("access") ?? "");
+    connection.current?.abort();
+    const controller = new AbortController();
+    connection.current = controller;
+    const access = String(new FormData(e.currentTarget).get("access") ?? "");
     setError(null);
     setBusy(true);
     try {
-      const r = await query(access, "entry");
-      if (ticket !== epoch.current) return;
+      const r = await query(access, "entry", {}, controller.signal);
+      if (controller.signal.aborted) return;
+      const views = sessionViews(r);
       if (
         typeof r.identity !== "string" ||
         typeof r.project_id !== "string" ||
         typeof r.landing !== "string" ||
-        !Object.hasOwn(screens, r.landing)
+        !views.has(r.landing as Screen)
       )
         throw new WorkspaceError("INVALID_RESPONSE");
       form.current?.reset();
@@ -224,11 +296,18 @@ export default function Workbench() {
         landing: r.landing as Screen,
         review: r.can_review === true,
         publish: r.can_publish === true,
+        views,
+        signal: controller.signal,
+        participation:
+          typeof r.participation_url === "string" &&
+          r.participation_url.startsWith("https://")
+            ? r.participation_url
+            : null,
       });
     } catch (err) {
-      if (ticket === epoch.current) setError(failure(err));
+      if (!controller.signal.aborted) setError(failure(err));
     } finally {
-      if (ticket === epoch.current) setBusy(false);
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
   if (session) return <Studio session={session} leave={leave} />;

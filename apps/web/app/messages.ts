@@ -25,6 +25,7 @@ const descriptions: Record<string, [string, string]> = {
     "当前身份没有此项权限。",
   ],
   REVOKED: ["Access has expired or was revoked.", "授权已撤销或过期。"],
+  PROJECT_PAUSED: ["The project is paused.", "项目已暂停。"],
   NOT_FOUND: ["No accessible record was found.", "记录不可见或不存在。"],
   VERSION_CONFLICT: [
     "The version or snapshot changed. Check the latest record.",

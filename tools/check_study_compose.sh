@@ -24,11 +24,14 @@ snapshot() {
 }
 cleanup() {
   local status=$?
-  if ((status!=0)); then "${stack[@]}" logs --no-color --tail=35 private-study recovery worker; fi
+  if ((status!=0)); then
+    "${stack[@]}" logs --no-color --tail=35 private-study recovery worker private-workspace web api
+  fi
   "${stack[@]}" down --timeout 5
   return "$status"
 }
 runtime_image=${1:-}
+web_image=${2:-}
 for scenario in normal null missing budget stop; do
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
@@ -226,6 +229,23 @@ assert m["formal_analyses"]==a and m["new_independent_units"]==(u if a else None
   upgrades=$(pg "SELECT count(*) FROM evidence_judgment WHERE assessment='supports'")
   [[ $upgrades == 0 ]]
   echo "M2 scenario=$scenario automatic_followups=$derived/$expected traced_completed_tasks=$traced/$total false_upgrade_scenarios=$upgrades/1 manual_next_task=0 harness_restarts=$intervention_restarts"
+  if [[ $scenario == normal || $scenario == missing || $scenario == budget ]]; then
+    export ARP_PORT=28453 ARP_OBJECTS_PORT=28454 WEB_PORT=23001
+    if [[ -z $web_image ]]; then
+      "${stack[@]}" build web
+      web_image="eureka-m2-$scenario-$suffix-web:dev"
+    elif [[ $web_image != "eureka-m2-$scenario-$suffix-web:dev" ]]; then
+      docker image tag "$web_image" "eureka-m2-$scenario-$suffix-web:dev"
+    fi
+    "${stack[@]}" up -d --wait --wait-timeout 120 --no-build --no-deps api private-workspace web
+    "${stack[@]}" exec -T api python -m eureka.private_runtime browser-code |
+      PYTHONPATH=src EUREKA_WEB_ORIGIN="http://127.0.0.1:$WEB_PORT" ARP_ORIGIN="https://127.0.0.1:$ARP_PORT" \
+        python3 tools/check_studio.py "$scenario"
+    [[ $(pg "SELECT count(*) FROM publication_release") == 0 ]]
+    if [[ $scenario == normal ]]; then
+      [[ $(pg "SELECT count(*) FROM publication_review") == 1 ]]
+    fi
+  fi
   trap - EXIT
   cleanup
 done
