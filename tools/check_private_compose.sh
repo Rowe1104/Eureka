@@ -15,7 +15,7 @@ cleanup() {
   status=$?
   if (( status != 0 )); then
     "${stack[@]}" ps --all
-    "${stack[@]}" logs --no-color --tail=50 api private-objects web worker recovery
+    "${stack[@]}" logs --no-color --tail=50 api private-objects private-workspace web worker recovery
   fi
   "${stack[@]}" down --timeout 10
   rm -f -- "$state"/{ca.pem,browser,owner,session.json,handoff.json,snapshot,stopped}
@@ -25,14 +25,16 @@ trap cleanup EXIT
 
 echo 'M1 Phase 1: empty PostgreSQL and S3, explicit bootstrap, private TLS and runtime'
 "${stack[@]}" config --quiet
-"${stack[@]}" up --build --detach --wait --wait-timeout 120 postgres objects deny-vault migrate material-buckets
+"${stack[@]}" up --detach --wait --wait-timeout 120 postgres objects deny-vault
+"${stack[@]}" run --build --rm --no-deps migrate
+"${stack[@]}" run --rm --no-deps material-buckets
 "${stack[@]}" run --rm --no-deps private-bootstrap
 "${stack[@]}" run --rm --no-deps private-bootstrap
 "${stack[@]}" up --build --detach --wait --wait-timeout 120
 for service in api:8443 private-objects:8443 web:3000; do
   [[ $("${stack[@]}" port "${service%:*}" "${service#*:}") == 127.0.0.1:* ]]
 done
-for service in postgres objects deny-vault; do
+for service in postgres objects deny-vault private-workspace; do
   [[ -z $(docker port "$("${stack[@]}" ps --quiet "$service")") ]]
 done
 for name in 'ca:ca.pem' 'browser-code:browser' 'owner-token:owner'; do
@@ -67,7 +69,7 @@ python3 tools/check_private.py submit
 snapshot > "$state/snapshot"
 
 echo 'M1 Phase 3: recreate normal services on the same volumes and verify authority, artifacts and ledger'
-"${stack[@]}" stop web api private-objects
+"${stack[@]}" stop web api private-objects private-workspace
 "${stack[@]}" down --timeout 10
 "${stack[@]}" up --detach --wait --wait-timeout 120
 "${stack[@]}" run --rm --no-deps private-bootstrap

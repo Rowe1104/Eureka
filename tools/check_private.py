@@ -45,6 +45,7 @@ def main(phase: str) -> None:
         assert json.loads(request(base + "/healthz")) == {"status": "ok"}
         assert json.loads(request(base + "/readyz")) == {"status": "ready"}
     request(objects + "/join.md", code=404)
+    request(api + "/workspace", code=404, payload={"view": "entry"})
     request(web + "/workspace", token="bad", origin=web, payload={"view": "entry"}, code=401)
     browser = (root / "browser").read_text().strip()
     request(web + "/workspace", token=browser, origin=objects, payload={"view": "entry"}, code=403)

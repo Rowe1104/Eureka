@@ -29,6 +29,7 @@ from eureka.deny_ledger import provision_ledger
 from eureka.material_buckets import MATERIALS
 from eureka.private_config import (
     API_ROLE,
+    CA,
     CAPS,
     DESTINATION,
     MATERIAL_POLICY,
@@ -110,7 +111,7 @@ def prepare(lineage: UUID, initialized: bool) -> PrivateConfig:
     config = PrivateConfig.load()
     if config.lineage != lineage:
         raise Rejected("private_config_lineage_mismatch")
-    certificate, private_key = STATE / "ca.pem", STATE / "tls.key"
+    certificate, private_key = CA, STATE / "tls.key"
     if not (certificate.is_file() and private_key.is_file()):
         if initialized:
             raise Rejected("private_tls_missing_for_existing_project")
@@ -128,8 +129,7 @@ def prepare(lineage: UUID, initialized: bool) -> PrivateConfig:
                 x509.SubjectAlternativeName(
                     [
                         x509.IPAddress(IPv4Address("127.0.0.1")),
-                        x509.DNSName("api"),
-                        x509.DNSName("private-objects"),
+                        x509.DNSName("private-workspace"),
                     ]
                 ),
                 critical=False,
@@ -392,6 +392,7 @@ def bootstrap() -> UUID:
         db.execute(
             sql.SQL("GRANT SELECT ON recovery_binding,decision_scan_progress TO {}").format(runtime)
         )
+        db.execute(sql.SQL("GRANT SELECT(id,sha,receipt) ON absent_denial TO {}").format(runtime))
         for purpose, value in (("arp", config.arp_key), ("evidence", config.evidence_key)):
             db.execute(
                 sql.SQL("ALTER DATABASE {} SET {} TO {}").format(

@@ -185,13 +185,15 @@ cp .env.example .local/private.env
 
 ```bash
 private=(docker compose --env-file .local/private.env -f compose.yaml -f compose.private.yaml -p eureka-private)
-"${private[@]}" up --build --detach --wait postgres objects deny-vault migrate material-buckets
+"${private[@]}" up --detach --wait postgres objects deny-vault
+"${private[@]}" run --build --rm --no-deps migrate
+"${private[@]}" run --rm --no-deps material-buckets
 "${private[@]}" run --rm --no-deps private-bootstrap
 "${private[@]}" up --build --detach --wait
 "${private[@]}" exec -T api python -m eureka.private_runtime status
 ```
 
-引导在 PostgreSQL 中通过已授权内核命令建立项目、许可、初始目标和到期观察窗，并装入固定版本的合成方法、策略及有限资源。运行时以既有 Outbox Worker 和 Recovery 决策扫描消费已提交事件。Reference client 完成授权注册后，扫描按真实匹配和预算发出许可。引导可原样重试。已初始化时只核对项目、配置和账本绑定，不续期、不授予新权限，也不改写旧版本。保留配置卷，主库、S3 与拒绝账本卷；任一丢失应停止并检查安装记录。
+引导在 PostgreSQL 中通过已授权内核命令建立项目、许可、初始目标和到期观察窗，并装入固定版本的合成方法、策略及有限资源。运行时以既有 Outbox Worker 和 Recovery 决策扫描消费已提交事件。Reference client 完成授权注册后，扫描按真实匹配和预算发出许可。引导可原样重试。已初始化时只核对项目、配置和账本绑定，不续期、不授予新权限，也不改写旧版本。保留配置与证书卷、主库卷、S3 卷和拒绝账本卷。Studio 通过内部 HTTPS 代理访问私有宿主，Web 容器只挂载公开证书卷。
 
 ### 登录、授权与提交
 
@@ -227,7 +229,7 @@ python -m eureka.arp_client revoke
 先停止接入流量，再关停其余容器。合成客户端应先提交、释放或停止。在途租约的失联与到期由 Recovery 按现有规则处理。保留所有命名卷、原环境文件和项目名。
 
 ```bash
-"${private[@]}" stop web api private-objects
+"${private[@]}" stop web api private-objects private-workspace
 "${private[@]}" down --timeout 10
 "${private[@]}" up --detach --wait
 "${private[@]}" exec -T api python -m eureka.private_runtime status

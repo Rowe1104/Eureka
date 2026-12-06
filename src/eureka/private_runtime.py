@@ -33,10 +33,11 @@ from eureka.dare.domain.materials import MaterialObject
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import PostgresAuthority, _one
 from eureka.dare.research_views import operations
-from eureka.deny_ledger import IndependentLedger
+from eureka.deny_ledger import IndependentLedger, inventory
 from eureka.governance import Governance
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.private_config import (
+    CA,
     CONTRACT,
     DESTINATION,
     MATERIAL_POLICY,
@@ -140,7 +141,31 @@ class Deployment:
                 policy,
             ),
         )
-        self.ledger.history()
+        self.check_denials()
+
+    def deny_inventory(self) -> dict[UUID, tuple[str, UUID | None]]:
+        with psycopg.connect(self.connections.pg) as db:
+            db.execute(
+                "SELECT set_config('eureka.project_id',%s,true)", (str(self.config.ref("project")),)
+            )
+            return inventory(db)
+
+    def check_denials(self) -> None:
+        for _ in range(3):
+            before = self.deny_inventory()
+            history = self.ledger.history()
+            if before == self.deny_inventory():
+                break
+        else:
+            raise Rejected("private_denial_snapshot_busy")
+        journal = {entry.id: (entry.digest, entry.receipt) for entry in history.entries}
+        if journal.keys() - before.keys() or any(
+            (receipt is not None and journal.get(key) != (sha, receipt))
+            or (key in journal and journal[key][0] != sha)
+            for key, (sha, receipt) in before.items()
+        ):
+            raise Rejected("deny_inventory_mismatch")
+        # A pending fact can be confirmed by retrying the original DARE command.
 
     def status(self) -> dict[str, object]:
         """Operator-only snapshot, invoked through the local container CLI."""
@@ -179,7 +204,7 @@ class Deployment:
 
 def create_private_apps(
     deployment: Deployment, origin: str, objects_origin: str
-) -> tuple[FastAPI, FastAPI]:
+) -> dict[str, FastAPI]:
     c = deployment.config
     policy, _ = deployment.database_binding()
     project = c.ref("project")
@@ -239,11 +264,10 @@ def create_private_apps(
             ),
         ),
     )
-    for app in (api, storage):
+    for app in (api, storage, workspace):
         app.add_api_route("/healthz", health)
         app.add_api_route("/readyz", readiness(deployment))
-    api.mount("/", workspace)
-    return api, storage
+    return {"api": api, "objects": storage, "workspace": workspace}
 
 
 def readiness(deployment: Deployment) -> Callable[[], JSONResponse]:
@@ -272,14 +296,14 @@ def serve(service: str) -> None:
     deployment.check()
     if deployment.config.expires <= datetime.now(UTC):
         raise Rejected("private_bootstrap_grants_expired")
-    api, storage = create_private_apps(
+    apps = create_private_apps(
         deployment, f"https://127.0.0.1:{arp_port}", f"https://127.0.0.1:{object_port}"
     )
     uvicorn.run(
-        api if service == "api" else storage,
+        apps[service],
         host="0.0.0.0",
         port=8443,
-        ssl_certfile=str(STATE / "ca.pem"),
+        ssl_certfile=str(CA),
         ssl_keyfile=str(STATE / "tls.key"),
         proxy_headers=False,
         access_log=False,
@@ -289,25 +313,35 @@ def serve(service: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("api", "objects", "probe", "status", "browser-code", "owner-token", "ca")
+        "action",
+        choices=(
+            "api",
+            "objects",
+            "workspace",
+            "probe",
+            "status",
+            "browser-code",
+            "owner-token",
+            "ca",
+        ),
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
-        if args.action in ("api", "objects"):
+        if args.action in ("api", "objects", "workspace"):
             serve(args.action)
         elif args.action == "probe":
             with urlopen(
                 "https://127.0.0.1:8443/readyz",
                 timeout=8,
-                context=ssl.create_default_context(cafile=str(STATE / "ca.pem")),
+                context=ssl.create_default_context(cafile=str(CA)),
             ) as response:
                 if json.load(response) != {"status": "ready"}:
                     raise Rejected("private_probe_failed")
         elif args.action == "status":
             print(json.dumps(Deployment.load().status(), default=str))
         elif args.action == "ca":
-            print((STATE / "ca.pem").read_text(), end="")
+            print(CA.read_text(), end="")
         else:
             c = PrivateConfig.load()
             print(
