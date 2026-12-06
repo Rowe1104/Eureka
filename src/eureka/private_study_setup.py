@@ -17,12 +17,11 @@ from eureka.dare.domain.authority import Consent, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.materials import validate_fields
 from eureka.dare.postgres import _digest
-from eureka.dare.postgres_research import PostgresResearch
+from eureka.dare.postgres_research import METHOD_LAB_ONLY, PostgresResearch
 from eureka.private_config import DESTINATION, MATERIAL_POLICY, STUDY_STATE, PrivateConfig
 from eureka.research_sdk import visibility
 from eureka.research_sdk.private_method import (
     CONFIGURATION_LAB,
-    CONFIGURATION_OPERATION,
     CONFIGURATION_TASK,
 )
 from eureka.synthetic_proposer import CAPS, CONFIGURATION_CAPS, PROTOCOL
@@ -312,7 +311,7 @@ def install(
         requirements = {
             **rules,
             "required_capabilities": required,
-            "verification": CONFIGURATION_OPERATION if configuration else "recompute-pair@1",
+            "verification": METHOD_LAB_ONLY if configuration else "recompute-pair@1",
         }
         template_caps = (
             caps if formal else dict.fromkeys(CONFIGURATION_CAPS if configuration else caps, 1)

@@ -29,6 +29,8 @@ from eureka.dare.postgres import (
 from eureka.dare.postgres_materials import _allow_input, current_manifest, live_attempt
 from eureka.dare.postgres_workflow import Head, _append_graph, _lock_head
 
+METHOD_LAB_ONLY = "method-lab-only@1"
+
 
 @dataclass(frozen=True)
 class Pack:
@@ -157,10 +159,8 @@ def _binding(
         m.id,m.spec_sha256 FROM research_template t LEFT JOIN approved_method m
         ON (m.project_id,m.id,m.protocol,m.policy_id,m.phase,m.output_schema)=
            (t.project_id,t.method_id,t.protocol,t.policy_id,t.phase,t.output_schema)
-        WHERE (t.project_id,t.policy_id,t.protocol,t.task_type,t.phase)=(%s,%s,%s,%s,%s)
-        AND (%s OR NOT EXISTS(SELECT FROM method_lab l
-            WHERE (l.project_id,l.template_id)=(t.project_id,t.id)))""",
-        (project, pack.policy_id, pack.protocol, step.task_type, step.phase, private),
+        WHERE (t.project_id,t.policy_id,t.protocol,t.task_type,t.phase)=(%s,%s,%s,%s,%s)""",
+        (project, pack.policy_id, pack.protocol, step.task_type, step.phase),
     ).fetchone()
     if row is None:
         return "missing_template", {}
@@ -187,6 +187,9 @@ def _binding(
         or not all(isinstance(requirements.get(k), str) and requirements[k].strip() for k in refs)
     ):
         raise Rejected("invalid_template")
+    # A regular proposal can surface the missing method but cannot use the lab binding.
+    if not private and method is not None and requirements["verification"] == METHOD_LAB_ONLY:
+        return "missing_template", {}
     keep = sorted(set(step.keep_conditions) | set(requirements["keep_conditions"]))
     independent = sorted(
         set(step.independent_conditions) | set(requirements["independent_conditions"])

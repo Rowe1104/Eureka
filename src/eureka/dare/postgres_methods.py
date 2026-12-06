@@ -23,7 +23,14 @@ from eureka.dare.postgres import (
     _retry_contention,
 )
 from eureka.dare.postgres_publications import require_human
-from eureka.dare.postgres_research import MethodBinding, _goal, _pack, _record, _sources
+from eureka.dare.postgres_research import (
+    METHOD_LAB_ONLY,
+    MethodBinding,
+    _goal,
+    _pack,
+    _record,
+    _sources,
+)
 from eureka.research_sdk.private_method import (
     CONFIGURATION_EXPECTED,
     CONFIGURATION_LAB,
@@ -100,6 +107,7 @@ def _lab(db: Connection, project: UUID, goal: UUID, pkg: dict[str, Any], phase: 
         or pkg["source_versions"][0]["visibility"] != "public"
         or (row[0] == CONFIGURATION_LAB)
         != ((pkg["protocol"], pkg["task_type"]) == (CONFIGURATION_PROTOCOL, CONFIGURATION_TASK))
+        or (row[0] == CONFIGURATION_LAB and row[2].get("verification") != METHOD_LAB_ONLY)
     ):
         raise Rejected("method_lab_unavailable")
     if pkg.get("template"):
