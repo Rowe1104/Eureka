@@ -56,23 +56,23 @@ for scenario in normal null missing budget stop; do
       exit 1
     fi
     pg "UPDATE executor_profile SET online=false"
-    "${stack[@]}" up -d --no-deps worker recovery
+    "${stack[@]}" up -d --wait --no-deps worker recovery private-study
     await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%no_executor%')
       AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM research_permit)"
+    "${stack[@]}" stop objects
     pg "UPDATE executor_profile SET online=true"
     await_fact "SELECT EXISTS(SELECT FROM research_permit WHERE state='ISSUED')"
-    "${stack[@]}" stop objects
-    "${stack[@]}" up -d --no-deps private-study
     await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE failures>0 AND retry_at IS NOT NULL)"
     node=$("${stack[@]}" ps -q private-study)
     "${stack[@]}" stop private-study
-    "${stack[@]}" start objects
+    "${stack[@]}" up -d --wait --no-deps objects
     "${stack[@]}" up -d --no-deps --force-recreate private-study
     [[ $node != "$("${stack[@]}" ps -q private-study)" ]]
   elif [[ $scenario == stop ]]; then
     "${stack[@]}" up -d --no-deps worker recovery
     await_fact "SELECT EXISTS(SELECT FROM research_permit WHERE state='ISSUED')
       AND NOT EXISTS(SELECT FROM run)"
+    "${stack[@]}" exec -T postgres sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f /tmp/study-before-pause.dump'
   else
     "${stack[@]}" up -d --no-deps worker recovery private-study
   fi
@@ -158,6 +158,23 @@ PY
         sleep 1
       done
       "${stack[@]}" logs private-study | grep -F 'study_scan_paused reason=stale_generation'
+      [[ $(snapshot) == "$before" ]]
+      "${stack[@]}" stop private-study recovery worker
+      "${stack[@]}" exec -T postgres sh -ec 'pg_restore --clean --if-exists --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" /tmp/study-before-pause.dump'
+      await_fact "SELECT EXISTS(SELECT FROM project WHERE state='open')
+        AND EXISTS(SELECT FROM research_permit WHERE state='ISSUED') AND NOT EXISTS(SELECT FROM run)"
+      before=$(snapshot)
+      if diagnosis=$("${stack[@]}" run --rm -T --no-deps private-study python -m eureka.private_study check 2>&1); then
+        echo 'M2 study accepted a primary behind the denial vault' >&2
+        exit 1
+      fi
+      grep -F 'deny_inventory_mismatch' <<< "$diagnosis"
+      "${stack[@]}" up -d --force-recreate --no-deps private-study
+      for _ in {1..15}; do
+        if "${stack[@]}" logs private-study | grep -F 'study_scan_paused reason=deny_inventory_mismatch'; then break; fi
+        sleep 1
+      done
+      "${stack[@]}" logs private-study | grep -F 'study_scan_paused reason=deny_inventory_mismatch'
       [[ $(snapshot) == "$before" ]]
       ;;
   esac

@@ -67,6 +67,7 @@ class Study(PostgresResearch):
     def __init__(self, deployment: Deployment, proposer: ResearchProposer) -> None:
         pg = deployment.connections.pg
         super().__init__(pg)
+        self.deployment = deployment
         self.c = deployment.config
         self.program_grant = UUID((STUDY_STATE / "study-program.grant").read_text())
         self.store = deployment.store
@@ -546,6 +547,8 @@ class Study(PostgresResearch):
             job = self.next_job()
             if not job:
                 return False
+            self.deployment.database_binding()
+            self.deployment.check_denials()
             try:
                 handler = {
                     "Workflow": self.execute,
@@ -572,15 +575,22 @@ def main() -> None:
     command = parser.parse_args().command
     app = Study(Deployment.load(), SyntheticProposer())
     if command == "check":
+        app.deployment.check()
         app.current_policy(app.c.context("researcher"))
         return
     if command == "status":
+        app.deployment.check()
         print(json.dumps(app.metrics(), default=str))
         return
+    initialized = False
     while not stop.is_set():
         try:
+            if not initialized:
+                app.deployment.check()
+                initialized = True
             busy = app.tick()
-        except (Rejected, psycopg.DatabaseError) as exc:
+        except (Rejected, psycopg.DatabaseError, ClientError, BotoCoreError) as exc:
+            initialized = False
             logger.warning(
                 "study_scan_paused reason=%s",
                 failure_reason(exc),
