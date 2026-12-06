@@ -35,6 +35,7 @@ class Screen(BaseModel):
         "goals",
         "decisions",
         "methods",
+        "knowledge",
         "timeline",
         "coverage",
         "evidence",
@@ -60,6 +61,8 @@ class Screen(BaseModel):
         | None
     ) = None
     ref: UUID | None = None
+    claim_ref: UUID | None = None
+    source_ref: UUID | None = None
     projection: str = Field(default="", max_length=128, pattern=r"^([a-f0-9]{64})?$")
     review: UUID | None = None
     decision: Literal["approve", "reject"] | None = None
@@ -116,6 +119,14 @@ def create_workspace(
                 token, screen.cursor, screen.kind or "", str(screen.ref) if screen.ref else ""
             )
         query = {"cursor": screen.cursor} if screen.cursor else {}
+        if view == "knowledge":
+            filters = {"claim_ref": screen.claim_ref, "source_ref": screen.source_ref}
+            if screen.ref is not None:
+                if screen.cursor or any(filters.values()):
+                    raise Rejected("bad_request")
+                return reads.knowledge_history(token, screen.ref)
+            query.update({name: str(ref) for name, ref in filters.items() if ref is not None})
+            return evidence.browser_knowledge(token, query)
         if view in ("operations", "budget"):
             op = "getProjectOperations" if view == "operations" else "getProjectBudgetAccounts"
             return reads.dispatch(Call(op, str(project), "", token, "", {}, query))
