@@ -3,6 +3,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -18,7 +22,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.13'
-          enable-cache: false
+          enable-cache: true
+          cache-dependency-glob: 'uv.lock'
       - name: Install locked dependencies
         run: uv sync --locked --managed-python --group integration
       - name: Format
@@ -48,7 +53,8 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: .node-version
-          package-manager-cache: false
+          cache: 'npm'
+          cache-dependency-path: apps/web/package-lock.json
       - name: Install locked dependencies
         run: npm ci
       - name: Format

@@ -19,6 +19,8 @@ import pytest
 
 STACK_FIXTURES = frozenset({"phase", "connection", "s3"})
 MAX_DEFAULT_WORKERS = 6
+VALID_PHASES = frozenset({"empty", "write", "persisted"})
+PHASE_SKIP_ISOLATED = frozenset({"empty", "persisted"})
 
 
 @dataclass(frozen=True)
@@ -218,21 +220,46 @@ def _print_result(result: GroupResult) -> None:
         print(result.output, end="" if result.output.endswith("\n") else "\n", flush=True)
 
 
+def resolve_phase(raw_phase: str | None) -> tuple[str, bool]:
+    """Return (phase_label, run_isolated) for EUREKA_SMOKE_PHASE.
+
+    When EUREKA_SMOKE_PHASE is 'empty' or 'persisted', phase-invariant
+    isolated-database tests are skipped and only serial stack tests execute.
+    When 'write' or unset, both serial and isolated tests execute.
+    """
+    if raw_phase is None:
+        return "unset", True
+    if raw_phase not in VALID_PHASES:
+        raise ValueError(f"Unknown EUREKA_SMOKE_PHASE: {raw_phase!r}")
+    return raw_phase, raw_phase not in PHASE_SKIP_ISOLATED
+
+
 def run_suite(
     targets: Sequence[str],
     workers: int,
     extra_args: Sequence[str] = (),
 ) -> int:
     started = monotonic()
+    phase, run_isolated = resolve_phase(os.environ.get("EUREKA_SMOKE_PHASE"))
     partition = collect_partition(targets)
-    shards = build_shards(partition.isolated, workers)
-    phase = os.environ.get("EUREKA_SMOKE_PHASE", "empty")
-    print(
-        f"Integration plan (phase={phase}): {partition.total} collected "
-        f"({len(partition.serial)} serial stack, "
-        f"{len(partition.isolated)} isolated across {len(shards)} worker(s))",
-        flush=True,
-    )
+    planned_isolated = partition.isolated if run_isolated else ()
+    skipped_isolated = 0 if run_isolated else len(partition.isolated)
+    shards = build_shards(planned_isolated, workers)
+    expected_tests = len(partition.serial) + len(planned_isolated)
+    if run_isolated:
+        print(
+            f"Integration plan (phase={phase}): {partition.total} collected "
+            f"({len(partition.serial)} serial stack, "
+            f"{len(planned_isolated)} isolated across {len(shards)} worker(s))",
+            flush=True,
+        )
+    else:
+        print(
+            f"Integration plan (phase={phase}): {partition.total} collected "
+            f"({len(partition.serial)} serial stack to execute, "
+            f"{skipped_isolated} isolated skipped as phase-invariant)",
+            flush=True,
+        )
 
     results: list[GroupResult] = []
     with tempfile.TemporaryDirectory(prefix="eureka-integration-") as tmpdir:
@@ -247,7 +274,7 @@ def run_suite(
             )
             _print_result(serial_result)
             results.append(serial_result)
-            if (
+            if shards and (
                 serial_result.returncode != 0
                 or serial_result.counts is None
                 or serial_result.counts.tests != len(partition.serial)
@@ -307,17 +334,26 @@ def run_suite(
         total_errors += result.counts.errors
         total_skipped += result.counts.skipped
 
-    if total_tests != partition.total:
-        integrity_errors.append(f"total executed {total_tests} != collected {partition.total}")
+    if total_tests != expected_tests:
+        integrity_errors.append(f"total executed {total_tests} != expected {expected_tests}")
 
     total_passed = total_tests - total_failures - total_errors - total_skipped
-    print(
-        f"Integration summary (phase={phase}): {total_tests}/{partition.total} executed "
-        f"({len(partition.serial)} serial, {len(partition.isolated)} isolated across "
-        f"{len(shards)} worker(s)), {total_passed} passed, {total_skipped} skipped, "
-        f"{total_failures} failed, {total_errors} errors in {elapsed:.2f}s",
-        flush=True,
-    )
+    if run_isolated:
+        print(
+            f"Integration summary (phase={phase}): {total_tests}/{partition.total} executed "
+            f"({len(partition.serial)} serial, {len(planned_isolated)} isolated across "
+            f"{len(shards)} worker(s)), {total_passed} passed, {total_skipped} skipped, "
+            f"{total_failures} failed, {total_errors} errors in {elapsed:.2f}s",
+            flush=True,
+        )
+    else:
+        print(
+            f"Integration summary (phase={phase}): {total_tests}/{partition.total} executed "
+            f"({len(partition.serial)} serial executed, {skipped_isolated} isolated skipped as "
+            f"phase-invariant), {total_passed} passed, {total_skipped} skipped, "
+            f"{total_failures} failed, {total_errors} errors in {elapsed:.2f}s",
+            flush=True,
+        )
     if integrity_errors or total_failures > 0 or total_errors > 0:
         for message in integrity_errors:
             print(f"ERROR: {message}", file=sys.stderr, flush=True)
