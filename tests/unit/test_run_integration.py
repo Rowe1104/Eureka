@@ -124,6 +124,18 @@ def test_resolve_workers_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch)
     assert runner.resolve_workers(5) == 5
 
 
+def test_resolve_phase_handles_valid_unset_and_invalid_values() -> None:
+    runner = _load_runner()
+    assert runner.resolve_phase(None) == ("unset", True)
+    assert runner.resolve_phase("write") == ("write", True)
+    assert runner.resolve_phase("empty") == ("empty", False)
+    assert runner.resolve_phase("persisted") == ("persisted", False)
+    with pytest.raises(ValueError, match="Unknown EUREKA_SMOKE_PHASE"):
+        runner.resolve_phase("unknown")
+    with pytest.raises(ValueError, match="Unknown EUREKA_SMOKE_PHASE"):
+        runner.resolve_phase("")
+
+
 def test_parse_junit_counts_handles_missing_corrupt_and_valid_reports(tmp_path: Path) -> None:
     runner = _load_runner()
     assert runner.parse_junit_counts(tmp_path / "missing.xml") is None
@@ -237,6 +249,109 @@ def test_real_integration_partition_isolates_all_stack_and_phase_tests() -> None
     assert required_serial.issubset(serial)
 
 
+@pytest.mark.parametrize(
+    ("phase_env", "expected_phase", "expect_isolated"),
+    [
+        (None, "unset", True),
+        ("write", "write", True),
+        ("empty", "empty", False),
+        ("persisted", "persisted", False),
+    ],
+)
+def test_phase_execution_policy_controls_isolated_tests(
+    tmp_path: Path,
+    phase_env: str | None,
+    expected_phase: str,
+    expect_isolated: bool,
+) -> None:
+    _write_synthetic_conftest(tmp_path)
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    (tmp_path / "test_phase_suite.py").write_text(
+        f"""
+from pathlib import Path
+
+MARKERS = Path({str(markers)!r})
+
+
+def test_serial_postgres(postgres: str) -> None:
+    (MARKERS / "serial_postgres").write_text(postgres, encoding="utf-8")
+
+
+def test_serial_phase(phase: str) -> None:
+    (MARKERS / "serial_phase").write_text(phase, encoding="utf-8")
+
+
+def test_serial_connection(connection: str) -> None:
+    (MARKERS / "serial_connection").write_text(connection, encoding="utf-8")
+
+
+def test_serial_s3(s3: str) -> None:
+    (MARKERS / "serial_s3").write_text(s3, encoding="utf-8")
+
+
+def test_serial_mixed_helper(database: str, helper_using_postgres: str) -> None:
+    (MARKERS / "serial_mixed_helper").write_text(
+        f"{{database}}|{{helper_using_postgres}}", encoding="utf-8"
+    )
+
+
+def test_iso_1(database: str) -> None:
+    (MARKERS / "iso_1").write_text(database, encoding="utf-8")
+
+
+def test_iso_2(empty_database: str) -> None:
+    (MARKERS / "iso_2").write_text(empty_database, encoding="utf-8")
+
+
+def test_iso_3(database: str) -> None:
+    (MARKERS / "iso_3").write_text(database, encoding="utf-8")
+""".lstrip(),
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "EUREKA_SMOKE_PHASE"}
+    if phase_env is not None:
+        env["EUREKA_SMOKE_PHASE"] = phase_env
+    completed = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--workers", "2", str(tmp_path)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout
+    executed = {path.name for path in markers.iterdir()}
+    expected_serial = {
+        "serial_postgres",
+        "serial_phase",
+        "serial_connection",
+        "serial_s3",
+        "serial_mixed_helper",
+    }
+    if expect_isolated:
+        assert executed == expected_serial | {"iso_1", "iso_2", "iso_3"}
+        assert (
+            f"Integration plan (phase={expected_phase}): 8 collected "
+            "(5 serial stack, 3 isolated across 2 worker(s))"
+        ) in completed.stdout
+        assert (
+            f"Integration summary (phase={expected_phase}): 8/8 executed "
+            "(5 serial, 3 isolated across 2 worker(s)), 8 passed"
+        ) in completed.stdout
+    else:
+        assert executed == expected_serial
+        assert (
+            f"Integration plan (phase={expected_phase}): 8 collected "
+            "(5 serial stack to execute, 3 isolated skipped as phase-invariant)"
+        ) in completed.stdout
+        assert (
+            f"Integration summary (phase={expected_phase}): 5/8 executed "
+            "(5 serial executed, 3 isolated skipped as phase-invariant), 5 passed"
+        ) in completed.stdout
+
+
 def test_parallel_run_executes_every_collected_node(tmp_path: Path) -> None:
     _write_synthetic_conftest(tmp_path)
     markers = tmp_path / "markers"
@@ -281,9 +396,11 @@ def test_iso_6(database: str) -> None:
 """.lstrip(),
         encoding="utf-8",
     )
+    env = {k: v for k, v in os.environ.items() if k != "EUREKA_SMOKE_PHASE"}
     completed = subprocess.run(
         [sys.executable, str(RUNNER_PATH), "--workers", "3", str(tmp_path)],
         cwd=REPO_ROOT,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -418,6 +535,47 @@ def test_iso_two(database: str) -> None:
         "raise SystemExit("
         "mod.run_suite([sys.argv[1]], workers=1, extra_args=['-k', 'test_iso_one']))"
     )
+    env = {**os.environ, "EUREKA_SMOKE_PHASE": "write"}
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "executed 1 != assigned 2" in completed.stdout
+
+
+def test_empty_phase_serial_mismatch_fails_closed(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    (tmp_path / "test_serial_mismatch.py").write_text(
+        """
+def test_serial_one(postgres: str) -> None:
+    assert postgres
+
+
+def test_serial_two(phase: str) -> None:
+    assert phase
+
+
+def test_iso_skipped(database: str) -> None:
+    assert database
+""".lstrip(),
+        encoding="utf-8",
+    )
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('runner', {str(RUNNER_PATH)!r}); "
+        "assert spec and spec.loader; "
+        "mod = importlib.util.module_from_spec(spec); "
+        "sys.modules[spec.name] = mod; "
+        "spec.loader.exec_module(mod); "
+        "raise SystemExit("
+        "mod.run_suite([sys.argv[1]], workers=2, extra_args=['-k', 'test_serial_one']))"
+    )
     env = {**os.environ, "EUREKA_SMOKE_PHASE": "empty"}
     completed = subprocess.run(
         [sys.executable, "-c", code, str(tmp_path)],
@@ -430,3 +588,4 @@ def test_iso_two(database: str) -> None:
     )
     assert completed.returncode == 1
     assert "executed 1 != assigned 2" in completed.stdout
+    assert "1 isolated skipped as phase-invariant" in completed.stdout

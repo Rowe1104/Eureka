@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+script_started=$SECONDS
 test_project="eureka-s0-test-$suffix"
 dev_project="eureka-s0-dev-$suffix"
 private_project="eureka-m1-$suffix"
@@ -66,17 +67,12 @@ sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .
 docker image inspect --format '{{.Id}}' "$test_project-python:dev" "$test_project-web:dev" "$test_project-verify:latest"
 echo "Acceptance images ready in $((SECONDS - build_started))s"
 
-# Derive the child project name from the same suffix outside Actions too.
-# The private flow and the legacy flow share image layers only.
-(
-  private_started=$SECONDS
-  bash tools/check_private_compose.sh --prebuilt "$private_project" &&
-    echo "Private acceptance completed in $((SECONDS - private_started))s"
-) 2>&1 | sed -u 's/^/[M1] /' &
-private_pid=$!
+study_started=$SECONDS
 bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
+echo "Study acceptance completed in $((SECONDS - study_started))s"
 
 echo "Start the isolated test stack and verify its services"
+write_started=$SECONDS
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 for service in api web postgres objects; do
   container=$("${test_stack[@]}" ps --quiet "$service")
@@ -89,8 +85,20 @@ done
 # Preserve due work across a real private scanner outage. The recreated service must drain it.
 "${test_stack[@]}" stop recovery
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=write verify
+echo "Test stack write phase completed in $((SECONDS - write_started))s"
+
+# Start private M1/M4 acceptance after write-phase DB shards finish so 4-core
+# runners do not contend during parallel migrations; overlap it with the
+# lightweight single-process empty and persisted checks instead.
+(
+  private_started=$SECONDS
+  bash tools/check_private_compose.sh --prebuilt "$private_project" &&
+    echo "Private acceptance completed in $((SECONDS - private_started))s"
+) 2>&1 | sed -u 's/^/[M1] /' &
+private_pid=$!
 
 echo "Verify a separate development stack cannot see the test markers"
+empty_started=$SECONDS
 API_PORT=0 WEB_PORT=0 "${dev_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 api_address=$("${dev_stack[@]}" port api 8000)
 web_address=$("${dev_stack[@]}" port web 3000)
@@ -105,9 +113,11 @@ done
 [[ "$(curl --fail --silent --show-error --max-time 5 "http://$api_address/healthz")" == '{"status":"ok"}' ]]
 home=$(curl --fail --silent --show-error --max-time 5 "http://$web_address/")
 [[ "$home" == *'<h1>Eureka</h1>'* ]]
-"${dev_stack[@]}" run --rm verify
+"${dev_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=empty verify
+echo "Development stack empty phase completed in $((SECONDS - empty_started))s"
 
 echo "Verify Worker shutdown and persistence after container recreation"
+persisted_started=$SECONDS
 worker=$("${test_stack[@]}" ps --quiet worker)
 "${test_stack[@]}" stop worker
 docker logs "$worker" 2>&1 | grep -F worker_started
@@ -116,3 +126,10 @@ docker logs "$worker" 2>&1 | grep -F worker_stopped
 "${test_stack[@]}" down --timeout 10
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=persisted verify
+echo "Test stack persisted phase completed in $((SECONDS - persisted_started))s"
+
+private_wait_started=$SECONDS
+private_pid_to_wait=$private_pid
+private_pid=
+wait "$private_pid_to_wait"
+echo "Private acceptance wait finished in $((SECONDS - private_wait_started))s (total $((SECONDS - script_started))s)"

@@ -140,7 +140,7 @@ Compose 服务 `recovery` 运行私有 DARE 命令宿主 `python -m eureka.recov
 bash tools/check_compose.sh
 ```
 
-脚本一次构建运行、Web 和验证镜像，为不同 Compose 项目复用这些镜像，并行运行独立的 M1 入口验收。各项目使用自己的网络和命名卷。test 项目不发布端口，验证容器执行正式契约校验、Alembic 环境检查及真实存储测试。再以临时回环端口启动独立 dev 项目，验证 API、Web 与数据隔离，最后重建 test 项目容器并复核标记仍在。三个阶段各自动态收集并执行完整集成测试。脚本停止测试项目并保留命名卷，GitHub-hosted runner 结束时回收隔离环境。
+脚本一次构建运行、Web 和验证镜像，为不同 Compose 项目复用这些镜像。各项目使用自己的网络和命名卷。为避免 4 核 runner 在并发数据库迁移时争抢 CPU 与磁盘 IO，脚本先顺序完成 M2/M3 研究栈验收与 `test` 项目的 `write` 阶段（不发布端口，验证容器执行正式契约校验、Alembic 环境检查及全量集成测试），再在 `write` 完成后于后台启动独立的 M1/M4 私有入口验收（`check_private_compose.sh --prebuilt`），与单进程轻量的 `dev`（`empty`）及重建后的 `test`（`persisted`）阶段并行执行，并在日志中打印各阶段耗时。三个阶段均动态收集完整集成测试：`write`（或未设置 `EUREKA_SMOKE_PHASE`）完整执行串行栈级用例与并行隔离库分片；`empty` 与 `persisted` 100% 保留串行栈级及跨阶段持久化用例，跳过与阶段无关的隔离库用例并在摘要中输出执行与跳过计数。脚本停止测试项目并保留命名卷，GitHub-hosted runner 结束时回收隔离环境。
 
 修复失败时，先从 Actions 日志定位 M1、`write`、`empty` 或 `persisted`，再复制失败节点的 pytest ID。M1 可单独运行 `bash tools/check_private_compose.sh`。隔离库分片中的单个失败可按下面的方式在真实 PostgreSQL 和 S3 上复现。将 `node` 替换为日志中的 ID，也可指定整个测试文件。
 
