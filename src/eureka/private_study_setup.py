@@ -1,6 +1,7 @@
 """Provision the explicit, finite synthetic study before its first observation window."""
 
 import hashlib
+import json
 import secrets
 from collections.abc import Callable
 from typing import Any
@@ -18,6 +19,7 @@ from eureka.dare.materials import validate_fields
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.private_config import DESTINATION, MATERIAL_POLICY, STUDY_STATE, PrivateConfig
+from eureka.research_sdk import visibility
 from eureka.synthetic_proposer import CAPS, PROTOCOL
 
 
@@ -35,7 +37,7 @@ class StudyInput(BaseModel):
         return self.previous_config != "unknown" and self.previous_config == self.current_config
 
 
-def archive(c: PrivateConfig, key: bytes) -> dict[str, Any]:
+def archive(holdout: UUID, unit: UUID, key_sha256: str) -> dict[str, Any]:
     plan = {k: k + "@1" for k in paired.PROFILE_REFS}
     refs = {k: k + "@1" for k in paired.EXTRA_REFS}
     obj: dict[str, Any] = {v: {"version": 1} for v in [*plan.values(), *refs.values()]}
@@ -51,8 +53,8 @@ def archive(c: PrivateConfig, key: bytes) -> dict[str, Any]:
             plan["comparison_family_ref"]: ["candidate-control"],
             plan["sampling_plan_ref"]: [
                 dict(
-                    source=str(c.ref("holdout")),
-                    unit=str(c.ref("unit")),
+                    source=str(holdout),
+                    unit=str(unit),
                     factors={"team": "exploration", "grader": "shared"},
                     history="sealed",
                 )
@@ -95,7 +97,7 @@ def archive(c: PrivateConfig, key: bytes) -> dict[str, Any]:
         bindings=refs,
         objects=obj,
         protocol=PROTOCOL,
-        key_sha256=hashlib.sha256(key).hexdigest(),
+        key_sha256=key_sha256,
         miss_credit_bp=0,
         implementation=paired.IMPLEMENTATION,
         implementation_sha256=paired.IMPLEMENTATION_SHA256,
@@ -108,20 +110,30 @@ def install(
     commands: PostgresResearch,
     policy: UUID,
     rules: dict[str, Any],
-    observation: StudyInput,
+    observation: StudyInput | None,
     action_limit: int,
     put: Callable[[PrivateConfig, str, bytes], str],
 ) -> Goal:
     from eureka.private_bootstrap import write_private
 
     project = c.ref("project")
-    raw = observation.model_dump_json().encode()
+    raw = (
+        observation.model_dump_json().encode()
+        if observation
+        else json.dumps(visibility.source()).encode()
+    )
+    protocol = PROTOCOL if observation else visibility.PROTOCOL
+    caps = CAPS if observation else dict.fromkeys(CAPS, visibility.TARGET * 2)
+    seconds = 60 if observation else visibility.BATCH_SECONDS
     schema = c.ref("study/observation-schema")
     fields: dict[str, object] = dict.fromkeys(
         ("previous", "current", "previous_score", "current_score"), "integer"
     )
-    configs = sorted({observation.previous_config, observation.current_config})
-    fields.update(previous_config=configs, current_config=configs)
+    if observation:
+        configs = sorted({observation.previous_config, observation.current_config})
+        fields.update(previous_config=configs, current_config=configs)
+    else:
+        fields = {"screened": "integer", "dataset_sha256": [visibility.source()["dataset_sha256"]]}
     validate_fields(raw, fields)
     db.execute(
         "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
@@ -142,7 +154,18 @@ def install(
     )
     key = secrets.token_bytes(32)
     write_private(STUDY_STATE / "study-score.key", key)
-    arc = archive(c, key)
+    arc = archive(c.ref("holdout"), c.ref("unit"), hashlib.sha256(key).hexdigest())
+    if observation is None:
+        visibility.configure(
+            arc,
+            project,
+            dict(
+                id=str(c.ref("study/source")),
+                version=version,
+                sha256=hashlib.sha256(raw).hexdigest(),
+                visibility="public",
+            ),
+        )
     db.execute(
         "INSERT INTO confirmation_protocol VALUES (%s,%s,%s,%s,%s)",
         (project, c.ref("study/protocol"), policy, Jsonb(arc), _digest(arc)),
@@ -184,10 +207,10 @@ def install(
     limits = dict(
         max_tasks=6,
         max_concurrent_tasks=1,
-        max_actions=2,
-        max_runtime_seconds=60,
+        max_actions=caps["action"],
+        max_runtime_seconds=seconds,
         max_upload_bytes=8192,
-        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in CAPS.items()],
+        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in caps.items()],
     )
     conditions = {
         k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
@@ -240,7 +263,7 @@ def install(
         executor_kind="controlled_program",
     )
     write_private(STUDY_STATE / "study-program.grant", str(subject.ctx.grant).encode())
-    for unit, limit in (("action", action_limit), ("world_tick", 2), ("slot", 1)):
+    for unit, limit in (("action", action_limit), ("world_tick", caps["world_tick"]), ("slot", 1)):
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(
             """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,
@@ -256,7 +279,11 @@ def install(
                 limit,
             ),
         )
-    for name in ("observe", "rescore", "confirm", "recover_configuration"):
+    for name in (
+        ("observe", "rescore", "confirm", "recover_configuration")
+        if observation
+        else ("observe", "confirm")
+    ):
         formal = name == "confirm"
         phase = "formal" if formal else "pilot"
         method = c.ref("study/method/" + name) if name != "recover_configuration" else None
@@ -270,20 +297,21 @@ def install(
         if method:
             db.execute(
                 "INSERT INTO approved_method VALUES (%s,%s,%s,%s,%s,'obs@1',%s)",
-                (project, method, policy, PROTOCOL, phase, _digest([name, requirements])),
+                (project, method, policy, protocol, phase, _digest([name, requirements])),
             )
         db.execute(
-            "INSERT INTO research_template VALUES (%s,%s,%s,%s,%s,%s,'obs@1',%s,%s,60,%s)",
+            "INSERT INTO research_template VALUES (%s,%s,%s,%s,%s,%s,'obs@1',%s,%s,%s,%s)",
             (
                 project,
                 tpl,
                 policy,
-                PROTOCOL,
+                protocol,
                 name,
                 phase,
                 method,
                 Jsonb(requirements),
-                Jsonb(CAPS if formal else dict.fromkeys(CAPS, 1)),
+                seconds if formal else 60,
+                Jsonb(caps if formal else dict.fromkeys(caps, 1)),
             ),
         )
         db.execute(
@@ -300,27 +328,29 @@ def install(
         )
         if formal:
             db.execute(
-                "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,2)",
-                (project, policy, str(tpl)),
+                "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,%s)",
+                (project, policy, str(tpl), 2 if observation else 1),
             )
     source = c.ref("study/source")
     profile = dict(
         kind="observation_pack",
-        version_ref="paired-observation@1",
+        version_ref="paired-observation@1" if observation else visibility.PROTOCOL,
         source_refs=[str(source)],
-        subject_identity_rule_ref="pair@1",
-        probe_ref="score-difference@1",
+        subject_identity_rule_ref="pair@1" if observation else visibility.UNIT,
+        probe_ref="score-difference@1" if observation else "canonical-menu-nonrepeat@1",
         comparison_policy_ref="paired@1",
         window_policy_ref="initial@1",
         budget_policy_ref="fixed-local-actions@1",
     )
     db.execute(
-        "INSERT INTO research_pack VALUES (%s,%s,%s,%s,%s,'observe','obs@1',60,%s,3)",
-        (project, c.ref("study/pack"), policy, PROTOCOL, Jsonb(profile), Jsonb(CAPS)),
+        "INSERT INTO research_pack VALUES (%s,%s,%s,%s,%s,'observe','obs@1',%s,%s,3)",
+        (project, c.ref("study/pack"), policy, protocol, Jsonb(profile), seconds, Jsonb(caps)),
     )
     return Goal(
         c.ref("goal"),
-        "Does the score change persist on the same input under independent rescoring?",
+        "Does the score change persist on the same input under independent rescoring?"
+        if observation
+        else visibility.QUESTION,
         c.ref("study/pack"),
-        (Coverage("synthetic-counter@1", "initial", c.created, source, PROTOCOL),),
+        (Coverage("synthetic-counter@1", "initial", c.created, source, protocol),),
     )

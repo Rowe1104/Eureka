@@ -25,16 +25,17 @@ from eureka.dare.domain.claims import (
 )
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.materials import MaterialObject, Upload
-from eureka.dare.domain.research import Proposal, ProposalReceipt
+from eureka.dare.domain.research import Explanation, Proposal, ProposalReceipt, Step
 from eureka.dare.postgres import _one
 from eureka.dare.postgres_claims import PostgresClaims
-from eureka.dare.postgres_confirmation import PostgresConfirmation
+from eureka.dare.postgres_confirmation import PostgresConfirmation, _snapshot
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_sessions import PostgresSessions
 from eureka.private_config import STUDY_STATE
 from eureka.private_runtime import Deployment
 from eureka.private_study_setup import StudyInput
+from eureka.research_sdk import visibility
 from eureka.synthetic_proposer import (
     ALTERNATIVES,
     ResearchContext,
@@ -64,7 +65,11 @@ class Job:
 
 
 class Study(PostgresResearch):
-    def __init__(self, deployment: Deployment, proposer: ResearchProposer) -> None:
+    def __init__(
+        self,
+        deployment: Deployment,
+        proposer: ResearchProposer,
+    ) -> None:
         pg = deployment.connections.pg
         super().__init__(pg)
         self.deployment = deployment
@@ -74,8 +79,25 @@ class Study(PostgresResearch):
         self.proposer = proposer
         self.execution = PostgresExecution(pg, self.store)
         self.claims = PostgresClaims(pg)
+        self.failure_visibility = False
         self.confirmation = PostgresConfirmation(pg, paired_counter)
         self.sessions = PostgresSessions(pg, self.c.evidence_key.get_secret_value().encode())
+
+    def check(self) -> None:
+        self.deployment.check()
+        ctx = self.c.context("researcher")
+        with self._authorized(ctx, Scope.READ) as (db, _, _):
+            (protocol,) = _one(
+                db.execute(
+                    "SELECT protocol FROM research_pack WHERE project_id=%s AND id=%s",
+                    (ctx.project, self.c.ref("study/pack")),
+                )
+            )
+        self.failure_visibility = protocol == visibility.PROTOCOL
+        self.confirmation = PostgresConfirmation(
+            self._conninfo,
+            visibility.VisibilityMethod(ctx.project) if self.failure_visibility else paired_counter,
+        )
 
     def cmd(self, who: str, job: Job, op: str, version: int = 0) -> CommandContext:
         ctx = self.c.context(who, f"study-v1/{job.event}/{op}", version)
@@ -147,28 +169,85 @@ class Study(PostgresResearch):
     def session_pair(
         self, job: Job, workflow: UUID, task: UUID, attempt: Attempt, claimed: int
     ) -> int:
-        for index, arm in enumerate(("control", "candidate")):
-            ctx = self.cmd("program", job, "open/" + arm, claimed + index)
-            with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
-                closed = db.execute(
-                    """SELECT 1 FROM sample_session b JOIN confirmation_sample a
-                    ON (a.project_id,a.id)=(b.project_id,b.sample_id)
-                    JOIN sample_terminal z ON (z.project_id,z.session_id)=(b.project_id,b.session_id)
-                    WHERE b.project_id=%s AND b.run_id=%s AND a.arm=%s AND z.completed""",
-                    (ctx.project, attempt.run, arm),
+        data = None
+        ctx = self.cmd("approve", job, "read-freeze")
+        with self._authorized(ctx, Scope.POLICY) as (db, _, _):
+            (sid,) = _one(
+                db.execute(
+                    """SELECT (i.package->>'snapshot')::uuid FROM decision_task d
+                JOIN research_intent i ON (i.project_id,i.id)=(d.project_id,d.intent_id)
+                WHERE d.project_id=%s AND d.task_id=%s""",
+                    (ctx.project, task),
+                )
+            )
+            arc, pkg = _snapshot(db, ctx.project, sid)
+            if (pkg["protocol"] == visibility.PROTOCOL) != self.failure_visibility:
+                raise Rejected("study_protocol_mismatch")
+            if self.failure_visibility:
+                visibility.VisibilityMethod(ctx.project, sid).validate(arc, pkg)
+                data = arc["dataset"]
+            if (
+                data
+                and db.execute(
+                    """SELECT FROM sample_session s JOIN confirmation_sample a
+                ON (a.project_id,a.id)=(s.project_id,s.sample_id) JOIN confirmation_batch b
+                ON (b.project_id,b.id)=(a.project_id,a.batch_id)
+                WHERE s.project_id=%s AND b.snapshot_id=%s AND s.run_id<>%s""",
+                    (ctx.project, sid, attempt.run),
                 ).fetchone()
-            if closed:
+            ):
+                raise Rejected("visibility_repeat_exposure")
+            completed = set(
+                db.execute(
+                    """SELECT a.ordinal,a.arm FROM sample_session b JOIN confirmation_sample a
+                ON (a.project_id,a.id)=(b.project_id,b.sample_id)
+                JOIN sample_terminal z ON (z.project_id,z.session_id)=(b.project_id,b.session_id)
+                WHERE b.project_id=%s AND b.run_id=%s AND z.completed""",
+                    (ctx.project, attempt.run),
+                ).fetchall()
+            )
+        size = visibility.TARGET if data else 1
+        for index in range(size * 2):
+            ordinal = index // 2
+            arm = ("control", "candidate")[index % 2]
+            label = f"{ordinal}/{arm}" if data else arm
+            if (ordinal, arm) in completed:
                 continue
-            s = self.sessions.create_session(ctx, workflow, task, attempt, "counter@1")
+            ctx = self.cmd("program", job, "open/" + label, claimed + int(index > 0))
+            s = self.sessions.create_session(
+                ctx,
+                workflow,
+                task,
+                attempt,
+                "counter@1",
+                max_seconds=data["budget"]["seconds"] if data else None,
+            )
             assigned = self.sessions.assigned_arm(ctx, s.session_id, s.token)
             if assigned != arm:
                 raise Rejected("sample_arm_mismatch")
+            reason = "complete"
+            delta = 1 if assigned == "candidate" else -1
+            if data:
+                with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
+                    binding = db.execute(
+                        """SELECT b.snapshot_id,a.ordinal FROM sample_session s
+                        JOIN confirmation_sample a ON (a.project_id,a.id)=(s.project_id,s.sample_id)
+                        JOIN confirmation_batch b ON (b.project_id,b.id)=(a.project_id,a.batch_id)
+                        WHERE s.project_id=%s AND s.session_id=%s AND s.run_id=%s""",
+                        (ctx.project, s.session_id, attempt.run),
+                    ).fetchone()
+                if binding != (sid, ordinal):
+                    raise Rejected("visibility_assignment_mismatch")
+                view = visibility.stimulus(data, ordinal, arm)
+                choice = visibility.scripted_choice(view, data["script"][arm][ordinal % 4])
+                delta = visibility.METHOD[choice]
+                reason = visibility.terminal(data, ordinal, arm, choice)
             receipt = self.sessions.step(
-                self.cmd("program", job, "action/" + arm),
+                self.cmd("program", job, "action/" + label),
                 s.session_id,
                 s.token,
                 1,
-                {"delta": 1 if assigned == "candidate" else -1},
+                {"delta": delta},
             )
             with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
                 reconciled = db.execute(
@@ -180,10 +259,10 @@ class Study(PostgresResearch):
                 ).fetchone()
             if reconciled:
                 self.sessions.resume_after_reconcile(
-                    self.cmd("scanner", job, "resume/" + arm), reconciled[0]
+                    self.cmd("scanner", job, "resume/" + label), reconciled[0]
                 )
-            self.sessions.close(self.cmd("program", job, "close/" + arm), s.session_id, "complete")
-        return 2
+            self.sessions.close(self.cmd("program", job, "close/" + label), s.session_id, reason)
+        return size * 2
 
     def execute(self, job: Job) -> str:
         ctx = replace(self.c.context("program"), grant=self.program_grant)
@@ -223,17 +302,40 @@ class Study(PostgresResearch):
                 self.c.ref("study/source"),
             ):
                 raise Rejected("unexpected_manifest")
-            data = StudyInput.model_validate_json(issued.items[0].content)
-            comparable = data.comparable
-            if name == "observe":
-                count = data.current_score - data.previous_score
-            elif name == "rescore":
-                count = data.current - data.previous
+            if self.failure_visibility:
+                if name != "observe" or json.loads(issued.items[0].content) != visibility.source():
+                    raise Rejected("visibility_source_mismatch")
+                count = visibility.source()["screened"]
             else:
-                raise Rejected("unsupported_study_method")
+                count, comparable = self.measure(issued.items[0].content, name)
         else:
             count = self.session_pair(job, workflow, task, attempt, claimed)
             live = replace(live, expected_version=claimed + 1)
+        return self.submit(job, workflow, task, attempt, live, name, count, comparable)
+
+    @staticmethod
+    def measure(raw: str, name: str) -> tuple[int, bool]:
+        data = StudyInput.model_validate_json(raw)
+        comparable = data.comparable
+        if name == "observe":
+            count = data.current_score - data.previous_score
+        elif name == "rescore":
+            count = data.current - data.previous
+        else:
+            raise Rejected("unsupported_study_method")
+        return count, comparable
+
+    def submit(
+        self,
+        job: Job,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        live: CommandContext,
+        name: str,
+        count: int,
+        comparable: bool,
+    ) -> str:
         output = json.dumps({"count": count}).encode()
         assignment = self.execution.executor_assignment(live, workflow, task, attempt)
         ticket = self.execution.init_upload(
@@ -302,15 +404,22 @@ class Study(PostgresResearch):
                         (ctx.project, run),
                     )
                 )[0]
-            expected = {
-                "observe": data["current_score"] - data["previous_score"],
-                "rescore": data["current"] - data["previous"],
-                "confirm": completed,
-            }[name]
+            expected = (
+                (data["screened"] if name == "observe" else completed)
+                if self.failure_visibility
+                else {
+                    "observe": data["current_score"] - data["previous_score"],
+                    "rescore": data["current"] - data["previous"],
+                    "confirm": completed,
+                }[name]
+            )
             passed = (
                 parents == [(self.c.ref("study/source"),)]
                 and json.loads(raw) == {"count": expected}
-                and (name != "confirm" or completed == 2)
+                and (
+                    name != "confirm"
+                    or completed == (2 * visibility.TARGET if self.failure_visibility else 2)
+                )
             )
         self.claims.complete_validation(
             self.cmd("validator", job, "validate", job.version + 1),
@@ -366,13 +475,45 @@ class Study(PostgresResearch):
         count = int(json.loads(raw)["count"])
         source = self.c.ref("study/source")
         sv, original = self.material("researcher", source)
-        data = StudyInput.model_validate_json(original)
         if name == "confirm":
             self.judge(job, UUID(snapshot))
-            return "judged"
-        body = self.proposer.propose(
-            ResearchContext(question, source, sv, job.entity, version, count, name, data.comparable)
-        )
+            return "analyzed" if self.failure_visibility else "judged"
+        if self.failure_visibility:
+            if (
+                name != "observe"
+                or json.loads(original) != visibility.source()
+                or question != visibility.QUESTION
+            ):
+                raise Rejected("visibility_source_mismatch")
+            body = Proposal(
+                question,
+                (source,),
+                (
+                    Explanation(
+                        "Failure memory helps", "Fewer repeat choices with a visible record"
+                    ),
+                    Explanation("No change", "Equal repeat rates"),
+                ),
+                "Paired repeat-rate difference",
+                (
+                    Step(
+                        "confirm",
+                        "confirm",
+                        "obs@1",
+                        visibility.BATCH_SECONDS,
+                        {"action": 128, "world_tick": 128},
+                        phase="formal",
+                    ),
+                ),
+                "Fixed scripted engineering comparison",
+            )
+        else:
+            data = StudyInput.model_validate_json(original)
+            body = self.proposer.propose(
+                ResearchContext(
+                    question, source, sv, job.entity, version, count, name, data.comparable
+                )
+            )
         # Only this immutable source and a single bounded next experiment were delegated.
         # The host owns the freeze and may never pass a proposer-supplied snapshot through.
         if (
@@ -453,6 +594,12 @@ class Study(PostgresResearch):
             truth_key=(STUDY_STATE / "study-score.key").read_bytes(),
         )
         analyst = self.cmd("analyze", job, "analyze")
+        if self.failure_visibility:
+            host = PostgresConfirmation(
+                self._conninfo, visibility.VisibilityMethod(analyst.project, snapshot)
+            )
+            host.analyze(analyst, batch)
+            return
         analysis = self.confirmation.analyze(analyst, batch)
         record = self.confirmation.analysis_record(analyst, analysis)["report"]
         if record["verdict"] != "insufficient":
@@ -479,6 +626,45 @@ class Study(PostgresResearch):
                 (),
                 visibility=Visibility.RESTRICTED,
             ),
+        )
+
+    def replay(self, analysis: UUID, snapshot: UUID) -> dict[str, Any]:
+        ctx = self.c.context("analyze", f"visibility/replay/{analysis}/{snapshot}")
+        host = PostgresConfirmation(
+            self._conninfo, visibility.VisibilityMethod(ctx.project, snapshot)
+        )
+        old = host.analysis_record(ctx, analysis)
+        if old["snapshot"] != snapshot or old["mode"] != "formal":
+            raise Rejected("visibility_snapshot_mismatch")
+        with self._authorized(ctx, Scope.READ) as (db, _, _):
+            arc, pkg = _snapshot(db, ctx.project, snapshot, active=False)
+            visibility.VisibilityMethod(ctx.project, snapshot).validate(arc, pkg)
+            ref = arc["source_version"]
+        version, raw = self.material("researcher", UUID(ref["id"]))
+        if version != ref["version"] or hashlib.sha256(raw.encode()).hexdigest() != ref["sha256"]:
+            raise Rejected("visibility_source_mismatch")
+        replica = host.analyze(ctx, old["batch"], prior=analysis)
+        new = host.analysis_record(ctx, replica)
+        original, recomputed = old["report"], new["report"]
+        stable = set(original) - {"new_units", "difference", "within_tolerance", "evp_receipt"}
+        if (
+            old["inputs"] != new["inputs"]
+            or new["snapshot"] != snapshot
+            or new["prior"] != analysis
+            or new["mode"] != "recompute"
+            or recomputed["new_units"] != 0
+            or any(original[k] != recomputed[k] for k in stable)
+        ):
+            raise Rejected("visibility_replay_mismatch")
+        return dict(
+            project=ctx.project,
+            snapshot=snapshot,
+            batch=old["batch"],
+            analysis=analysis,
+            replay=replica,
+            source=ref,
+            original_new_units=original["new_units"],
+            report=recomputed,
         )
 
     def metrics(self) -> dict[str, Any]:
@@ -586,11 +772,22 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "check", "status"), default="run", nargs="?")
-    command = parser.parse_args().command
+    parser.add_argument(
+        "command", choices=("run", "check", "status", "replay"), default="run", nargs="?"
+    )
+    parser.add_argument("--analysis", type=UUID)
+    parser.add_argument("--snapshot", type=UUID)
+    args = parser.parse_args()
+    command = args.command
     app = Study(Deployment.load(), SyntheticProposer())
+    if command == "replay":
+        if not args.analysis or not args.snapshot:
+            parser.error("replay requires --analysis and --snapshot")
+        app.check()
+        print(json.dumps(app.replay(args.analysis, args.snapshot), default=str))
+        return
     if command == "check":
-        app.deployment.check()
+        app.check()
         app.current_policy(app.c.context("researcher"))
         return
     if command == "status":
@@ -601,7 +798,7 @@ def main() -> None:
     while not stop.is_set():
         try:
             if not initialized:
-                app.deployment.check()
+                app.check()
                 initialized = True
             busy = app.tick()
         except (Rejected, psycopg.DatabaseError, ClientError, BotoCoreError) as exc:

@@ -74,7 +74,10 @@ class ResearchProtocol:
 class FrozenMethod:
     """DARE ConfirmationMethod adapter for a single project and optional exact snapshot."""
 
-    truth = staticmethod(paired_counter.truth)
+    record_receipt = False
+
+    def truth(self, key: bytes, project: UUID, source: UUID) -> int:
+        return paired_counter.truth(key, project, source)
 
     def __init__(self, project: UUID, snapshot: UUID | None = None) -> None:
         self.project = project
@@ -209,4 +212,5 @@ class FrozenMethod:
                 }
             ),
             evp_output=output,
+            **({"evp_receipt": receipt, "evp_snapshot": snap} if self.record_receipt else {}),
         )

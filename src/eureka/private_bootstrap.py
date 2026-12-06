@@ -48,6 +48,7 @@ from eureka.private_config import (
 )
 from eureka.private_study_setup import StudyInput
 from eureka.private_study_setup import install as install_study
+from eureka.research_sdk import visibility
 
 RULES = {
     "required_capabilities": ["observe"],
@@ -223,14 +224,23 @@ def source_version(config: PrivateConfig, name: str = "source", data: bytes = SO
         return version
 
 
-def manifest_digest(study: StudyInput | None, action_limit: int) -> str:
+def manifest_digest(
+    study: StudyInput | None, action_limit: int, *, failure_visibility: bool = False
+) -> str:
+    if failure_visibility:
+        return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
     if study is None:
         return _digest(["private-counter", 1, RULES, CAPS])
     return _digest(["private-paired-study", 1, study.model_dump(), action_limit, RULES])
 
 
 def install_project(
-    db: Connection, config: PrivateConfig, version: str, study: StudyInput | None, action_limit: int
+    db: Connection,
+    config: PrivateConfig,
+    version: str,
+    study: StudyInput | None,
+    action_limit: int,
+    failure_visibility: bool,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -253,11 +263,11 @@ def install_project(
         (config.ref("agent"), config.ref("owner")),
     )
     commands = BootstrapCommands(db)
-    study_scopes = (Scope.POLICY, Scope.JUDGMENT_APPEND) if study else ()
+    study_scopes = (Scope.POLICY, Scope.JUDGMENT_APPEND) if study or failure_visibility else ()
     commands.create_project(
         manager,
         Manifest(
-            manifest_digest(study, action_limit),
+            manifest_digest(study, action_limit, failure_visibility=failure_visibility),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
         ),
@@ -281,14 +291,20 @@ def install_project(
             Consent(ctx.grant, ctx.actor, 1, scopes, config.expires),
         )
     policy = commands.current_policy(manager)
-    install_counter(db, config, policy, version, primary_unit="action" if study else "actions")
+    install_counter(
+        db,
+        config,
+        policy,
+        version,
+        primary_unit="action" if study or failure_visibility else "actions",
+    )
     goal = Goal(
         config.ref("goal"),
         "Count observations in the synthetic counter input",
         config.ref("pack"),
         (Coverage(SUBJECT, WINDOW, config.created, config.ref("source"), SUBJECT),),
     )
-    if study is not None:
+    if study is not None or failure_visibility:
         goal = install_study(
             db, config, commands, policy, RULES, study, action_limit, source_version
         )
@@ -380,7 +396,13 @@ def install_counter(
         )
 
 
-def bootstrap(study: StudyInput | None = None, action_limit: int = 2) -> UUID:
+def bootstrap(
+    study: StudyInput | None = None, action_limit: int = 2, *, failure_visibility: bool = False
+) -> UUID:
+    if failure_visibility:
+        if study is not None or action_limit != 2:
+            raise Rejected("visibility_bootstrap_conflict")
+        action_limit = visibility.TARGET * 2
     pg = database(environ["POSTGRES_USER"], environ["POSTGRES_PASSWORD"])
     with psycopg.connect(pg) as db:
         db.execute("SELECT pg_advisory_xact_lock(208028)")
@@ -394,10 +416,12 @@ def bootstrap(study: StudyInput | None = None, action_limit: int = 2) -> UUID:
             raise Rejected("private_project_mismatch")
         vault(config, bool(existing))
         if existing:
-            if study is not None and db.execute(
+            if (study is not None or failure_visibility) and db.execute(
                 "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
                 (project,),
-            ).fetchone() != (manifest_digest(study, action_limit),):
+            ).fetchone() != (
+                manifest_digest(study, action_limit, failure_visibility=failure_visibility),
+            ):
                 raise Rejected("study_bootstrap_conflict")
             return project
         login(db, API_ROLE, config.api_password.get_secret_value())
@@ -430,18 +454,28 @@ def bootstrap(study: StudyInput | None = None, action_limit: int = 2) -> UUID:
                     sql.Literal(hashlib.sha256(value.get_secret_value().encode()).hexdigest()),
                 )
             )
-        return install_project(db, config, source_version(config), study, action_limit)
+        return install_project(
+            db, config, source_version(config), study, action_limit, failure_visibility
+        )
 
 
 def main() -> None:
     try:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument(
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--failure-visibility",
+            action="store_true",
+            help="install the frozen failure-record rehearsal",
+        )
+        mode.add_argument(
             "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
         args = parser.parse_args()
-        print(f"private_project={bootstrap(args.study, args.action_limit)}")
+        print(
+            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility)}"
+        )
     except psycopg.Error as exc:
         raise SystemExit(
             f"private_bootstrap_failed reason={type(exc).__name__} "

@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 from dataclasses import asdict, replace
+from datetime import timedelta
 from uuid import UUID, uuid4, uuid5
 
 from psycopg import Connection
@@ -121,10 +122,14 @@ class PostgresSessions(PostgresAuthority):
         checkpoint: UUID | None = None,
         *,
         current_task_version: bool = False,
+        max_seconds: int | None = None,
     ) -> SessionGrant:
-        request = _request(
-            ctx, "create_session", [workflow, task, asdict(attempt), world_ref, checkpoint]
-        )
+        binding: list[object] = [workflow, task, asdict(attempt), world_ref, checkpoint]
+        if max_seconds is not None:
+            if type(max_seconds) is not int or not 1 <= max_seconds <= 86400:
+                raise Rejected("invalid_session_duration")
+            binding.append(max_seconds)
+        request = _request(ctx, "create_session", binding)
         with self._authorized(ctx, Scope.READ, write_project=True) as (db, project, grant):
             _authorize(db, ctx, grant, Scope.SESSIONS_MANAGE)
             if original := _replay(db, ctx, request, grant):
@@ -212,7 +217,9 @@ class PostgresSessions(PostgresAuthority):
                     sid,
                     uuid4(),
                     attempt.run,
-                    live.expires,
+                    min(live.expires, _clock(db) + timedelta(seconds=max_seconds))
+                    if max_seconds is not None
+                    else live.expires,
                     *limits,
                     before,
                     position,
