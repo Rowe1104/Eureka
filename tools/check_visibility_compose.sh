@@ -47,8 +47,29 @@ done
 ids=$(pg "SELECT id,snapshot_id FROM confirmation_analysis WHERE mode='formal'")
 IFS='|' read -r analysis snapshot <<< "$ids"
 [[ -n $analysis && -n $snapshot ]]
+if [[ $scenario == complete ]]; then
+  [[ $(pg 'SELECT count(*) FROM knowledge_revision') == 0 ]]
+else
+  [[ $(pg "SELECT count(*) FROM knowledge_revision k
+    JOIN claim_receipt r ON (r.project_id,r.result_id,r.event_id)=(k.project_id,k.revision_id,k.event_id)
+    JOIN confirmation_analysis a ON a.project_id=k.project_id AND a.id='$analysis'
+    JOIN frozen_snapshot f ON (f.project_id,f.id)=(a.project_id,a.snapshot_id)
+    WHERE k.scope='private failure visibility / inconclusive' AND k.visibility='restricted'
+    AND k.judgment_id IS NULL AND k.source_refs=jsonb_build_array(
+      f.archive->'source_version'->>'id', a.id::text, f.id::text)
+    AND a.report->>'verdict'='insufficient'") == 1 ]]
+  pg "SELECT k.revision_id,r.command_id,r.event_id,f.id,f.digest,f.package->>'method',
+    f.package->>'method_sha256',f.archive->'source_version'
+    FROM knowledge_revision k JOIN claim_receipt r
+    ON (r.project_id,r.result_id,r.event_id)=(k.project_id,k.revision_id,k.event_id)
+    JOIN frozen_snapshot f ON f.project_id=k.project_id AND f.id='$snapshot'"
+fi
 if [[ $scenario == failed ]]; then
   [[ $(pg "SELECT count(*) FROM task WHERE formal AND state='FAILED'") == 1 ]]
+  [[ $(pg "SELECT count(*) FROM domain_event e JOIN task t
+        ON (t.project_id,t.id)=(e.project_id,e.aggregate_id)
+        WHERE e.event_type='Task.Failed' AND t.formal") == 1 ]]
+  [[ $(pg 'SELECT count(*) FROM evidence_judgment') == 0 ]]
   [[ $(pg "SELECT count(*) FROM confirmation_analysis WHERE report->>'batch_stop'='Task.Failed'
         AND report->>'verdict'='insufficient' AND jsonb_array_length(inputs)=128
         AND (report->>'received')::int BETWEEN 1 AND 127") == 1 ]]
@@ -83,7 +104,7 @@ fi
   WHERE n.id='$analysis' AND result.producer_run=(n.inputs->0->>'run')::uuid") == 1 ]]
 measure() { pg "SELECT jsonb_build_array((SELECT count(*) FROM confirmed_unit),(SELECT count(*) FROM experiment_action),
    (SELECT count(*) FROM run),(SELECT count(*) FROM budget_ledger),(SELECT sum(spent) FROM budget_account),
-   (SELECT count(*) FROM evidence_judgment))"; }
+   (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM knowledge_revision))"; }
 before=$(measure)
 cli=("${stack[@]}" run --rm -T --no-deps private-study python -m eureka.private_study replay --analysis "$analysis")
 if bad=$("${cli[@]}" --snapshot 00000000-0000-0000-0000-000000000000 2>&1); then exit 1; fi

@@ -31,7 +31,8 @@ sample() {
 snapshot() {
   pg "SELECT jsonb_build_array((SELECT count(*) FROM task),(SELECT count(*) FROM research_permit),
     (SELECT count(*) FROM research_proposal),(SELECT count(*) FROM run),(SELECT count(*) FROM confirmed_unit),
-    (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM budget_ledger),
+    (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM knowledge_revision),
+    (SELECT count(*) FROM budget_ledger),
     (SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM budget_account b))"
 }
 cleanup() {
@@ -44,7 +45,11 @@ cleanup() {
 }
 runtime_image=${1:-}
 web_image=${2:-}
-for scenario in normal null missing budget stop; do
+scenarios=(normal null missing budget stop)
+if [[ -n ${3:-} ]]; then
+  case "$3" in normal|null|missing|budget|stop) scenarios=("$3") ;; *) exit 2 ;; esac
+fi
+for scenario in "${scenarios[@]}"; do
   unset observation_end
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
@@ -279,6 +284,22 @@ assert m["formal_analyses"]==a and m["new_independent_units"]==(u if a else None
     [[ $(pg "SELECT count(*) FROM publication_release") == 0 ]]
     if [[ $scenario == normal ]]; then
       [[ $(pg "SELECT count(*) FROM publication_review") == 1 ]]
+      [[ $(pg "SELECT count(*) FROM knowledge_revision k JOIN claim_receipt r
+        ON (r.project_id,r.result_id,r.event_id)=(k.project_id,k.revision_id,k.event_id)
+        WHERE k.visibility='restricted' AND k.rev=1") == 2 ]]
+      before=$(snapshot)
+      revision=$(pg "SELECT revision_id FROM knowledge_revision WHERE scope='private paired counter / counterexample'")
+      reuse=("${stack[@]}" exec -T private-study python -m eureka.private_study reuse --knowledge "$revision")
+      result=$("${reuse[@]}")
+      [[ $("${reuse[@]}") == "$result" && $(snapshot) == "$before" ]]
+      echo "M6 reused $result"
+      "${stack[@]}" exec -T api python - "$revision" < tools/check_failure_knowledge.py
+      if denied=$("${reuse[@]}" 2>&1); then exit 1; fi
+      grep -F 'knowledge_unavailable' <<< "$denied"
+      [[ $(snapshot) == "$before" ]]
+      pg "SELECT k.revision_id,k.scope,r.command_id,r.event_id FROM knowledge_revision k
+        JOIN claim_receipt r ON (r.project_id,r.result_id,r.event_id)=(k.project_id,k.revision_id,k.event_id)
+        ORDER BY k.scope"
     fi
   fi
   trap - EXIT

@@ -21,6 +21,7 @@ from eureka.dare.domain.claims import (
     ConflictSpec,
     JudgmentDisposition,
     JudgmentSpec,
+    KnowledgeSpec,
     Visibility,
 )
 from eureka.dare.domain.execution import Attempt
@@ -44,6 +45,9 @@ from eureka.synthetic_proposer import (
 )
 
 logger = logging.getLogger(__name__)
+COUNTEREXAMPLE_SCOPE = "private paired counter / counterexample"
+INCONCLUSIVE_SCOPE = "private paired counter / inconclusive"
+VISIBILITY_INCONCLUSIVE_SCOPE = "private failure visibility / inconclusive"
 
 
 def failure_reason(exc: Exception) -> str:
@@ -622,18 +626,101 @@ class Study(PostgresResearch):
 
     def counterexample(self, job: Job, corrected: int, shared: int) -> None:
         if abs(shared - corrected) > 1:
-            self.claims.record_conflict(
+            sources = (self.c.ref("study/source"), job.entity)
+            spec = ConflictSpec(
+                self.response_lead(),
+                1,
+                sources,
+                "Shared scorer contributed to the measured difference",
+                "Repeat under a frozen independent scorer",
+                f"Shared difference {shared}, independent difference {corrected}",
+                visibility=Visibility.RESTRICTED,
+            )
+            conflict, event = self.claims.record_conflict(
                 self.cmd("researcher", job, "conflict"),
-                ConflictSpec(
-                    self.response_lead(),
-                    1,
-                    (self.c.ref("study/source"), job.entity),
-                    "Shared scorer contributed to the measured difference",
-                    "Repeat under a frozen independent scorer",
-                    f"Shared difference {shared}, independent difference {corrected}",
+                spec,
+            )
+            ctx = self.c.context("researcher", f"knowledge/counterexample/{conflict}")
+            self.claims.record_knowledge(
+                replace(ctx, causation_id=event),
+                KnowledgeSpec(
+                    spec.lead_id,
+                    spec.reason,
+                    COUNTEREXAMPLE_SCOPE,
+                    (*sources, conflict),
                     visibility=Visibility.RESTRICTED,
                 ),
             )
+
+    def reuse_counterexample(self, revision: UUID) -> dict[str, Any]:
+        """Recheck an active counterexample against its original input and measured result."""
+        ctx = self.c.context("researcher")
+        items = self.claims.query_knowledge(ctx, candidate_ids=(revision,))
+        if not items:
+            raise Rejected("knowledge_unavailable")
+        item = items[0]
+        if item.scope != COUNTEREXAMPLE_SCOPE:
+            raise Rejected("knowledge_reuse_outside_scope")
+        with self._authorized(ctx, Scope.RESEARCH_READ) as (db, _, _):
+            row = db.execute(
+                """SELECT c.id,a.id,i.package FROM claim_conflict c
+                JOIN source_edge e ON (e.project_id,e.input_id)=(c.project_id,%s)
+                JOIN artifact_version a ON (a.project_id,a.id)=(e.project_id,e.output_id)
+                JOIN run r ON (r.project_id,r.id)=(a.project_id,a.producer_run)
+                JOIN decision_task t ON (t.project_id,t.task_id)=(r.project_id,r.task_id)
+                JOIN research_intent i ON (i.project_id,i.id)=(t.project_id,t.intent_id)
+                JOIN task_validation v ON (v.project_id,v.run_id)=(r.project_id,r.id) AND v.passed
+                JOIN approved_method m ON (m.project_id,m.id)=(i.project_id,(i.package->>'method')::uuid)
+                WHERE c.project_id=%s AND c.lead_id=%s AND c.id=ANY(%s) AND a.id=ANY(%s)
+                  AND c.source_refs @> jsonb_build_array(%s::uuid::text,a.id::text)
+                  AND i.goal_id=%s AND i.package->>'task_type'='rescore'
+                  AND m.spec_sha256=i.package->>'method_sha256'""",
+                (
+                    self.c.ref("study/source"),
+                    ctx.project,
+                    item.claim_ref,
+                    list(item.source_refs),
+                    list(item.source_refs),
+                    self.c.ref("study/source"),
+                    self.c.ref("goal"),
+                ),
+            ).fetchone()
+        if row is None:
+            raise Rejected("knowledge_source_mismatch")
+        conflict, artifact, package = row
+        (source,) = package["source_versions"]
+        original = self.c.ref("study/source")
+        if set(item.source_refs) != {original, artifact, conflict}:
+            raise Rejected("knowledge_source_mismatch")
+        input_record = self.claims.get_record(ctx, original)
+        actual_record = self.claims.get_record(ctx, artifact)
+        version, raw = self.material("researcher", original)
+        result_version, result = self.material("researcher", artifact)
+        data = StudyInput.model_validate_json(raw)
+        corrected, comparable = self.measure(raw, "rescore")
+        shared = data.current_score - data.previous_score
+        if (
+            source["id"] != str(original)
+            or source["version"] != version
+            or source["sha256"] != input_record.sha256
+            or not comparable
+            or json.loads(result) != {"count": corrected}
+            or abs(shared - corrected) <= 1
+            or item.summary != f"Shared difference {shared}, independent difference {corrected}"
+        ):
+            raise Rejected("knowledge_source_mismatch")
+        if not self.claims.query_knowledge(ctx, candidate_ids=(revision,)):
+            raise Rejected("knowledge_unavailable")
+        return dict(
+            project=ctx.project,
+            knowledge_revision=revision,
+            conflict=conflict,
+            source=source,
+            result=dict(id=artifact, version=result_version, sha256=actual_record.sha256),
+            method=package["method"],
+            method_sha256=package["method_sha256"],
+            new_independent_units=0,
+        )
 
     def judge(self, job: Job, snapshot: UUID, *, stop_reason: str | None = None) -> None:
         ctx = self.c.context("researcher")
@@ -655,13 +742,39 @@ class Study(PostgresResearch):
                 self._conninfo,
                 visibility.VisibilityMethod(analyst.project, snapshot, stop_reason=stop_reason),
             )
-            host.analyze(analyst, batch)
+            analysis = host.analyze(analyst, batch)
+            if host.analysis_record(analyst, analysis)["report"]["verdict"] == "insufficient":
+                with self._authorized(ctx, Scope.RESEARCH_READ) as (db, _, _):
+                    (lead,) = _one(
+                        db.execute(
+                            """SELECT l.id FROM decision_task t JOIN research_intent i
+                        ON (i.project_id,i.id)=(t.project_id,t.intent_id)
+                        JOIN proposed_lead l ON (l.project_id,l.family_ref)=(i.project_id,i.proposal_id)
+                        WHERE t.project_id=%s AND t.task_id=%s AND i.goal_id=%s AND l.statement=%s""",
+                            (
+                                ctx.project,
+                                UUID(job.payload["task"]),
+                                self.c.ref("goal"),
+                                "Failure memory helps",
+                            ),
+                        )
+                    )
+                self.claims.record_knowledge(
+                    self.c.context("researcher", f"knowledge/inconclusive/{analysis}"),
+                    KnowledgeSpec(
+                        lead,
+                        "The frozen paired visibility analysis is inconclusive",
+                        VISIBILITY_INCONCLUSIVE_SCOPE,
+                        (self.c.ref("study/source"), analysis, snapshot),
+                        visibility=Visibility.RESTRICTED,
+                    ),
+                )
             return
         analysis = self.confirmation.analyze(analyst, batch)
         record = self.confirmation.analysis_record(analyst, analysis)["report"]
         if record["verdict"] != "insufficient":
             raise Rejected("unexpected_fixed_sample_verdict")
-        self.claims.append_judgment(
+        judgment = self.claims.append_judgment(
             self.cmd("researcher", job, "judgment"),
             JudgmentSpec(
                 self.response_lead(),
@@ -681,6 +794,17 @@ class Study(PostgresResearch):
                 "unit_rule_ref@1",
                 record["cost"]["action"]["settled"],
                 (),
+                visibility=Visibility.RESTRICTED,
+            ),
+        )
+        self.claims.record_knowledge(
+            self.cmd("researcher", job, "inconclusive-knowledge"),
+            KnowledgeSpec(
+                judgment.record.claim_ref,
+                judgment.record.reason,
+                INCONCLUSIVE_SCOPE,
+                (self.c.ref("study/source"), job.entity, analysis, snapshot),
+                judgment_id=judgment.judgment_ref,
                 visibility=Visibility.RESTRICTED,
             ),
         )
@@ -835,13 +959,20 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("run", "check", "status", "replay"), default="run", nargs="?"
+        "command", choices=("run", "check", "status", "replay", "reuse"), default="run", nargs="?"
     )
     parser.add_argument("--analysis", type=UUID)
     parser.add_argument("--snapshot", type=UUID)
+    parser.add_argument("--knowledge", type=UUID)
     args = parser.parse_args()
     command = args.command
     app = Study(Deployment.load(), SyntheticProposer())
+    if command == "reuse":
+        if not args.knowledge:
+            parser.error("reuse requires --knowledge")
+        app.check()
+        print(json.dumps(app.reuse_counterexample(args.knowledge), default=str))
+        return
     if command == "replay":
         if not args.analysis or not args.snapshot:
             parser.error("replay requires --analysis and --snapshot")
