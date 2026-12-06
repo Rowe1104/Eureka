@@ -51,7 +51,7 @@ def revoke_staff() -> None:
     c = deployment.config
     service = PostgresAuthority(deployment.connections.pg)
     fact = service.begin_denial(
-        c.context("manager", "studio revoke reader"), Denial.REVOKE, c.context("staff").grant
+        c.context("manager", "studio revoke reader", 1), Denial.REVOKE, c.context("staff").grant
     )
     service.confirm_denial(fact, deployment.ledger.append_and_verify(fact))
 
