@@ -4,19 +4,40 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
-test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "eureka-s0-test-$suffix")
-dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "eureka-s0-dev-$suffix")
+test_project="eureka-s0-test-$suffix"
+dev_project="eureka-s0-dev-$suffix"
+private_project="eureka-m1-$suffix"
+test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "$test_project")
+dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "$dev_project")
+private_pid=
 
 cleanup() {
-  status=$?
+  local status=$? private_status=0 dev_status=0 test_status=0
+  trap - EXIT
+  set +e
+  if [[ -n "$private_pid" ]]; then
+    wait "$private_pid"
+    private_status=$?
+  fi
   if (( status != 0 )); then
     "${test_stack[@]}" ps --all
     "${dev_stack[@]}" ps --all
   fi
   "${dev_stack[@]}" down --timeout 10
+  dev_status=$?
   "${test_stack[@]}" down --timeout 10
+  test_status=$?
+  for result in "$status" "$private_status" "$dev_status" "$test_status"; do
+    if (( result != 0 )); then
+      exit "$result"
+    fi
+  done
 }
 trap cleanup EXIT
+
+docker version --format 'Docker {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})'
+docker compose version
+echo "Available CPUs: $(getconf _NPROCESSORS_ONLN)"
 
 echo "Validate the Compose files and ensure required configuration fails closed"
 "${test_stack[@]}" config --quiet
@@ -30,11 +51,28 @@ if S3_SECRET_KEY= "${test_stack[@]}" config --quiet 2>/dev/null; then
   exit 1
 fi
 
-bash tools/check_private_compose.sh
+echo "Build one runtime, Web and verification image for this checkout"
+build_started=$SECONDS
+# All Python runtime services share migrate's image. Build that target only once.
+"${test_stack[@]}" build migrate web verify
+for project in "$dev_project" "$private_project"; do
+  docker image tag "$test_project-python:dev" "$project-python:dev"
+  docker image tag "$test_project-web:dev" "$project-web:dev"
+done
+docker image tag "$test_project-verify:latest" "$dev_project-verify:latest"
+echo "Acceptance images ready in $((SECONDS - build_started))s"
+
+# Derive the child project name from the same suffix outside Actions too.
+# The private flow and the legacy flow share image layers only.
+(
+  private_started=$SECONDS
+  bash tools/check_private_compose.sh --prebuilt "$private_project" &&
+    echo "Private acceptance completed in $((SECONDS - private_started))s"
+) 2>&1 | sed -u 's/^/[M1] /' &
+private_pid=$!
 
 echo "Start the isolated test stack and verify its services"
-"${test_stack[@]}" up --build --detach --wait --wait-timeout 120
-"${test_stack[@]}" build verify
+"${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 for service in api web postgres objects; do
   container=$("${test_stack[@]}" ps --quiet "$service")
   [[ -n "$container" ]]
@@ -48,7 +86,7 @@ done
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=write verify
 
 echo "Verify a separate development stack cannot see the test markers"
-API_PORT=0 WEB_PORT=0 "${dev_stack[@]}" up --build --detach --wait --wait-timeout 120
+API_PORT=0 WEB_PORT=0 "${dev_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 api_address=$("${dev_stack[@]}" port api 8000)
 web_address=$("${dev_stack[@]}" port web 3000)
 [[ "$api_address" == 127.0.0.1:* ]]
@@ -71,5 +109,5 @@ docker logs "$worker" 2>&1 | grep -F worker_started
 docker logs "$worker" 2>&1 | grep -F worker_stopped
 [[ "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" == 0 ]]
 "${test_stack[@]}" down --timeout 10
-"${test_stack[@]}" up --detach --wait --wait-timeout 120
+"${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=persisted verify
