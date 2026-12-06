@@ -4,7 +4,7 @@
 
 Eureka 用确定性科研控制内核 DARE、统一执行器及 ARP 接入协议、可替换 EVP 科学验证协议组织持续探索。项目不以训练大型模型为目标，不把能力评分当作 AGI 证明。研究假设、方法、实验、证据与反例可追溯、可复验、可演进。
 
-**当前进入 S1。** API、Worker 和 Web 沿用 S0 启动入口。DEV-004 提供封闭的 PostgreSQL 项目治理事务与拒绝屏障，实库验收入口见[开发环境](docs/development.md#dev-004-项目事务)。
+**当前进入 DEV-028 首版运行集成阶段（核查基线 main@024a082b）。** DARE、合成科研闭环、ARP 通用接入、Essence 私有 Web、治理及安全恢复主要切片已经合入；默认 API 仍只有存活入口，私有业务宿主及科研持续运行尚需正常装配。真实独立参与者与 C2、L3/G0-D 尚待验收。下一阶段以 [26 运行集成设计](docs/开发基线/26-系统运行集成与持续科研设计.md) 和 [27 后续开发计划](docs/开发基线/27-后续开发任务与集成验收计划.md) 为依据；现有 DEV、核心契约、权限及发布边界不变。
 
 ## 本地开发
 
@@ -26,7 +26,7 @@ uv run --locked python -m uvicorn eureka.api:app --host 127.0.0.1 --port 8000
 uv run --locked python -m eureka.worker
 ```
 
-在不同终端启动 API 和 Worker。访问 `http://127.0.0.1:8000/healthz` 检查 API 进程。Worker 启动后等待停止信号。按 Ctrl+C 停止服务。
+在不同终端启动 API 和 Worker。访问 `http://127.0.0.1:8000/healthz` 检查 API 进程。Worker 需要现有数据库与专用事件服务身份；完整本地开发栈、迁移及 Recovery 启动请按 [开发环境](docs/development.md)。当前 API 进程健康不等于业务就绪。按 Ctrl+C 停止服务。
 
 ```text
 cd apps/web
@@ -34,7 +34,7 @@ npm ci
 npm run dev
 ```
 
-Web 在 `http://127.0.0.1:3000/` 显示开发入口。用 `npm run build` 构建，随后运行 `npm test` 验证开发模式和构建产物都能启动、显示首页并返回 404。
+Web 在 `http://127.0.0.1:3000/` 显示 Essence 公共外观；私有 Studio 须连接已配置的项目宿主。公共科研数据尚未接入。用 `npm run build` 构建，随后运行 `npm test` 验证入口；现有隔离业务复验参见 [DEV-025 Essence](docs/验收/DEV-025-Essence工作台.md) 与 [DEV-022 ARP](docs/验收/DEV-022-通用Agent离线接入.md)。正常持久化运行入口由 DEV-028 M1 实现，不把测试夹具当作正式启动方式。
 
 Python 检查从仓库根目录运行 `uv run --locked ruff format --check .`、`uv run --locked ruff check .`、`uv run --locked --group integration mypy` 和 `uv run --locked pytest`。Web 另有 `npm run format:check`、`npm run lint`、`npm run typecheck`。
 
@@ -73,3 +73,10 @@ DEV-000 原始报告已复核；核对当前 SHA 正式 CI 和 22 的裁定后�
 - [22 最终设计审查与开发交接](docs/开发基线/22-最终设计审查与开发交接.md)
 
 D-07：首版正式契约统一为 1.0（OpenAPI 1.0.0），旧设计草案仅留 Git，不开发兼容层。真实科研版本仍可追溯。以当前基线的正式静态 CI 及 22 的准入裁定为准，不重复全量 DEV-000；核心约束严格，非核心实现按 16 灵活调整。
+
+## 下一阶段开发
+
+- [26 系统运行集成与持续科研设计](docs/开发基线/26-系统运行集成与持续科研设计.md)：正常启动、持久项目、四科研循环、私有 Web 与开放边界。
+- [27 后续开发任务与集成验收计划](docs/开发基线/27-后续开发任务与集成验收计划.md)：M1～M6、任务依赖、真实验收及 Codex 下一步输入。
+
+优先 DEV-028/M1 与相关 M2/M3-min，真实参与者按 C1/C2 单独授权并在 DEV-028 核收。M5/M6 后续按正式 DEV 和实际授权开展。合并代码、CI 通过、运行验收与发布审批分别记录。
