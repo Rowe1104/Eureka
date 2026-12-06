@@ -14,6 +14,7 @@ from eureka.dare.arp import Call
 from eureka.dare.arp_access import Fields, digest
 from eureka.dare.arp_tasks import page
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.method_views import catalog
 from eureka.dare.postgres import _authorize, _clock, _grants, _retry_contention
 from eureka.dare.research_views import ResearchView, operations, research_rows
 
@@ -51,6 +52,7 @@ class ResearchReads(OfflineEvidence):
                 landing=landing,
                 can_read_research=Scope.RESEARCH_READ in scopes,
                 can_read_goals=role == "staff" and Scope.RESEARCH_READ in scopes,
+                can_read_methods=role == "staff" and Scope.RESEARCH_READ in scopes,
                 can_read_tasks=role == "agent" and "tasks:read" in scopes,
                 can_read_operations=role == "staff" and Scope.OPERATIONS_READ in scopes,
                 can_review=role == "staff" and Scope.PUBLICATION_REVIEW in scopes,
@@ -64,6 +66,19 @@ class ResearchReads(OfflineEvidence):
             raise Rejected("bad_request")
         return self._read(
             Call(view, str(project), "", bearer, "", {}, {"limit": limit, "cursor": cursor})
+        )
+
+    def methods(self, bearer: str, cursor: str, kind: str = "", ref: str = "") -> Fields:
+        return self._read(
+            Call(
+                "methods",
+                str(self.project),
+                "",
+                bearer,
+                "",
+                {"kind": kind, "ref": ref},
+                {"limit": 20, "cursor": cursor},
+            )
         )
 
     def dispatch(self, call: Call) -> Fields:
@@ -83,7 +98,7 @@ class ResearchReads(OfflineEvidence):
                 raise Rejected("scope_denied")
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, scope)
-            if call.op in ("goals", "decisions") and role != "staff":
+            if call.op in ("goals", "decisions", "methods") and role != "staff":
                 raise Rejected("scope_denied")
             if call.op == "decisions":
                 if Scope.OPERATIONS_READ not in scopes:
@@ -126,24 +141,32 @@ class ResearchReads(OfflineEvidence):
                         raise Rejected("unavailable")
                     result["oldest_ready_seconds"] = 0
             else:
-                rows = research_rows(
-                    db,
-                    ctx.project,
-                    cast(ResearchView, call.op),
-                    ["public", "restricted"] if role == "staff" else ["public"],
-                    list(allowed) if allowed is not None else None,
+                ref = call.body.get("ref", "") if call.op == "methods" else ""
+                rows = (
+                    catalog(db, ctx, call.body["kind"], ref)
+                    if call.op == "methods"
+                    else research_rows(
+                        db,
+                        ctx.project,
+                        cast(ResearchView, call.op),
+                        ["public", "restricted"] if role == "staff" else ["public"],
+                        list(allowed) if allowed is not None else None,
+                    )
                 )
                 items = [
                     {k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()}
                     for row in rows
                 ]
-                result = page(items, call.query, partition, self._key)
+                if ref and not items:
+                    raise Rejected("not_found")
+                result = items[0] if ref else page(items, call.query, partition, self._key)
                 result.update(
                     project_id=str(ctx.project),
                     as_of=as_of.isoformat(),
                     snapshot_ref=self._mac(partition, json.dumps(items, sort_keys=True)),
-                    total=len(items),
                 )
+                if not ref:
+                    result["total"] = len(items)
             if expires <= _clock(db):
                 raise Rejected("revoked")
             return result

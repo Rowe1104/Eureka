@@ -62,3 +62,28 @@ await_fact "SELECT count(*)=3 FROM event_followup WHERE consumer='Research'
     AND terminal_reason IN ('study:missing_method','study:method_result_ready')"
 [[ $(check evidence) == "$before" ]]
 echo "M6-05 PASS projection replay and same-volume restart $before"
+
+# Reuse the existing persisted pilot, S3 evidence and isolated volumes for M3-06.
+if [[ -n ${2:-} ]]; then
+  docker image tag "$2" "$project-web:dev"
+else
+  "${stack[@]}" build web
+fi
+strategy=$("${stack[@]}" exec -T private-study python - prepare < tools/check_method_studio.py)
+WEB_PORT=0 "${stack[@]}" up -d --wait --no-build --no-deps private-workspace web
+export EUREKA_WEB_ORIGIN="http://$("${stack[@]}" port web 3000)" PYTHONPATH=src
+studio_check() {
+  "${stack[@]}" exec -T private-workspace python -m eureka.private_runtime browser-code |
+    python3 tools/check_method_studio.py "$1" "$before" "$strategy"
+}
+studio_check verify
+if [[ ${3:-} == --browser ]]; then
+  echo "Studio at $EUREKA_WEB_ORIGIN/studio/methods (Compose project $project). Press Enter to revoke the reader."
+  read -r
+fi
+"${stack[@]}" exec -T private-study python - revoke < tools/check_method_studio.py
+studio_check verify-revoked
+if [[ ${3:-} == --browser ]]; then
+  echo "Reader revoked. Press Enter after verifying the browser clears the session."
+  read -r
+fi

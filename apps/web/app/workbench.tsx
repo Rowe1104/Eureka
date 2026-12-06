@@ -24,6 +24,7 @@ const titles: Record<Screen, string> = {
   diagnostics: "Tasks & permits",
   budget: "Budget accounts",
   governance: "Publication governance",
+  methods: "Protocols, methods & strategies",
 };
 const groups = [
   {
@@ -35,7 +36,7 @@ const groups = [
     name: ["Operations", "运行"],
     views: ["operations", "diagnostics", "budget"],
   },
-  { name: ["Governance", "治理"], views: ["governance"] },
+  { name: ["Governance", "治理"], views: ["governance", "methods"] },
 ] as const;
 const first: Position = { cursor: "", record: null };
 type Session = {
@@ -56,6 +57,7 @@ function sessionViews(entry: Row): Set<Screen> {
     for (const view of ["timeline", "evidence", "coverage"] as const)
       views.add(view);
   if (entry.can_read_goals === true) views.add("goals");
+  if (entry.can_read_methods === true) views.add("methods");
   if (entry.can_read_tasks === true) views.add("tasks");
   if (entry.can_read_operations === true) {
     for (const view of ["operations", "diagnostics", "budget"] as const)
@@ -241,7 +243,11 @@ function Studio({
     </section>
   );
 }
-export default function Workbench() {
+export default function Workbench({
+  preferredView,
+}: {
+  preferredView?: Screen;
+}) {
   const { t } = useEssence(),
     [session, setSession] = useState<Session | null>(null),
     [error, setError] = useState<WorkspaceError | null>(null),
@@ -293,7 +299,10 @@ export default function Workbench() {
         access,
         name: r.identity,
         project: r.project_id,
-        landing: r.landing as Screen,
+        landing:
+          preferredView && views.has(preferredView)
+            ? preferredView
+            : (r.landing as Screen),
         review: r.can_review === true,
         publish: r.can_publish === true,
         views,

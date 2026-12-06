@@ -22,7 +22,7 @@ from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
 from eureka.web_workspace import BrowserIdentity, create_workspace
 
-from .authority_support import actor, next_command
+from .authority_support import actor, create, next_command
 from .test_arp import OfflineLedger, Participant
 from .test_arp import anyio_backend as anyio_backend
 from .test_arp import participant as participant
@@ -127,6 +127,8 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("unknown", "entry", 401)
     assert (await case.call("operator", "entry"))["identity"] == "operator"
     assert (await case.call("operator", "entry"))["can_read_goals"] is True
+    assert (await case.call("operator", "entry"))["can_read_methods"] is True
+    assert (await case.call("participant", "entry"))["can_read_methods"] is False
     assert (await case.call("operator", "entry"))["can_read_tasks"] is False
     assert (await case.call("participant", "entry"))["can_review"] is False
     assert (await case.call("operator", "entry"))["can_publish"] is False
@@ -140,6 +142,8 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("participant", "goals", 403)
     await case.call("participant", "decisions", 403)
     await case.call("scoped-operator", "decisions", 403)
+    await case.call("participant", "methods", 403)
+    await case.call("scoped-operator", "methods", 403)
     assert (await case.call("operator", "goals"))["items"]
     await case.call("operator", "decisions", 400, project_id=str(uuid4()))
     await case.call("participant", "budget", 403)
@@ -183,6 +187,31 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("operator", "entry", 403)
     await case.call("operator", "decisions", 403)
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
+    await case.call("operator", "methods", 403)
+
+
+@pytest.mark.anyio
+async def test_method_catalog_is_project_local(research_case: WebCase, database: str) -> None:
+    case = research_case
+    local_project = (await case.call("operator", "entry"))["project_id"]
+    other = create(database)
+    with psycopg.connect(database) as db:
+        local_strategy = db.execute(
+            "SELECT id FROM decision_policy WHERE project_id=%s", (local_project,)
+        ).fetchall()[0][0]
+        foreign_ref = uuid4()
+        db.execute(
+            """INSERT INTO confirmation_protocol
+            SELECT id,%s,policy_id,'{"protocol":"foreign@1"}'::jsonb,%s FROM project WHERE id=%s""",
+            (foreign_ref, "a" * 64, other.ctx.project),
+        )
+    await case.call("operator", "methods", 404, kind="confirmation_protocol", ref=str(foreign_ref))
+    await case.call("operator", "methods", 400, kind="strategy")
+    await case.call("operator", "methods", 400, ref=str(local_strategy))
+    await case.call("operator", "methods", 404, kind="configured_method", ref=str(local_strategy))
+    detail = await case.call("operator", "methods", kind="strategy", ref=str(local_strategy))
+    assert (detail["state"], detail["trials"], detail["history"]) == ("active", [], [])
+    assert str(foreign_ref) not in str(await case.call("operator", "methods"))
 
 
 @pytest.fixture
