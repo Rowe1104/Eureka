@@ -27,6 +27,12 @@ def race_claim(path: Path, api: str, objects: str, task: str, template: Data) ->
         def call(self, route: str, body: Data | None = None, *, lease: bool = False) -> Data:
             if route.endswith("/claim"):
                 ready.wait()
+                claimed = super().call(route, body, lease=lease)
+                self.state["acceptance_claim"] = {
+                    "run_id": claimed["binding"]["run_id"],
+                    "expires_at": claimed["expires_at"],
+                }
+                return claimed
             return super().call(route, body, lease=lease)
 
     def claim(directory: str) -> Data | None:
@@ -49,8 +55,14 @@ def race_claim(path: Path, api: str, objects: str, task: str, template: Data) ->
         winners = [state for state in pool.map(claim, (first, second)) if state is not None]
     assert len(winners) == 1
     save(path, winners[0])
+    claimed, receipt = winners[0]["acceptance_claim"], winners[0]["receipt"]
+    assert receipt["run_id"] == claimed["run_id"]
+    assert datetime.fromisoformat(receipt["committed_at"]) < datetime.fromisoformat(
+        claimed["expires_at"]
+    )
     print("M4 wire claim: two distinct intents, one winner, one HTTP 409")
-    return cast(Data, winners[0]["receipt"])
+    print("Counter committed in the original claim window")
+    return cast(Data, receipt)
 
 
 def request(

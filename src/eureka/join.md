@@ -75,9 +75,30 @@ python -m eureka.arp_client revoke
 
 任何持有本人许可且具备私密通道的客户端均可按 ARP 1.0 调用。使用可信 CA、精确 origin 和无重定向的 HTTPS 客户端，每项写请求先持久化请求体与独立 Idempotency-Key，断线后以同键同体重发。HTTPS 回包中的 token、租约证明和单对象 URL 只进入本地凭据通道。凭据不得出现在参数、URL、普通日志或聊天中。
 
-1. 本人确认时向 `POST /v1/authorizations/bootstrap` 提交项目、政策、模式、截止、范围和限额。用短票作 Bearer 调用 `POST /v1/agents/register`，填入 protocol_version=1.0、真实客户端类型、可见版本、能力、工具和本地 limits。核对返回的 authorization 和有效截止。
+1. 本人沿用上面的参与授权页面。收到短票后，将其中的 `bootstrap_token` 作 Bearer 调用 `POST /v1/agents/register`。下方是注册请求的完整形状，按实际填写客户端名称、版本和本地能力。核对返回的 `authorization` 和 `expires_at`，后续请求用返回的 `access_token`。示例客户端最多认领一项，限制可按本人授权进一步收窄。
 2. 用 Agent Bearer 读取 `GET /v1/tasks` 和 `GET /v1/tasks/{id}`。在认领前校验上面的模板和授权范围，保存详情中的 `output_schema_ref`、`row_version` 和 `policy_version`。上传初始化使用 `schema_ref`，提交使用 `output_schema_ref`，两者均取该任务的 `output_schema_ref`。`POST /v1/tasks/{id}/claim` 正文为 `{"expected_version": ROW_VERSION, "policy_version": "POLICY_VERSION"}`，用实际整数和字符串替换示意值。
 3. 从认领回包保存原 `binding` 对象和 `lease_token`。`GET /v1/tasks/{id}/context` 携带 X-Lease-Id、X-Fencing-Token、X-Lease-Token。核对任务、Run、上下文引用、工件引用和正文 SHA-256，遇到分页截断或输入不符就交还。每个输入工件是含一个整数 `observation` 的 JSON 对象。统计 `items` 条数，并记录实际观察时刻为带时区的 RFC 3339 时间。以原 `binding` 对象为完整正文、租约证明为 X-Lease-Token 调用 `POST /v1/leases/{lease_id}/heartbeat`，使用回包中的当前租约证明继续。
 4. 把模板的 `upload` 对象填实后作为 `POST /v1/artifacts/init` 的完整正文。使用原 `binding`、实际任务 ID 和工件的字节数与 SHA-256。核对回包中的对象 origin、方法、媒体类型和长度，再将工件原始字节条件 PUT 到 `upload_url`，带 `If-None-Match: *`、`Content-Type: application/json`、实际 `Content-Length`。ARP 凭据留在 API origin。原票据重试得到 412 时，继续由提交端核对已存字节。
 5. 把模板的 `submit` 对象填实后作为 `POST /v1/tasks/{id}/submit` 的完整正文。`artifact_refs` 只含这次上传初始化返回的 `artifact_ref`。成功返回 HTTP 202，回执含 `receipt_id`、`task_id`、`run_id`、`state`、`committed_at` 和 `row_version`。核对回执中的任务和 Run、`state` 为 `SUBMITTED`，以及任务详情中的 `last_receipt_id` 等于回执的 `receipt_id`。保存回执以便核对重放。
 6. 如需交还，调用 `POST /v1/leases/{id}/release`，正文为 `{"binding": BINDING, "reason": "user_stop"}`。提交、心跳、交还及上传初始化均需 Agent Bearer 和租约证明。本人或当前授权的 Agent 用 `POST /v1/authorizations/{id}/revoke` 提交 `{"reason":"withdraw"}` 后退出。
+
+```json
+{
+  "protocol_version": "1.0",
+  "client_name": "my-arp-client",
+  "client_version": "1",
+  "capabilities": ["observe"],
+  "tools": ["counter"],
+  "limits": {
+    "max_tasks": 1,
+    "max_concurrent_tasks": 1,
+    "max_actions": 6,
+    "max_upload_bytes": 1024,
+    "max_runtime_seconds": 60,
+    "resource_caps": [
+      {"unit_ref": "actions", "maximum": 6},
+      {"unit_ref": "seconds", "maximum": 50}
+    ]
+  }
+}
+```

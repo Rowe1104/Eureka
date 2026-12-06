@@ -3,7 +3,11 @@
 import hashlib
 import ipaddress
 import json
+import os
+import shlex
 import socket
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -127,6 +131,50 @@ def client_at(net: Network) -> httpx.Client:
     return httpx.Client(
         base_url=net.api, verify=ssl.create_default_context(cafile=str(net.cert)), trust_env=False
     )
+
+
+async def test_published_counter_command(network: Network, tmp_path: Path) -> None:
+    net = network
+    directory = tmp_path / "published-client"
+    directory.mkdir(mode=0o700)
+    with client_at(net) as owner:
+        guide = owner.get("/join.md")
+        assert guide.status_code == 200
+        arp_client.save(directory / "handoff.json", net.authorize(owner))
+    (directory / "counter.json").write_text(
+        guide.text.split("```json\n", 1)[1].split("\n```", 1)[0], encoding="utf-8"
+    )
+    env = {
+        **os.environ,
+        "ARP_ORIGIN": net.api,
+        "ARP_OBJECTS": net.objects,
+        "ARP_CA": str(net.cert),
+        "ARP_STATE": str(directory),
+    }
+
+    def command(action: str, task_id: str = "") -> Fields:
+        line = next(
+            line
+            for line in guide.text.splitlines()
+            if line.split()[0:4] == ["python", "-m", "eureka.arp_client", action]
+        )
+        _, *args = shlex.split(
+            line.replace("TASK_ID", task_id).replace("$ARP_STATE", str(directory))
+        )
+        result = subprocess.run(
+            [sys.executable, *args], env=env, capture_output=True, check=False, timeout=40
+        )
+        assert result.returncode == 0, result.stderr.decode()
+        response: Fields = json.loads(result.stdout)
+        return response
+
+    command("register")
+    net.decide()
+    (task,) = command("list")["items"]
+    receipt = command("run", task["task_id"])
+    assert receipt["state"] == "SUBMITTED"
+    assert receipt["task_id"] == task["task_id"]
+    command("revoke")
 
 
 @pytest.mark.parametrize("submit", [True, False], ids=["submit", "return"])
