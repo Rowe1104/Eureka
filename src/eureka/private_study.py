@@ -163,13 +163,25 @@ class Study(PostgresResearch):
             assigned = self.sessions.assigned_arm(ctx, s.session_id, s.token)
             if assigned != arm:
                 raise Rejected("sample_arm_mismatch")
-            self.sessions.step(
+            receipt = self.sessions.step(
                 self.cmd("program", job, "action/" + arm),
                 s.session_id,
                 s.token,
                 1,
                 {"delta": 1 if assigned == "candidate" else -1},
             )
+            with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
+                reconciled = db.execute(
+                    """SELECT a.id FROM experiment_session s JOIN experiment_action a
+                    ON (s.project_id,s.id,s.suspension)=(a.project_id,a.session_id,a.id)
+                    WHERE s.project_id=%s AND s.id=%s AND s.state='suspended'
+                    AND a.state='COMMITTED' AND a.receipt=%s""",
+                    (ctx.project, s.session_id, receipt.receipt_id),
+                ).fetchone()
+            if reconciled:
+                self.sessions.resume_after_reconcile(
+                    self.cmd("scanner", job, "resume/" + arm), reconciled[0]
+                )
             self.sessions.close(self.cmd("program", job, "close/" + arm), s.session_id, "complete")
         return 2
 

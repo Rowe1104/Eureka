@@ -56,6 +56,13 @@ for scenario in normal null missing budget stop; do
       exit 1
     fi
     pg "UPDATE executor_profile SET online=false"
+    # Lose the immediate settlement transaction after the control world's durable receipt.
+    # Recovery can still settle UNKNOWN and resume the original delegated session.
+    pg "CREATE FUNCTION study_receipt_fault() RETURNS trigger LANGUAGE plpgsql AS
+        'BEGIN RAISE EXCEPTION ''injected receipt acknowledgement loss''; END;';
+        CREATE TRIGGER study_receipt_fault BEFORE UPDATE ON experiment_action FOR EACH ROW
+        WHEN (OLD.delta=-1 AND OLD.state='INTENT' AND NEW.state='COMMITTED')
+        EXECUTE FUNCTION study_receipt_fault()"
     "${stack[@]}" up -d --wait --no-deps worker recovery private-study
     await_fact "SELECT EXISTS(SELECT FROM decision_round WHERE snapshot::text LIKE '%no_executor%')
       AND NOT EXISTS(SELECT FROM run) AND NOT EXISTS(SELECT FROM research_permit)"
@@ -90,6 +97,9 @@ for scenario in normal null missing budget stop; do
         AND (SELECT count(*) FROM evidence_judgment WHERE assessment='inconclusive' AND independent_units=1)=1
         AND NOT EXISTS(SELECT FROM evidence_judgment WHERE assessment='supports')
         AND EXISTS(SELECT FROM domain_event WHERE event_type='Conflict.Detected')
+        AND EXISTS(SELECT FROM domain_event r JOIN domain_event a ON a.project_id=r.project_id
+          AND a.aggregate_id::text=convert_from(r.payload_bytes,'UTF8')::jsonb->>'action'
+          WHERE r.event_type='Session.Resumed' AND a.event_type='Action.Reconciled')
         AND (SELECT count(*) FROM budget_account WHERE unit_ref IN ('action','world_tick') AND spent=2)=2
         AND NOT EXISTS(SELECT FROM budget_account WHERE held<>0 OR unknown_held<>0)
         AND (SELECT count(*) FROM action_dispatch d JOIN budget_ledger l USING(project_id,effect_id)
