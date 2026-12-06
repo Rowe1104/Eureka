@@ -29,6 +29,8 @@ from eureka.dare.postgres import (
 from eureka.dare.postgres_materials import _allow_input, current_manifest, live_attempt
 from eureka.dare.postgres_workflow import Head, _append_graph, _lock_head
 
+METHOD_LAB_ONLY = "method-lab-only@1"
+
 
 @dataclass(frozen=True)
 class Pack:
@@ -149,7 +151,9 @@ def _valid_caps(caps: object) -> bool:
     )
 
 
-def _binding(db: Connection, project: UUID, pack: Pack, step: Step) -> tuple[str, dict[str, Any]]:
+def _binding(
+    db: Connection, project: UUID, pack: Pack, step: Step, *, private: bool = False
+) -> tuple[str, dict[str, Any]]:
     row = db.execute(
         """SELECT t.id,t.output_schema,t.requirements,t.max_seconds,t.caps,
         m.id,m.spec_sha256 FROM research_template t LEFT JOIN approved_method m
@@ -183,6 +187,9 @@ def _binding(db: Connection, project: UUID, pack: Pack, step: Step) -> tuple[str
         or not all(isinstance(requirements.get(k), str) and requirements[k].strip() for k in refs)
     ):
         raise Rejected("invalid_template")
+    # A regular proposal can surface the missing method but cannot use the lab binding.
+    if not private and method is not None and requirements["verification"] == METHOD_LAB_ONLY:
+        return "missing_template", {}
     keep = sorted(set(step.keep_conditions) | set(requirements["keep_conditions"]))
     independent = sorted(
         set(step.independent_conditions) | set(requirements["independent_conditions"])
@@ -243,7 +250,7 @@ def _compile(
     for step in steps:
         deps = sorted({compiled[key] for key in step.depends_on})
         lookup = replace(step, task_type=private.template_type) if private else step
-        status, binding = _binding(db, ctx.project, pack, lookup)
+        status, binding = _binding(db, ctx.project, pack, lookup, private=private is not None)
         if private:
             if status != "compiled":
                 raise Rejected("method_lab_unavailable")

@@ -9,6 +9,7 @@ from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.postgres_budget import Entry, _post, settle_evidence
+from eureka.research_sdk.private_method import declaration
 
 
 def result_digest(output: dict[str, Any]) -> str:
@@ -85,9 +86,13 @@ def version_for_run(db: Connection, project: UUID, task: UUID) -> tuple[UUID, st
     if not pkg.get("method_stage") or not permitted(db, project, pkg):
         raise Rejected("method_not_active")
     row = db.execute(
-        "SELECT bundle FROM method_candidate WHERE project_id=%s AND id=%s",
+        "SELECT method_id,spec,bundle FROM method_candidate WHERE project_id=%s AND id=%s",
         (project, pkg["method"]),
     ).fetchone()
     if not row:
         raise Rejected("method_not_active")
-    return UUID(pkg["method"]), pkg["method_stage"], row[0]
+    method, spec, bundle = row
+    version = UUID(pkg["method"])
+    if spec != declaration(project, version, method, pkg["protocol"], bundle):
+        raise Rejected("method_plan_mismatch")
+    return version, pkg["method_stage"], bundle
