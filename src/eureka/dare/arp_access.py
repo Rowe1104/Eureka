@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -231,7 +231,14 @@ def bootstrap(db: Connection, member: Enrollment, ident: Identity, body: Fields)
     }
 
 
-def registration(db: Connection, member: Enrollment, ident: Identity, body: Fields) -> Fields:
+def registration(
+    db: Connection,
+    member: Enrollment,
+    ident: Identity,
+    body: Fields,
+    *,
+    executor_kind: Literal["simulated", "controlled_program"] = "simulated",
+) -> Fields:
     ctx, signed = ident.ctx, ident.consent
     effective = signed.copy()
     if ident.kind == "bootstrap":
@@ -272,10 +279,11 @@ def registration(db: Connection, member: Enrollment, ident: Identity, body: Fiel
             ),
         )
         db.execute(
-            """INSERT INTO executor_profile VALUES (%s,%s,1,'simulated',%s,true,%s,%s,%s,%s)""",
+            """INSERT INTO executor_profile VALUES (%s,%s,1,%s,%s,true,%s,%s,%s,%s)""",
             (
                 ctx.project,
                 ctx.grant,
+                executor_kind,
                 member.attestation,
                 verified,
                 authorized,

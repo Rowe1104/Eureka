@@ -11,7 +11,8 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from eureka import paired_counter as paired
-from eureka.dare.domain.authority import Consent, MaterialConsent, Scope
+from eureka.dare.arp_access import Enrollment, authenticate, bootstrap, digest, registration
+from eureka.dare.domain.authority import Consent, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_research import PostgresResearch
@@ -137,7 +138,6 @@ def install(
     for who, scopes in (
         ("researcher", (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN, Scope.JUDGMENT_APPEND)),
         ("validator", (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN)),
-        ("program", (Scope.READ, Scope.SESSIONS_MANAGE)),
         ("approve", (Scope.READ, Scope.POLICY)),
         ("generate", (Scope.READ,)),
         ("score", (Scope.READ,)),
@@ -148,34 +148,86 @@ def install(
             "INSERT INTO actor VALUES (%s,%s,'governance',false,false)",
             (ctx.actor, c.ref(who + "/team")),
         )
-        material = MaterialConsent(
-            MATERIAL_POLICY, DESTINATION, "public_inputs", ("structured_observation",), 8192
-        )
         commands.issue_grant(
             c.context("manager", "grant " + who),
             Consent(ctx.grant, ctx.actor, 1, scopes, c.expires),
-            materials=material if who == "program" else None,
         )
         if who in ("approve", "generate", "score", "analyze"):
             db.execute(
                 "INSERT INTO confirmation_role VALUES (%s,%s,%s,1,%s,%s,%s)",
                 (project, ctx.actor, ctx.grant, who, who + "-service", who + "@1"),
             )
-    # Provision the fixed local controlled program. Only DARE issues tasks, permits and runs.
-    program = c.context("program")
+    # Admit the program through the same signed membership, material consent and capability
+    # intersection used at registration. Its implementation kind is bound by this host.
+    owner = c.context("owner")
+    actor = c.ref("program")
+    capabilities = ["measure", "isolated_validation"]
     db.execute(
-        "UPDATE grant_record SET scopes=array_append(scopes,'tasks:work'),claim_limit=6 WHERE project_id=%s AND id=%s",
-        (project, program.grant),
+        "INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (actor, c.ref("program/team"))
     )
-    factors = {
+    db.execute(
+        "INSERT INTO agent VALUES (%s,%s,'paired-program','1','{}',%s,'offline')",
+        (actor, owner.actor, capabilities),
+    )
+    limits = dict(
+        max_tasks=6,
+        max_concurrent_tasks=1,
+        max_actions=2,
+        max_runtime_seconds=60,
+        max_upload_bytes=8192,
+        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in CAPS.items()],
+    )
+    conditions = {
         k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
     }
-    factors["input"] = "fixed"
-    db.execute(
-        """INSERT INTO executor_profile VALUES (%s,%s,1,'controlled_program',%s,true,
-        ARRAY['measure','isolated_validation'],ARRAY['measure','isolated_validation'],%s,60)""",
-        (project, program.grant, c.ref("program/attestation"), Jsonb(factors)),
+    conditions["input"] = "fixed"
+    token = c.owner_token.get_secret_value()
+    member = Enrollment(
+        owner,
+        digest(token),
+        actor,
+        policy,
+        limits,
+        ("counter",),
+        MATERIAL_POLICY,
+        DESTINATION,
+        c.ref("program/attestation"),
+        conditions,
+        ("observe", "rescore", "confirm"),
+        ("tasks:read", "tasks:work", "sessions:manage"),
     )
+    signed = dict(
+        project_id=str(project),
+        policy_version=str(policy),
+        mode="timed",
+        expires_at=c.expires.isoformat(),
+        scopes=list(member.allowed_scopes),
+        allowed_tools=["counter"],
+        limits=limits,
+        data_scope=dict(
+            policy_ref=MATERIAL_POLICY,
+            destination_ref=DESTINATION,
+            input_mode="public_inputs",
+            allowed_artifact_kinds=["structured_observation"],
+        ),
+    )
+    ticket = bootstrap(db, member, authenticate(db, member, token, c.ref("study/consent")), signed)
+    subject = authenticate(db, member, ticket["bootstrap_token"], c.ref("study/register"))
+    registration(
+        db,
+        member,
+        subject,
+        dict(
+            protocol_version="1.0",
+            client_name="private-paired-program",
+            client_version="1",
+            tools=["counter"],
+            capabilities=capabilities,
+            limits=limits,
+        ),
+        executor_kind="controlled_program",
+    )
+    write_private(STATE / "study-program.grant", str(subject.ctx.grant).encode())
     for unit, limit in (("action", action_limit), ("world_tick", 2), ("slot", 1)):
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(
@@ -185,22 +237,13 @@ def install(
                 project,
                 c.ref("study/budget/" + unit),
                 kind,
-                program.actor if unit == "slot" else project,
+                actor if unit == "slot" else project,
                 unit,
                 c.ref("study/window"),
                 c.expires if kind == "resource" else None,
                 limit,
             ),
         )
-        if kind == "resource":
-            db.execute(
-                "INSERT INTO executor_limit VALUES (%s,%s,1,%s,%s)",
-                (project, program.grant, unit, CAPS[unit]),
-            )
-    db.execute(
-        "UPDATE decision_policy SET primary_unit='action' WHERE project_id=%s AND id=%s",
-        (project, c.ref("selection")),
-    )
     for name in ("observe", "rescore", "confirm", "recover_configuration"):
         formal = name == "confirm"
         phase = "formal" if formal else "pilot"

@@ -247,7 +247,7 @@ def install_project(
         (config.ref("agent"), config.ref("owner")),
     )
     commands = BootstrapCommands(db)
-    study_scopes = (Scope.POLICY, Scope.JUDGMENT_APPEND, Scope.SESSIONS_MANAGE) if study else ()
+    study_scopes = (Scope.POLICY, Scope.JUDGMENT_APPEND) if study else ()
     commands.create_project(
         manager,
         Manifest(
@@ -277,7 +277,7 @@ def install_project(
             Consent(ctx.grant, ctx.actor, 1, scopes, config.expires),
         )
     policy = commands.current_policy(manager)
-    install_counter(db, config, policy, version)
+    install_counter(db, config, policy, version, primary_unit="action" if study else "actions")
     goal = Goal(
         config.ref("goal"),
         "Count observations in the synthetic counter input",
@@ -301,7 +301,9 @@ def install_project(
     return project
 
 
-def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str) -> None:
+def install_counter(
+    db: Connection, c: PrivateConfig, policy: UUID, version: str, *, primary_unit: str
+) -> None:
     project, source, template, method = (
         c.ref(name) for name in ("project", "source", "template", "method")
     )
@@ -338,8 +340,8 @@ def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str
     )
     db.execute(
         """INSERT INTO decision_policy VALUES (%s,%s,%s,1,ARRAY['followup','challenge','followup','new_direction'],
-                  'actions',4,5,60,60)""",
-        (project, c.ref("selection"), policy),
+                  %s,4,5,60,60)""",
+        (project, c.ref("selection"), policy, primary_unit),
     )
     db.execute(
         """INSERT INTO decision_template VALUES (%s,%s,false,'{}',%s,ARRAY['observe'],false,%s,%s,%s,NULL)""",

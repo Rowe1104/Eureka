@@ -60,6 +60,7 @@ class Study(PostgresResearch):
         pg = deployment.connections.pg
         super().__init__(pg)
         self.c = deployment.config
+        self.program_grant = UUID((STATE / "study-program.grant").read_text())
         self.store = deployment.store
         self.proposer = proposer
         self.execution = PostgresExecution(pg, self.store)
@@ -68,7 +69,10 @@ class Study(PostgresResearch):
         self.sessions = PostgresSessions(pg, self.c.evidence_key.get_secret_value().encode())
 
     def cmd(self, who: str, source: UUID, op: str, version: int = 0) -> CommandContext:
-        return replace(self.c.context(who, f"study-v1/{source}/{op}", version), causation_id=source)
+        ctx = self.c.context(who, f"study-v1/{source}/{op}", version)
+        return replace(
+            ctx, grant=self.program_grant if who == "program" else ctx.grant, causation_id=source
+        )
 
     def next_job(self) -> Job | None:
         ctx = self.c.context("researcher")
@@ -81,7 +85,7 @@ class Study(PostgresResearch):
                     AND t.id=(convert_from(e.payload_bytes,'UTF8')::jsonb->>'task')::uuid
                 WHERE f.project_id=%s AND (f.consumer,e.event_type) IN
                     (('Workflow','ResearchPermit.Issued'),('Validation','Task.Submitted'),('Research','Artifact.Validated'))
-                  AND (f.terminal_reason='awaiting_handler' OR f.terminal_reason LIKE 'study:retry:%')
+                  AND (f.terminal_reason='awaiting_handler' OR starts_with(f.terminal_reason,'study:retry:'))
                   AND (f.retry_at IS NULL OR f.retry_at<=clock_timestamp())
                 ORDER BY e.occurred_at,e.id LIMIT 1""",
                 (self.c.ref("goal"), self.c.ref("study/pack"), ctx.project),
@@ -131,9 +135,7 @@ class Study(PostgresResearch):
         self.claims.get_record(ctx, ref)
         return item.version, data
 
-    def session_pair(
-        self, job: Job, workflow: UUID, task: UUID, attempt: Attempt, claimed: int
-    ) -> int:
+    def session_pair(self, workflow: UUID, task: UUID, attempt: Attempt, claimed: int) -> int:
         for index, arm in enumerate(("control", "candidate")):
             ctx = self.cmd("program", attempt.run, "open/" + arm, claimed + index)
             with self._authorized(ctx, Scope.SESSIONS_MANAGE) as (db, _, _):
@@ -163,7 +165,7 @@ class Study(PostgresResearch):
         return 2
 
     def execute(self, job: Job) -> str:
-        ctx = self.c.context("program")
+        ctx = replace(self.c.context("program"), grant=self.program_grant)
         task = UUID(job.payload["task"])
         with self._authorized(ctx, Scope.READ) as (db, _, _):
             state, owner, run, lease, generation, version, workflow, name = _one(
@@ -194,12 +196,14 @@ class Study(PostgresResearch):
         issued = (
             self.execution.context(live, workflow, task, attempt) if name != "confirm" else None
         )
+        comparable = True
         if issued:
             if issued.truncated or tuple(i.ref for i in issued.items) != (
                 self.c.ref("study/source"),
             ):
                 raise Rejected("unexpected_manifest")
             data = StudyInput.model_validate_json(issued.items[0].content)
+            comparable = data.comparable
             if name == "observe":
                 count = data.current_score - data.previous_score
             elif name == "rescore":
@@ -207,7 +211,7 @@ class Study(PostgresResearch):
             else:
                 raise Rejected("unsupported_study_method")
         else:
-            count = self.session_pair(job, workflow, task, attempt, claimed)
+            count = self.session_pair(workflow, task, attempt, claimed)
             live = replace(live, expected_version=claimed + 1)
         output = json.dumps({"count": count}).encode()
         assignment = self.execution.executor_assignment(live, workflow, task, attempt)
@@ -235,8 +239,10 @@ class Study(PostgresResearch):
             task,
             attempt,
             (ticket,),
-            "observed",
-            "bounded synthetic measurement",
+            "observed" if comparable else "inconclusive",
+            "bounded synthetic measurement"
+            if comparable
+            else "configuration mismatch; raw score only",
             {"manifest_run": str(attempt.run), "method": name},
         )
         return "submitted"

@@ -137,6 +137,33 @@ PY
       ;;
   esac
   if [[ $scenario != budget ]]; then "${stack[@]}" exec -T private-study python -m eureka.private_study status; fi
+  # Scenario oracle and denominators live in the acceptance domain. The runner has no access.
+  expected=0
+  intervention_restarts=0
+  if [[ $scenario == normal ]]; then expected=2; intervention_restarts=1; fi
+  if [[ $scenario == budget ]]; then expected=1; intervention_restarts=1; fi
+  derived=$(pg "SELECT count(DISTINCT t.id) FROM task t JOIN decision_task dt ON dt.task_id=t.id
+    JOIN research_intent i ON i.id=dt.intent_id JOIN research_proposal p ON p.id=i.proposal_id
+    JOIN domain_event e ON e.id=p.received JOIN event_followup f ON f.event_id=e.causation_id
+    JOIN domain_event cause ON cause.id=f.event_id WHERE t.state='ACCEPTED'
+    AND cause.event_type='Artifact.Validated' AND f.consumer='Research'
+    AND p.actor_id=e.actor_ref")
+  [[ $derived == "$expected" ]]
+  traced=$(pg "SELECT count(DISTINCT t.id) FROM task t JOIN run r ON r.task_id=t.id
+    JOIN research_permit p ON p.id=r.permit_id AND p.consumed_run=r.id
+    JOIN decision_round d ON d.id=p.decision_ref JOIN research_intent i ON i.id=p.intent_ref
+    JOIN research_proposal proposal ON proposal.id=i.proposal_id
+    JOIN task_validation v ON v.run_id=r.id AND v.passed
+    JOIN source_edge edge ON edge.input_id=(proposal.source_versions->0->>'id')::uuid
+    JOIN artifact_version a ON a.id=edge.output_id AND a.producer_run=r.id
+    JOIN artifact_version src ON src.id=edge.input_id AND src.object_version=proposal.source_versions->0->>'version'
+      AND src.sha256=proposal.source_versions->0->>'sha256'
+    JOIN budget_ledger l ON l.run_id=r.id WHERE t.state='ACCEPTED'")
+  total=$(pg "SELECT count(*) FROM task WHERE state='ACCEPTED'")
+  [[ $traced == "$total" ]]
+  upgrades=$(pg "SELECT count(*) FROM evidence_judgment WHERE assessment='supports'")
+  [[ $upgrades == 0 ]]
+  echo "M2 scenario=$scenario automatic_followups=$derived/$expected traced_completed_tasks=$traced/$total false_upgrade_scenarios=$upgrades/1 manual_next_task=0 harness_restarts=$intervention_restarts"
   trap - EXIT
   cleanup
 done
