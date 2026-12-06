@@ -27,11 +27,12 @@ from eureka.dare.domain.claims import (
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.materials import MaterialObject, Upload
 from eureka.dare.domain.research import Explanation, Proposal, ProposalReceipt, Step
-from eureka.dare.postgres import _one
+from eureka.dare.postgres import _authorize, _one
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_confirmation import PostgresConfirmation, _snapshot
 from eureka.dare.postgres_execution import PostgresExecution
-from eureka.dare.postgres_research import PostgresResearch
+from eureka.dare.postgres_methods import method_proposal
+from eureka.dare.postgres_research import PostgresResearch, _sources
 from eureka.dare.postgres_sessions import PostgresSessions
 from eureka.private_config import STUDY_STATE
 from eureka.private_runtime import Deployment
@@ -853,6 +854,119 @@ class Study(PostgresResearch):
             report=recomputed,
         )
 
+    def method_gaps(self) -> list[dict[str, Any]]:
+        """Derive one candidate per sealed gap, with no write or admission side effects."""
+        ctx = self.c.context("researcher")
+        with self._authorized(ctx, Scope.ADMIN) as (db, _, grant):
+            _authorize(db, ctx, grant, Scope.READ)
+            _authorize(db, ctx, grant, Scope.RESEARCH_READ)
+            rows = db.execute(
+                """SELECT i.id,i.signature,i.status,i.package,p.id,p.decided,a.command_id,
+                    source.id,source.payload_sha256,v.id,v.task_id,v.run_id,vr.command_id,
+                    observed.id,observed.object_version,observed.sha256,observed.visibility,
+                    origin.id,origin.package->>'method',origin.package->>'method_sha256',
+                    (SELECT l.id FROM proposed_lead l WHERE (l.project_id,l.family_ref)=
+                        (p.project_id,p.id) ORDER BY l.id LIMIT 1)
+                FROM research_intent i JOIN research_goal g ON (g.project_id,g.id)=(i.project_id,i.goal_id)
+                JOIN research_proposal p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+                JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
+                JOIN audit a ON (a.project_id,a.event_id,a.actor_id,a.correlation_id)=
+                    (p.project_id,p.decided,p.actor_id,received.correlation_id) AND a.operation='record_proposal'
+                JOIN domain_event source ON (source.project_id,source.id)=(received.project_id,received.causation_id)
+                    AND source.event_type='Artifact.Validated'
+                JOIN provenance_edge edge ON (edge.project_id,edge.event_id,edge.to_version_id)=
+                    (source.project_id,source.id,source.aggregate_id) AND edge.kind='validates' AND edge.visibility<>'hidden'
+                JOIN task_validation v ON (v.project_id,v.id)=(edge.project_id,edge.from_version_id) AND v.passed
+                JOIN claim_receipt vr ON (vr.project_id,vr.event_id,vr.result_id)=(v.project_id,v.event_id,v.id)
+                JOIN artifact_version observed ON (observed.project_id,observed.id,observed.producer_run)=
+                    (edge.project_id,edge.to_version_id,v.run_id) AND observed.visibility<>'hidden'
+                JOIN decision_task dt ON (dt.project_id,dt.task_id)=(v.project_id,v.task_id)
+                JOIN research_intent origin ON (origin.project_id,origin.id,origin.goal_id)=(dt.project_id,dt.intent_id,g.id)
+                WHERE (i.project_id,i.goal_id,g.pack_id,p.actor_id)=(%s,%s,%s,%s)
+                    AND i.status IN ('missing_method','missing_template')
+                ORDER BY i.recorded_at,i.id""",
+                (ctx.project, self.c.ref("goal"), self.c.ref("study/pack"), ctx.actor),
+            ).fetchall()
+            gaps = []
+            for (
+                intent,
+                signature,
+                status,
+                pkg,
+                proposal,
+                decided,
+                command,
+                event,
+                payload_sha256,
+                validation,
+                task,
+                run,
+                validation_command,
+                artifact,
+                object_version,
+                sha256,
+                visibility_level,
+                upstream,
+                upstream_method,
+                upstream_digest,
+                lead,
+            ) in rows:
+                sources = pkg["source_versions"]
+                if sources != _sources(db, ctx, tuple(UUID(s["id"]) for s in sources)):
+                    raise Rejected("method_gap_source_mismatch")
+                candidate = (
+                    method_proposal(
+                        ctx.project,
+                        intent,
+                        self.c.ref(f"study/method-proposal/{intent}"),
+                        lead,
+                        pkg,
+                    )
+                    if lead and pkg["discriminator"].strip()
+                    else None
+                )
+                gaps.append(
+                    dict(
+                        intent=intent,
+                        intent_sha256=signature,
+                        status=status,
+                        candidate=candidate,
+                        goal=pkg["goal"],
+                        workflow_revision=pkg["revision"],
+                        policy=pkg["policy"],
+                        protocol=pkg["protocol"],
+                        phase=pkg["phase"],
+                        output_schema=pkg["output_schema"],
+                        snapshot=pkg["snapshot"],
+                        pack=pkg["pack"],
+                        pack_sha256=pkg["pack_sha256"],
+                        template=pkg.get("template"),
+                        template_sha256=pkg.get("template_sha256"),
+                        proposal=proposal,
+                        proposal_event=decided,
+                        proposal_command=command,
+                        source_versions=sources,
+                        observation=dict(
+                            event=event,
+                            payload_sha256=payload_sha256,
+                            validation=validation,
+                            validation_command=validation_command,
+                            task=task,
+                            run=run,
+                            artifact=dict(
+                                id=artifact,
+                                version=object_version,
+                                sha256=sha256,
+                                visibility=visibility_level,
+                            ),
+                            intent=upstream,
+                            method=upstream_method,
+                            method_sha256=upstream_digest,
+                        ),
+                    )
+                )
+            return gaps
+
     def metrics(self) -> dict[str, Any]:
         ctx = self.c.context("staff")
         with self._authorized(ctx, Scope.OPERATIONS_READ, allow_paused=True) as (db, _, _):
@@ -959,7 +1073,10 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", choices=("run", "check", "status", "replay", "reuse"), default="run", nargs="?"
+        "command",
+        choices=("run", "check", "status", "replay", "reuse", "method-gaps"),
+        default="run",
+        nargs="?",
     )
     parser.add_argument("--analysis", type=UUID)
     parser.add_argument("--snapshot", type=UUID)
@@ -982,6 +1099,11 @@ def main() -> None:
     if command == "check":
         app.check()
         app.current_policy(app.c.context("researcher"))
+        return
+    if command == "method-gaps":
+        app.check()
+        app.deployment.check_denials()
+        print(json.dumps(app.method_gaps(), default=str))
         return
     if command == "status":
         app.deployment.check()
