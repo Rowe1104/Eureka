@@ -26,24 +26,58 @@ python -m eureka.arp_client register
 python -m eureka.arp_client list
 ```
 
-核对列表里的 task_id、resources、required_data_scope 和 allowed_tools，选取可领取且在本人授权内的一项。将 TASK_ID 替换为其 ID。在有效租约内逐步执行，读取 context 的 items 并统计本次合成输入的观察数。
+核对列表里的 task_id、resources、required_data_scope 和 allowed_tools，选取可领取且在本人授权内的一项。把下面的 JSON 代码块原样保存到 `$ARP_STATE/counter.json`。以实际任务 ID 替换 `TASK_ID`，执行一条命令完成预检、认领、读取并核对上下文、心跳、上传和提交，最后输出已和任务详情核对的回执。
 
 ```sh
-python -m eureka.arp_client claim TASK_ID
-python -m eureka.arp_client context
-python -m eureka.arp_client heartbeat
-python -m eureka.arp_client submit COUNT
+python -m eureka.arp_client run TASK_ID --template "$ARP_STATE/counter.json"
 python -m eureka.arp_client revoke
 ```
 
-交还路径在心跳后执行 `python -m eureka.arp_client release`，再执行 `revoke`。本地 `stop` 立即禁止下一次工作请求，之后仍可交还、撤销。没有后台拉取。交还和提交均结束本轮。截止前可用 `renew` 续 Agent 短证。断线后保留原目录，重试相同命令和参数。收到 403 或 410 时停止使用原权利。服务离线时先停止本地工作，在本人界面恢复可用后撤销。
+```json
+{
+  "artifact": {"count": "$count"},
+  "upload": {
+    "binding": "$binding",
+    "task_id": "$task_id",
+    "artifact_kind": "structured_observation",
+    "destination_ref": "@DEST@",
+    "media_type": "application/json",
+    "byte_length": "$byte_length",
+    "sha256": "$sha256",
+    "schema_ref": "$output_schema_ref"
+  },
+  "submit": {
+    "binding": "$binding",
+    "output_schema_ref": "$output_schema_ref",
+    "outcome": "observed",
+    "reason": "completed",
+    "artifact_refs": ["$artifact_ref"],
+    "provenance": {
+      "kind": "original",
+      "sample_origin_ref": "fixture",
+      "batch_ref": "fixture",
+      "group_ref": "fixture",
+      "subject_config_ref": "fixture",
+      "execution_team_ref": "fixture",
+      "environment_ref": "fixture",
+      "first_observed_at": "$first_observed_at",
+      "shared_conditions": ["fixture"]
+    }
+  }
+}
+```
+
+`$…` 是客户端填充的占位符。预检核对工件形状、完整上下文页所需的字节上限、两个请求体、固定的 `observed` / `completed` 和本试点许可的 `fixture` 来源引用。先用一条观测的样例核对序列化，工件正文是紧凑 UTF-8 `{"count":1}`，恰好 11 字节。实际 `count` 是租约上下文中的观测项数，正文中的 `count` 是非负整数。正文 SHA-256 和长度均按实际上传的字节计算。
+
+需要交还时执行 `python -m eureka.arp_client release`，再执行 `revoke`。本地 `stop` 立即禁止下一次工作请求，之后仍可交还、撤销。交还和提交均结束本轮。截止前可用 `renew` 续 Agent 短证。断线后保留原目录，重试相同命令和参数。收到 401、403 或 410 时停止使用原权利。服务离线时先停止本地工作，在本人界面恢复可用后撤销。
 
 ## 直接 HTTPS
 
 任何持有本人许可且具备私密通道的客户端均可按 ARP 1.0 调用。使用可信 CA、精确 origin 和无重定向的 HTTPS 客户端，每项写请求先持久化请求体与独立 Idempotency-Key，断线后以同键同体重发。HTTPS 回包中的 token、租约证明和单对象 URL 只进入本地凭据通道。凭据不得出现在参数、URL、普通日志或聊天中。
 
 1. 本人确认时向 `POST /v1/authorizations/bootstrap` 提交项目、政策、模式、截止、范围和限额。用短票作 Bearer 调用 `POST /v1/agents/register`，填入 protocol_version=1.0、真实客户端类型、可见版本、能力、工具和本地 limits。核对返回的 authorization 和有效截止。
-2. 用 Agent Bearer 读取 `GET /v1/tasks` 和 `GET /v1/tasks/{id}`。在 `POST /v1/tasks/{id}/claim` 提交详情中的 expected_version（row_version）及 policy_version。
-3. `GET /v1/tasks/{id}/context` 携带 X-Lease-Id、X-Fencing-Token、X-Lease-Token。以绑定对象为正文、租约证明为 X-Lease-Token 调用 `POST /v1/leases/{id}/heartbeat`。
-4. `POST /v1/artifacts/init` 绑定本次租约、任务、目的地、类别、Schema、媒体类型、长度及 SHA-256。仅向已确认对象 origin 的 upload_url 条件 PUT，带 If-None-Match: *、Content-Type、Content-Length，ARP 凭据留在 API origin。使用原 artifact_ref 向 `POST /v1/tasks/{id}/submit` 提交绑定、结构化结果分类及已批准的来源引用。按 receipt_id 和任务详情核对回执。
-5. 如需交还，调用 `POST /v1/leases/{id}/release`，正文为 binding 和 reason=user_stop。提交、心跳、交还及上传初始化均需 Agent Bearer 和租约证明。本人或当前授权的 Agent 用 `POST /v1/authorizations/{id}/revoke` 提交 reason=withdraw 后退出。
+2. 用 Agent Bearer 读取 `GET /v1/tasks` 和 `GET /v1/tasks/{id}`。在认领前校验上面的模板和授权范围，保存详情中的 `output_schema_ref`、`row_version` 和 `policy_version`。上传初始化使用 `schema_ref`，提交使用 `output_schema_ref`，两者均取该任务的 `output_schema_ref`。`POST /v1/tasks/{id}/claim` 正文为 `{"expected_version": ROW_VERSION, "policy_version": "POLICY_VERSION"}`，用实际整数和字符串替换示意值。
+3. 从认领回包保存原 `binding` 对象和 `lease_token`。`GET /v1/tasks/{id}/context` 携带 X-Lease-Id、X-Fencing-Token、X-Lease-Token。核对任务、Run、上下文引用、工件引用和正文 SHA-256，遇到分页截断或输入不符就交还。每个输入工件是含一个整数 `observation` 的 JSON 对象。统计 `items` 条数，并记录实际观察时刻为带时区的 RFC 3339 时间。以原 `binding` 对象为完整正文、租约证明为 X-Lease-Token 调用 `POST /v1/leases/{lease_id}/heartbeat`，使用回包中的当前租约证明继续。
+4. 把模板的 `upload` 对象填实后作为 `POST /v1/artifacts/init` 的完整正文。使用原 `binding`、实际任务 ID 和工件的字节数与 SHA-256。核对回包中的对象 origin、方法、媒体类型和长度，再将工件原始字节条件 PUT 到 `upload_url`，带 `If-None-Match: *`、`Content-Type: application/json`、实际 `Content-Length`。ARP 凭据留在 API origin。原票据重试得到 412 时，继续由提交端核对已存字节。
+5. 把模板的 `submit` 对象填实后作为 `POST /v1/tasks/{id}/submit` 的完整正文。`artifact_refs` 只含这次上传初始化返回的 `artifact_ref`。成功返回 HTTP 202，回执含 `receipt_id`、`task_id`、`run_id`、`state`、`committed_at` 和 `row_version`。核对回执中的任务和 Run、`state` 为 `SUBMITTED`，以及任务详情中的 `last_receipt_id` 等于回执的 `receipt_id`。保存回执以便核对重放。
+6. 如需交还，调用 `POST /v1/leases/{id}/release`，正文为 `{"binding": BINDING, "reason": "user_stop"}`。提交、心跳、交还及上传初始化均需 Agent Bearer 和租约证明。本人或当前授权的 Agent 用 `POST /v1/authorizations/{id}/revoke` 提交 `{"reason":"withdraw"}` 后退出。

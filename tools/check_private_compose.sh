@@ -110,9 +110,11 @@ echo 'M1 Phase 3: recreate normal services on the same volumes and verify author
 "${stack[@]}" run --rm --no-deps private-bootstrap
 python3 tools/check_private.py persisted
 cmp -s "$state/snapshot" <(snapshot)
-"${stack[@]}" exec -T api python - <<'PY'
+"${stack[@]}" exec -T -e "COUNTER_RECEIPT=$(cat "$state/submission.json")" api python - <<'PY'
 from contextlib import closing
 import hashlib
+import json
+import os
 import psycopg
 from eureka.material_buckets import MATERIALS
 from eureka.private_config import objects
@@ -120,18 +122,28 @@ from eureka.private_runtime import Deployment
 
 d = Deployment.load()
 project = d.config.ref("project")
+receipt = json.loads(os.environ["COUNTER_RECEIPT"])
 with psycopg.connect(d.connections.pg) as pg, closing(objects()) as s3:
     pg.execute("SELECT set_config('role','eureka_kernel_' || oid,true) FROM pg_database WHERE datname=current_database()")
     pg.execute("SELECT set_config('eureka.project_id',%s,true)", (str(project),))
+    assert pg.execute("""SELECT t.state,e.aggregate_version FROM receipt c
+        JOIN domain_event e ON (e.project_id,e.id)=(c.project_id,c.event_id)
+        JOIN task t ON (t.project_id,t.id)=(e.project_id,e.aggregate_id)
+        WHERE c.project_id=%s AND c.event_id=%s AND c.run_id=%s AND t.id=%s""",
+        (project, receipt["receipt_id"], receipt["run_id"], receipt["task_id"]),
+    ).fetchone() == ("SUBMITTED", receipt["row_version"])
     rows = pg.execute("SELECT id,object_version,sha256,byte_length FROM artifact_version WHERE project_id=%s", (project,)).fetchall()
     assert len(rows) == 2
+    payloads = set()
     for ref, version, sha, size in rows:
         result = s3.get_object(Bucket=MATERIALS, Key=f"{project}/{ref}", VersionId=version)
         with closing(result["Body"]) as body:
             data = body.read(size + 1)
         assert len(data) == size and hashlib.sha256(data).hexdigest() == sha
+        payloads.add(data)
+    assert payloads == {b'{"observation":1}', b'{"count":1}'}
 assert len(d.ledger.history().entries) == 1
-print("M1 persisted: project, source and output object versions, independent denial receipt")
+print("M1 persisted: PostgreSQL submission receipt, exact S3 source and output versions, independent denial receipt")
 PY
 
 echo 'M4 stop the live candidate, retire its source and verify a paired recovery'

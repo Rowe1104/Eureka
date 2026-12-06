@@ -16,10 +16,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from eureka.arp_client import Data, Pilot, Refused, save
+from eureka.arp_client import Data, Pilot, Refused, Stopped, save
 
 
-def race_claim(path: Path, api: str, objects: str, task: str) -> None:
+def race_claim(path: Path, api: str, objects: str, task: str, template: Data) -> Data:
     """Two connections share a synthetic consent but send distinct claim intents."""
     ready = Barrier(2, timeout=15)
 
@@ -34,7 +34,7 @@ def race_claim(path: Path, api: str, objects: str, task: str) -> None:
         save(local, json.loads(path.read_bytes()))
         pilot = Contender(local, api, objects, environ["ARP_CA"])
         try:
-            assert pilot.step("claim", task)["task_id"] == task
+            assert pilot.run(task, template)["task_id"] == task
         except Refused as exc:
             if exc.status != 409:
                 raise
@@ -50,6 +50,7 @@ def race_claim(path: Path, api: str, objects: str, task: str) -> None:
     assert len(winners) == 1
     save(path, winners[0])
     print("M4 wire claim: two distinct intents, one winner, one HTTP 409")
+    return cast(Data, winners[0]["receipt"])
 
 
 def request(
@@ -115,7 +116,9 @@ def main(phase: str) -> None:
         )
         return
 
-    assert objects.encode() in request(api + "/join.md")
+    guide = request(api + "/join.md").decode()
+    assert objects in guide and "arp_client run TASK_ID" in guide
+    template = json.loads(guide.split("```json\n", 1)[1].split("\n```", 1)[0])
     page = request(api + "/participate").decode()
     consent = json.loads(unescape(page.split('<pre id="scope">', 1)[1].split("</pre>", 1)[0]))
     assert consent["project_id"] == entry["project_id"]
@@ -139,19 +142,42 @@ def main(phase: str) -> None:
         sleep(0.5)
     assert len(tasks) == 1, workspace("operations")
     task = tasks[0]["task_id"]
-    race_claim(path, api, objects, task)
-    context = step("context")["items"]
-    assert [i["content"] for i in context] == ['{"observation":1}']
-    assert step("heartbeat")["expires_at"]
-    receipt = step("submit", str(len(context)))
+    pilot = Pilot(path, api, objects, environ["ARP_CA"])
+    for bad, diagnostic in (
+        ({**template, "artifact": {"count": "1"}}, "Artifact"),
+        ({**template, "submit": {**template["submit"], "reason": "free text"}}, "reason"),
+        (
+            {
+                **template,
+                "submit": {
+                    **template["submit"],
+                    "provenance": {**template["submit"]["provenance"], "batch_ref": "unknown"},
+                },
+            },
+            "provenance",
+        ),
+        ({**template, "submit": {**template["submit"], "schema_ref": "wrong"}}, "template"),
+    ):
+        before = path.read_bytes()
+        try:
+            pilot.run(task, bad)
+        except Stopped as exc:
+            assert diagnostic in str(exc)
+        else:
+            raise AssertionError("Bad recipe accepted")
+        assert path.read_bytes() == before
+    print("Counter preflight rejected four malformed templates before claim")
+    receipt = race_claim(path, api, objects, task, template)
     assert receipt["state"] == "SUBMITTED"
-    assert step("submit", str(len(context))) == receipt
+    assert Pilot(path, api, objects, environ["ARP_CA"]).run(task, template) == receipt
     before = json.loads(path.read_bytes())
     assert step("revoke")["authorization_id"] == ticket["authorization_id"]
     request(api + "/v1/tasks", token=before["token"], code=403)
     save(path, {"project": entry["project_id"], "revoked_token": before["token"]})
+    save(root / "submission.json", receipt)
     print(
-        f"M1 submitted: project={entry['project_id']} task={task} state=SUBMITTED; authorization withdrawn"
+        f"M1 submitted: project={entry['project_id']} task={task} "
+        f"receipt={receipt['receipt_id']} state=SUBMITTED; authorization withdrawn"
     )
 
 

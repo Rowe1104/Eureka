@@ -147,6 +147,7 @@ async def test_reference_client(network: Network, tmp_path: Path, submit: bool) 
             and "确认授权" in page.text
             and "no-store" in page.headers["cache-control"]
         )
+        template = json.loads(guide.text.split("```json\n", 1)[1].split("\n```", 1)[0])
         arp_client.save(directory / "handoff.json", net.authorize(owner))
 
     def step(action: str, arg: str | None = None) -> Fields:
@@ -159,10 +160,6 @@ async def test_reference_client(network: Network, tmp_path: Path, submit: bool) 
     assert not (directory / "handoff.json").exists()
     net.decide()
     (task,) = step("list")["items"]
-    assert step("claim", task["task_id"])["task_id"] == task["task_id"]
-    items = step("context")["items"]
-    assert [i["content"] for i in items] == ['{"observation":1}']
-    assert step("heartbeat")["expires_at"]
     if submit:
         # Drop a committed reply once, then recover from the pre-dispatch disk journal.
         original = arp_client.exchange
@@ -180,13 +177,23 @@ async def test_reference_client(network: Network, tmp_path: Path, submit: bool) 
                 raise ConnectionError("response lost")
             return data
 
+        def run() -> Fields:
+            return arp_client.Pilot(directory / "state", net.api, net.objects, str(net.cert)).run(
+                task["task_id"], template
+            )
+
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(arp_client, "exchange", disconnect)
             with pytest.raises(ConnectionError):
-                step("submit", str(len(items)))
-        receipt = step("submit", str(len(items)))
+                run()
+        receipt = run()
         assert receipt["state"] == "SUBMITTED"
+        assert run() == receipt
     else:
+        assert step("claim", task["task_id"])["task_id"] == task["task_id"]
+        items = step("context")["items"]
+        assert [i["content"] for i in items] == ['{"observation":1}']
+        assert step("heartbeat")["expires_at"]
         step("stop")
         with pytest.raises(arp_client.Stopped, match="Session stopped"):
             step("heartbeat")
@@ -198,6 +205,10 @@ async def test_reference_client(network: Network, tmp_path: Path, submit: bool) 
     with psycopg.connect(net.database) as db:
         assert db.execute("SELECT count(*) FROM run WHERE state='closed'").fetchone() == (1,)
         assert db.execute("SELECT sum(held) FROM budget_account").fetchone() == (0,)
+        if submit:
+            assert db.execute(
+                "SELECT run_id::text FROM receipt WHERE event_id=%s", (receipt["receipt_id"],)
+            ).fetchone() == (receipt["run_id"],)
 
 
 @pytest.mark.parametrize("submit", [True, False], ids=["submit", "return"])
