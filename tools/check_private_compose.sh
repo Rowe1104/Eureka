@@ -3,16 +3,30 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 umask 077
 
+case $# in
+  0)
+    suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+    project="eureka-m1-$suffix"
+    ;;
+  2)
+    [[ $1 == --prebuilt && $2 == eureka-m1-* ]]
+    project=$2
+    ;;
+  *)
+    echo "Usage: $0 [--prebuilt eureka-m1-PROJECT]" >&2
+    exit 2
+    ;;
+esac
+
 state=$(mktemp -d)
 export ARP_PORT=28443 ARP_OBJECTS_PORT=28444 WEB_PORT=23000
 export ARP_ORIGIN="https://127.0.0.1:$ARP_PORT" ARP_OBJECTS="https://127.0.0.1:$ARP_OBJECTS_PORT"
 export ARP_CA="$state/ca.pem" ARP_STATE="$state"
 export EUREKA_WEB_ORIGIN="http://127.0.0.1:$WEB_PORT" PYTHONPATH=src
-suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
-stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml -p "eureka-m1-$suffix")
+stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml -p "$project")
 
 cleanup() {
-  status=$?
+  local status=$? down_status=0
   trap - EXIT
   set +e
   if (( status != 0 )); then
@@ -20,20 +34,24 @@ cleanup() {
     "${stack[@]}" logs --no-color --tail=50 api private-objects private-workspace web worker recovery
   fi
   "${stack[@]}" down --timeout 10
+  down_status=$?
   rm -f -- "$state"/{ca.pem,browser,owner,session.json,handoff.json,snapshot,stopped}
   rmdir -- "$state"
-  exit "$status"
+  exit "$((status != 0 ? status : down_status))"
 }
 trap cleanup EXIT
 
 echo 'M1 Phase 1: empty PostgreSQL and S3, explicit bootstrap, private TLS and runtime'
 "${stack[@]}" config --quiet
+if (( $# == 0 )); then
+  "${stack[@]}" build migrate web
+fi
 "${stack[@]}" up --detach --wait --wait-timeout 120 postgres objects deny-vault
-"${stack[@]}" run --build --rm --no-deps migrate
+"${stack[@]}" run --rm --no-deps migrate
 "${stack[@]}" run --rm --no-deps material-buckets
 "${stack[@]}" run --rm --no-deps private-bootstrap
 "${stack[@]}" run --rm --no-deps private-bootstrap
-"${stack[@]}" up --build --detach --wait --wait-timeout 120
+"${stack[@]}" up --no-build --detach --wait --wait-timeout 120
 for service in api:8443 private-objects:8443 web:3000; do
   [[ $("${stack[@]}" port "${service%:*}" "${service#*:}") == 127.0.0.1:* ]]
 done
@@ -74,7 +92,7 @@ snapshot > "$state/snapshot"
 echo 'M1 Phase 3: recreate normal services on the same volumes and verify authority, artifacts and ledger'
 "${stack[@]}" stop web api private-objects private-workspace
 "${stack[@]}" down --timeout 10
-"${stack[@]}" up --detach --wait --wait-timeout 120
+"${stack[@]}" up --no-build --detach --wait --wait-timeout 120
 "${stack[@]}" run --rm --no-deps private-bootstrap
 python3 tools/check_private.py persisted
 cmp -s "$state/snapshot" <(snapshot)

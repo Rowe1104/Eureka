@@ -140,7 +140,20 @@ Compose 服务 `recovery` 运行私有 DARE 命令宿主 `python -m eureka.recov
 bash tools/check_compose.sh
 ```
 
-脚本为验证单独创建 test 和 dev 两个 Compose 项目，使用各自示例凭据和命名卷。test 项目不发布端口，验证容器执行正式契约校验、Alembic 环境检查及真实存储测试。再以临时回环端口启动独立 dev 项目，验证 API、Web 与数据隔离，最后重建 test 项目容器并复核标记仍在。脚本停止测试项目并保留命名卷，GitHub-hosted runner 结束时回收隔离环境。
+脚本一次构建运行、Web 和验证镜像，为不同 Compose 项目复用这些镜像，并行运行独立的 M1 入口验收。各项目使用自己的网络和命名卷。test 项目不发布端口，验证容器执行正式契约校验、Alembic 环境检查及真实存储测试。再以临时回环端口启动独立 dev 项目，验证 API、Web 与数据隔离，最后重建 test 项目容器并复核标记仍在。三个阶段各自动态收集并执行完整集成测试。脚本停止测试项目并保留命名卷，GitHub-hosted runner 结束时回收隔离环境。
+
+修复失败时，先从 Actions 日志定位 M1、`write`、`empty` 或 `persisted`，再复制失败节点的 pytest ID。M1 可单独运行 `bash tools/check_private_compose.sh`。隔离库分片中的单个失败可按下面的方式在真实 PostgreSQL 和 S3 上复现。将 `node` 替换为日志中的 ID，也可指定整个测试文件。
+
+```bash
+stack=(docker compose --env-file .env.test.example -f compose.yaml -p "eureka-s0-debug-$$")
+node='tests/integration/test_migration_heads.py'
+"${stack[@]}" build migrate web verify
+"${stack[@]}" up --no-build --detach --wait --wait-timeout 120
+"${stack[@]}" run --rm verify python -m pytest -xvv -- "$node"
+"${stack[@]}" down --timeout 10
+```
+
+排查 `empty` 的开发环境差异时，对新的 debug 项目改用 `.env.example` 并加入 `-f compose.override.yaml`，启动时设置 `API_PORT=0 WEB_PORT=0`。对需要保留现场的栈级节点，使用 test 项目并保持节点原有顺序。先 `stop recovery`，以 `run --rm -e EUREKA_SMOKE_PHASE=write verify python -m pytest -xvv -- "$node"` 写入；随后 `stop worker`、`down --timeout 10` 后用原项目名重新 `up --no-build --detach --wait --wait-timeout 120`，以 `EUREKA_SMOKE_PHASE=persisted` 复验同卷。若问题涉及多个节点的交互，按日志顺序传入相应 ID。
 
 应用依赖由 `uv.lock` 和 `apps/web/package-lock.json` 锁定。容器基础镜像按版本和摘要锁定。开发镜像及软件安装需要访问各自公开包源和镜像仓库。
 

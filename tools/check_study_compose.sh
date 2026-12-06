@@ -28,13 +28,20 @@ cleanup() {
   "${stack[@]}" down --timeout 5
   return "$status"
 }
+runtime_image=${1:-}
 for scenario in normal null missing budget stop; do
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
   trap cleanup EXIT
   echo "M2 study scenario=$scenario"
   "${stack[@]}" up --detach --wait postgres objects deny-vault
-  "${stack[@]}" run --build --rm --no-deps migrate
+  if [[ -z $runtime_image ]]; then
+    "${stack[@]}" build migrate
+    runtime_image="eureka-m2-$scenario-$suffix-python:dev"
+  else
+    docker image tag "$runtime_image" "eureka-m2-$scenario-$suffix-python:dev"
+  fi
+  "${stack[@]}" run --rm --no-deps migrate
   "${stack[@]}" run --rm --no-deps material-buckets
   score=17 config=input@1 cap=2
   if [[ $scenario == null ]]; then score=11; fi

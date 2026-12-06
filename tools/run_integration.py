@@ -10,7 +10,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -182,6 +182,7 @@ def run_pytest_group(
         "-p",
         "no:cacheprovider",
         "-v",
+        "--durations=5",
         f"--junitxml={junit_path}",
         *extra_args,
         "--",
@@ -279,10 +280,10 @@ def run_suite(
                     )
                     for index, shard in enumerate(shards, start=1)
                 ]
-                shard_results = [future.result() for future in futures]
-            for shard_result in shard_results:
-                _print_result(shard_result)
-            results.extend(shard_results)
+                for future in as_completed(futures):
+                    shard_result = future.result()
+                    _print_result(shard_result)
+                    results.append(shard_result)
 
     elapsed = monotonic() - started
     total_tests = 0
