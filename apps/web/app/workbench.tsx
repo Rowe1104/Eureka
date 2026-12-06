@@ -102,6 +102,11 @@ function Studio({
     [screen, setScreen] = useState(session.landing),
     [positions, setPositions] = useState<Partial<Record<Screen, Position>>>({}),
     [draft, setDraft] = useState(initialDraft);
+  const move = useCallback(
+    (position: Position) =>
+      setPositions((old) => ({ ...old, [screen]: position })),
+    [screen],
+  );
   useEffect(() => {
     history.replaceState(history.state, "", "#" + session.landing);
     function back() {
@@ -274,7 +279,7 @@ function Studio({
           screen={screen}
           request={request}
           position={positions[screen] ?? first}
-          move={(p) => setPositions((old) => ({ ...old, [screen]: p }))}
+          move={move}
         />
       )}
     </section>

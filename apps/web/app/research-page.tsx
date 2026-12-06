@@ -7,12 +7,7 @@ import {
   KnowledgeSearch,
   type KnowledgeFilters,
 } from "./knowledge";
-import {
-  failure,
-  message,
-  type RequestView,
-  type WorkspaceError,
-} from "./messages";
+import { failure, message, type RequestView, WorkspaceError } from "./messages";
 import { Equivalent, Fields } from "./presentation";
 import { MethodVersion, type OpenRecord, type RecordPosition } from "./methods";
 import { View } from "./views";
@@ -21,6 +16,7 @@ export type Position = {
   cursor: string;
   record: RecordPosition | null;
   filters?: KnowledgeFilters;
+  history?: { snapshot: string; previous: string[] };
 };
 export function ResearchPage({
   screen,
@@ -34,8 +30,10 @@ export function ResearchPage({
   move: (pos: Position) => void;
 }) {
   const { t } = useEssence(),
-    { cursor, record, filters } = position,
+    { cursor, record, filters, history } = position,
+    historyView = screen === "timeline" || screen === "evidence",
     [refresh, reload] = useState(0),
+    [historyReset, setHistoryReset] = useState(false),
     [reference, setReference] = useState(""),
     [result, setResult] = useState<{ data: Row; rows: Row[] } | null>(null),
     [error, setError] = useState<WorkspaceError | null>(null);
@@ -57,37 +55,65 @@ export function ResearchPage({
       controller.signal,
     )
       .then((data) => {
+        if (controller.signal.aborted) return;
+        // The first page has no signed cursor, so verify its snapshot explicitly.
+        if (!record && history && data.snapshot_ref !== history.snapshot)
+          throw new WorkspaceError("VERSION_CONFLICT");
         const rows = record ? [data] : rowsFor(screen, data);
-        if (!controller.signal.aborted) setResult({ data, rows });
+        setResult({ data, rows });
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(failure(e));
+        if (controller.signal.aborted) return;
+        const err = failure(e);
+        if (!record && history && err.code === "VERSION_CONFLICT") {
+          setHistoryReset(true);
+          move({ cursor: "", record: null });
+        } else setError(err);
       });
     return () => {
       controller.abort();
     };
-  }, [request, screen, record, cursor, filters, refresh]);
+  }, [request, screen, record, cursor, filters, history, refresh, move]);
   useEffect(() => {
-    if (result && record) detailHeading.current?.focus();
-    else if (result && returnFocus.current) {
+    if (result && record) {
+      returnFocus.current = false;
+      detailHeading.current?.focus();
+    } else if (result && returnFocus.current) {
       tools.current?.focus();
       returnFocus.current = false;
     }
   }, [result, record]);
   function navigate(next: Position) {
     active.current?.abort();
+    setHistoryReset(false);
     setError(null);
     setResult(null);
     move(next);
     reload((x) => x + 1);
   }
+  const data = result?.data,
+    pageHistory =
+      history ??
+      (historyView && !record && typeof data?.snapshot_ref === "string"
+        ? { snapshot: data.snapshot_ref, previous: [] }
+        : undefined),
+    nextCursor =
+      typeof data?.next_cursor === "string" ? data.next_cursor : undefined;
   const open: OpenRecord = (...[view, ref, kind]) =>
     navigate({
-      cursor,
-      filters,
+      ...position,
+      history: pageHistory,
       record: view === "methods" ? { view, ref, kind } : { view, ref },
     });
-  const data = result?.data;
+  function turnPage(nextCursor: string, previous: string[]) {
+    if (!pageHistory) return;
+    returnFocus.current = true;
+    navigate({
+      cursor: nextCursor,
+      record: null,
+      history: { ...pageHistory, previous },
+    });
+  }
   return (
     <>
       <div className="tools">
@@ -95,7 +121,11 @@ export function ResearchPage({
           ref={tools}
           onClick={() => {
             returnFocus.current = !!record;
-            navigate({ cursor: record ? cursor : "", record: null, filters });
+            navigate(
+              record
+                ? { ...position, record: null }
+                : { cursor: "", record: null, filters },
+            );
           }}
         >
           {record
@@ -130,6 +160,14 @@ export function ResearchPage({
           }
           history={(ref) => open("knowledge", ref)}
         />
+      )}
+      {historyReset && !error && (
+        <p role="status">
+          {t(
+            "The authorized snapshot changed. Paging restarted from the first page.",
+            "授权快照已变更，已从首页重新分页。",
+          )}
+        </p>
       )}
       {error ? (
         <p role="alert">{message(error, t)}</p>
@@ -196,18 +234,55 @@ export function ResearchPage({
             </>
           ) : (
             <>
+              {pageHistory &&
+                (pageHistory.previous.length > 0 || nextCursor) && (
+                  <nav
+                    className="tools"
+                    aria-label={t("History pages", "历史分页")}
+                  >
+                    <span>
+                      {t("Page", "页码")} {pageHistory.previous.length + 1}
+                    </span>
+                    {pageHistory.previous.length > 0 && (
+                      <button
+                        onClick={() =>
+                          turnPage(
+                            pageHistory.previous[
+                              pageHistory.previous.length - 1
+                            ],
+                            pageHistory.previous.slice(0, -1),
+                          )
+                        }
+                      >
+                        ← {t("Previous page", "上一页")}
+                      </button>
+                    )}
+                    {nextCursor && (
+                      <button
+                        onClick={() =>
+                          turnPage(nextCursor, [
+                            ...pageHistory.previous,
+                            cursor,
+                          ])
+                        }
+                      >
+                        {t("Next page", "下一页")} →
+                      </button>
+                    )}
+                  </nav>
+                )}
               {screen === "knowledge" ? (
                 <KnowledgeResults rows={result.rows} open={open} />
               ) : (
                 <View screen={screen} rows={result.rows} open={open} />
               )}
               <Equivalent rows={result.rows} />
-              {typeof data?.next_cursor === "string" && (
+              {!pageHistory && nextCursor && (
                 <button
                   className="outline"
                   onClick={() =>
                     navigate({
-                      cursor: String(data.next_cursor),
+                      cursor: nextCursor,
                       record: null,
                       filters,
                     })

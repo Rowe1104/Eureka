@@ -200,6 +200,45 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "view,ref_field", [("timeline", "version_ref"), ("evidence", "source_ref")]
+)
+async def test_research_workspace_revisits_current_snapshot(
+    research_case: WebCase, database: str, view: str, ref_field: str
+) -> None:
+    case = research_case
+    with psycopg.connect(database) as db:
+        project, policy = db.execute("SELECT id,policy_id FROM project").fetchall()[0]
+        for _ in range(42):
+            _seed_artifact(db, project, policy)
+
+    first = await case.call("operator", view)
+    middle = await case.call("operator", view, cursor=first["next_cursor"])
+    last = await case.call("operator", view, cursor=middle["next_cursor"])
+    pages = [first, middle, last]
+    assert {p["snapshot_ref"] for p in pages} == {first["snapshot_ref"]}
+    assert [len(p["items"]) for p in pages[:2]] == [20, 20]
+    assert 0 < len(last["items"]) < 20 and "next_cursor" not in last
+    row = middle["items"][0]
+    exact = await case.call("operator", "record", ref=row[ref_field])
+    assert (exact["ref"], exact["version"]) == (row[ref_field], row["version"])
+    for cursor, expected in [(first["next_cursor"], middle), ("", first)]:
+        visited = await case.call("operator", view, cursor=cursor)
+        assert visited["items"] == expected["items"]
+        assert visited["snapshot_ref"] == expected["snapshot_ref"]
+    await case.call("participant", view, 409, cursor=first["next_cursor"])
+
+    with psycopg.connect(database) as db:
+        _seed_artifact(db, project, policy, "restricted")
+    assert (await case.call("operator", view))["snapshot_ref"] != first["snapshot_ref"]
+    await case.call("operator", view, 409, cursor=first["next_cursor"])
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (case.refs["grant"],))
+    await case.call("operator", view, 403, cursor=first["next_cursor"])
+    await case.call("operator", "record", 403, ref=row[ref_field])
+
+
+@pytest.mark.anyio
 async def test_method_catalog_is_project_local(research_case: WebCase, database: str) -> None:
     case = research_case
     local_project = (await case.call("operator", "entry"))["project_id"]
