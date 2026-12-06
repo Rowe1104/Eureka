@@ -1,5 +1,7 @@
 # Eureka Web — Essence 视觉与交互设计规范
 
+> 保留 Essence 视觉与可用性约束；后续仅实现 [WP-X 真实预览](../03-无人值守开发计划.md)，不以美化作为当前目标。
+
 以已迭代确认的 Essence 原型为视觉基准：[完整首页与 Explore 参考](https://github.com/Rowe1104/Eureka/blob/df96741a7373188a4db389fa5cc6b0cb24c85024/docs/%E5%BC%80%E5%8F%91%E5%9F%BA%E7%BA%BF/web-essence/essence-observatory.html)。全站应统一，而非只有首页使用新风格、其他页面仍为传统后台。参考 UI UX Pro Max 的 Minimalism & Swiss Style、Data-Dense（仅授权运营视图）、可访问性及关系图规范；不强制安装某个 UI 库或设计技能。设计主张：**以内容、排版、留白、比例和节奏体现科技感。**
 
 ## 1. 视觉系统

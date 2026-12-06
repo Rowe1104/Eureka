@@ -63,7 +63,7 @@ done
 docker image tag "$test_project-verify:latest" "$dev_project-verify:latest"
 docker image tag "$test_project-verify:latest" "$private_project-verify:latest"
 echo "M4 checkout=$(git rev-parse HEAD) candidate=${GITHUB_HEAD_REF:-local}"
-sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .env.example docs/开发基线/contracts/openapi.yaml
+sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .env.example docs/standards/contracts/openapi.yaml
 docker image inspect --format '{{.Id}}' "$test_project-python:dev" "$test_project-web:dev" "$test_project-verify:latest"
 echo "Acceptance images ready in $((SECONDS - build_started))s"
 

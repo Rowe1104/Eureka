@@ -18,7 +18,7 @@ from eureka.dare.domain.workflow import (
 
 
 def test_every_contract_edge_guard_and_illegal_command() -> None:
-    path = Path("docs/开发基线/contracts/kernel-state-machines.json")
+    path = Path("docs/standards/contracts/kernel-state-machines.json")
     contract = json.loads(path.read_text(encoding="utf8"))["models"]["Task"]
     assert contract["initial"] == TaskState.CREATED
     assert set(contract["terminal"]) == TERMINAL

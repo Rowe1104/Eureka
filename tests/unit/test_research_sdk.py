@@ -17,7 +17,7 @@ def bundle() -> dict[str, Any]:
 
 
 def test_runtime_schema_matches_contract() -> None:
-    contract = Path("docs/开发基线/contracts/evp-plugin.schema.json")
+    contract = Path("docs/standards/contracts/evp-plugin.schema.json")
     assert evp.SCHEMA.schema == json.loads(contract.read_text("utf8"))
 
 

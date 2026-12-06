@@ -8,7 +8,7 @@ Eureka 使用 GitHub PR 上的 **Codex Review** 做首次代码审查和修订�
 2. **请求一次。** 先查 PR 上 Codex 的最新状态。当前 head 已有自动审查或手动请求时沿用该次审查，否则评论 `@codex review`。可追加本次重点，例如 `@codex review 请跟踪同一认领请求在提交成功、回执丢失后重试时的预算分录。` 仓库根目录的 [Code Review Rules](../AGENTS.md#code-review-rules) 给出长期规则。
 3. **核实回执。** 在 PR 的 Codex 审查或机器人维护的摘要中，核对机器人身份、Code review 完成状态和受审提交。Codex 明确报告当前提交无发现，也算完成。记录 head SHA 和回执链接；摘要可能随复审更新。仅有请求、👀、旧 SHA、运行中、失败或额度提示时，状态为待审或受阻。CI 成功和“零条评论”都不足以证明审查完成。
 4. **处理和复审。** 实现者在原线程说明修复位置与验证结果，或给出可核实的反证；协调方确认后解决线程。推送修订后重新核对 head，并按上一步触发或等待该提交的审查。旧意见仍需逐项处理。若连接、权限或额度阻塞，登记原因和恢复条件，恢复后继续 GitHub 审查。本机独立审查 worker 已停用。
-5. **决定能否合并。** 在合并前重新读取 PR head、适用 CI、未解决线程、真实环境验收和所需批准。把最终 SHA、Codex 回执、适用检查和未测范围记入验收记录。负责人或已获授权的协调方在仓库保护与授权范围内执行合并。[研发规范 §8](开发基线/16-研发与Agent开发规范.md)
+5. **决定能否合并。** 在合并前重新读取 PR head、适用 CI、未解决线程、真实环境验收和所需批准。把最终 SHA、Codex 回执、适用检查和未测范围记入验收记录。负责人或已获授权的协调方在仓库保护与授权范围内执行合并。[研发规范 §8](standards/16-研发与Agent开发规范.md)
 
 ## 随改动选择验证场景
 
@@ -17,7 +17,7 @@ Eureka 使用 GitHub PR 上的 **Codex Review** 做首次代码审查和修订�
 | DARE 命令、权限、租约 | 项目 A 的主体引用项目 B 的材料；旧持有者在租约回收后继续写 | 读取与写入均按项目、当前权限和代次裁决。检查拒绝后权威状态与业务副作用。[授权](../tests/integration/test_authority.py) · [租约回收](../tests/integration/test_lease_recovery.py) |
 | 认领、预算、事件 | 两个连接竞争同一任务；成功提交后回执丢失；重复或乱序投递 | 用真实 PostgreSQL 检查唯一有效租约、费用分录、回执及 Outbox。回放投影不应再次产生业务效果。[认领](../tests/integration/test_execution.py) · [预算](../tests/integration/test_budget.py) · [事件](../tests/integration/test_events.py) |
 | Alembic 和持久化 | 两条迁移分别在空库通过；已有部署仅应用其中一支 | 检查合并候选的迁移图。在空库及各受影响的已部署起点升级，对比最终 head、约束和代表性历史行。涉及有意拒绝降级的迁移，核对拒绝后数据及受支持的回退路径。[迁移集成测试](../tests/integration/test_migration_heads.py) |
-| 材料、模型执行器、科学判据 | 受限材料进入模型输入；离线模式触发外部调用；同一样本重算被计为独立确认 | 沿材料来源、版本、执行授权和结果写入逐段核对。冻结后的协议与数据可追溯；报告合成输入、离线执行与真实接入各自的验证范围。[材料](../tests/integration/test_materials.py) · [离线执行器](../tests/integration/test_offline_model.py) · [科研不变量](开发基线/18-系统架构不变量规范.md) |
+| 材料、模型执行器、科学判据 | 受限材料进入模型输入；离线模式触发外部调用；同一样本重算被计为独立确认 | 沿材料来源、版本、执行授权和结果写入逐段核对。冻结后的协议与数据可追溯；报告合成输入、离线执行与真实接入各自的验证范围。[材料](../tests/integration/test_materials.py) · [离线执行器](../tests/integration/test_offline_model.py) · [科研不变量](standards/18-系统架构不变量规范.md) |
 
 从已有测试入手，检查断言是否会在上述故障出现时失败。新功能按对应 DEV 的 INV、SEQ、TC 和验收阶段补充场景。每项验证记录实际命令、环境及 PASS、FAIL 或 NOT RUN。需要数据库锁、迁移、持久化或 S3 证据时，按[开发环境指南](development.md)运行隔离验收，Compose 入口为 `bash tools/check_compose.sh`。
 
@@ -26,3 +26,7 @@ Eureka 使用 GitHub PR 上的 **Codex Review** 做首次代码审查和修订�
 假设版本 A 建立列，版本 B 建立约束，已有部署可能仅处于 A 或 B。审查者应沿两条路径确认升级后两项都存在，并检查回填是否改写历史值。有效意见可以写为：“从已部署版本 B 升级时，这个条件会跳过回填；旧行保留空值，随后添加非空约束会中止部署。可用一条 B 版本历史行验证。” 只有演示空库升级的日志无法覆盖这个场景。
 
 GitHub 集成的设置和触发方式见 [OpenAI Codex Review 文档](https://learn.chatgpt.com/docs/third-party/github)。
+
+## 后续工作包审查
+
+按 [工作包计划](03-无人值守开发计划.md) 核对 MUST、依赖及授权；检查科研假设/Manifest/证据与成果的精确版本、角色隔离、实际预算与冻结判据，严禁自证或假数据。每包整体核收实际 Studio 浏览器路径和候选 SHA；内部切片可按风险组织 PR，不要求每个小改动都交付界面。
