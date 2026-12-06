@@ -2,10 +2,100 @@
 
 import json
 import sys
+from collections.abc import Callable
 from os import environ
+from time import monotonic
 from uuid import uuid4
 
 from check_private import request
+
+
+def check_rounds(workspace: Callable[..., dict], project: str, goal: str) -> None:
+    started = monotonic()
+    # The shell supplies raw rows from the normal study's database.
+    persisted = [json.loads(line) for line in sys.stdin if line.strip()]
+    rounds = {row["ref"]: row for row in persisted if row["snapshot"].get("candidates")}
+    assert len(rounds) >= 3
+    page = workspace("decision_rounds")
+    assert page["project_id"] == project and page["total"] == len(rounds)
+    listing_snapshot = page["snapshot_ref"]
+    seen = set()
+    selected_types = set()
+    blocked = 0
+    candidate_count = 0
+    while True:
+        for summary in page["items"]:
+            ref = summary["decision_ref"]
+            assert ref not in seen
+            seen.add(ref)
+            saved = rounds[ref]
+            snapshot = saved["snapshot"]
+            detail = workspace("decision_rounds", ref=ref)
+            assert detail["project_id"] == saved["project"] == project
+            assert all(detail[key] == value for key, value in summary.items())
+            assert (detail["strategy_ref"], detail["strategy_version"]) == (
+                saved["strategy"],
+                saved["revision"],
+            )
+            assert detail["ranker"] == snapshot.get("ranker", "score@1")
+            assert detail["cost_unit"] == snapshot["primary_unit"]
+            candidates = detail["candidates"]
+            frozen = {entry["intent"]: entry for entry in snapshot["candidates"]}
+            assert len(candidates) == len(frozen)
+            assert {entry["intent_ref"] for entry in candidates} == frozen.keys()
+            candidate_count += len(candidates)
+            for entry in candidates:
+                intent = entry["intent_ref"]
+                candidate = frozen[intent]
+                choice = saved["result"]["intents"][intent]
+                package = candidate["facts"]["package"]
+                assert entry["goal_id"] == goal
+                assert (entry["question"], entry["task_type"]) == (
+                    package["question"],
+                    package["task_type"],
+                )
+                assert (entry["lane"], entry["estimated_cost"]) == (
+                    candidate.get("lane"),
+                    candidate.get("cost"),
+                )
+                assert (
+                    entry["outcome"],
+                    entry["reason"],
+                    entry["score"],
+                    entry["score_parts"],
+                ) == (
+                    choice.get("outcome"),
+                    choice.get("reason_code"),
+                    choice.get("score"),
+                    choice.get("score_parts"),
+                )
+                if entry["outcome"] == "selected":
+                    selected_types.add(entry["task_type"])
+                else:
+                    blocked += 1
+
+            strategy = workspace("methods", kind="strategy", ref=detail["strategy_ref"])
+            assert strategy["project_id"] == project and strategy["kind"] == "strategy"
+            assert (strategy["version_ref"], strategy["version"], strategy["label"]) == (
+                saved["strategy"],
+                saved["revision"],
+                detail["ranker"],
+            )
+            returned = workspace("decision_rounds", ref=ref)
+            assert {k: v for k, v in returned.items() if k != "as_of"} == {
+                k: v for k, v in detail.items() if k != "as_of"
+            }
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+        page = workspace("decision_rounds", cursor=cursor)
+        assert page["snapshot_ref"] == listing_snapshot
+    assert seen == rounds.keys()
+    assert selected_types == {"observe", "rescore", "confirm"} and blocked > 0
+    print(
+        f"M3-11 frozen round round-trip PASS rounds={len(seen)} candidates={candidate_count} "
+        f"elapsed_seconds={monotonic() - started:.3f}"
+    )
 
 
 def main(scenario: str) -> None:
@@ -55,6 +145,7 @@ def main(scenario: str) -> None:
     assert all(
         d["reason"] == "selected_by_policy" and d["task_state"] == "ACCEPTED" for d in selected
     )
+    check_rounds(workspace, project, goal["goal_id"])
     for decision in selected:
         for source in decision["source_versions"]:
             version = workspace("record", ref=source["id"])
