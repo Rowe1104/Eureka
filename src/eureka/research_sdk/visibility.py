@@ -108,6 +108,12 @@ class VisibilityMethod(FrozenMethod):
 
     record_receipt = True
 
+    def __init__(
+        self, project: UUID, snapshot: UUID | None = None, *, stop_reason: str | None = None
+    ) -> None:
+        super().__init__(project, snapshot)
+        self.stop_reason = stop_reason
+
     def validate(self, archive: dict[str, Any], package: dict[str, Any]) -> None:
         from eureka.private_study_setup import archive as base_archive
 
@@ -173,8 +179,11 @@ class VisibilityMethod(FrozenMethod):
             else:
                 counts[arm]["missing" if not row["session"] else "stopped"] += 1
         report = super().analyze(inputs, archive)
+        if self.stop_reason:
+            report["verdict"] = "insufficient"
         return dict(
             **report,
+            batch_stop=self.stop_reason,
             screened=len(data["frame"]),
             zero_opportunity=1,
             counts={"hidden": counts["control"], "visible": counts["candidate"]},
