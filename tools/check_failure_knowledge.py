@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from eureka.dare.domain.authority import Denial
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.private_config import CA
-from eureka.private_runtime import Deployment
+from eureka.private_runtime import Deployment, port
 
 deployment = Deployment.load()
 config = deployment.config
@@ -22,7 +22,11 @@ revision = UUID(sys.argv[1])
 def request(path: str, status: int = 200) -> dict:
     req = Request(
         "https://127.0.0.1:8443/v1/" + path,
-        headers={"Authorization": "Bearer " + config.staff_token.get_secret_value()},
+        headers={
+            "Authorization": "Bearer " + config.staff_token.get_secret_value(),
+            # The socket is in the API container but the private origin uses the published port.
+            "Host": f"127.0.0.1:{port('ARP_PORT')}",
+        },
     )
     try:
         response = urlopen(req, context=tls, timeout=10)
@@ -70,6 +74,6 @@ fact = claims.begin_denial(
     config.ref("staff/grant"),
 )
 claims.confirm_denial(fact, deployment.ledger.append_and_verify(fact))
-request(search, 403)
-request(f"records/{revision}", 403)
+assert request(search, 403)["code"] == "REVOKED"
+assert request(f"records/{revision}", 403)["code"] == "REVOKED"
 print(f"M6 reader grant revoked={config.ref('staff/grant')} query=403 record=403")

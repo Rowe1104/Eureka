@@ -64,6 +64,9 @@ else
     ON (r.project_id,r.result_id,r.event_id)=(k.project_id,k.revision_id,k.event_id)
     JOIN frozen_snapshot f ON f.project_id=k.project_id AND f.id='$snapshot'"
 fi
+measure() { pg "SELECT jsonb_build_array((SELECT count(*) FROM confirmed_unit),(SELECT count(*) FROM experiment_action),
+   (SELECT count(*) FROM run),(SELECT count(*) FROM budget_ledger),(SELECT sum(spent) FROM budget_account),
+   (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM knowledge_revision))"; }
 if [[ $scenario == failed ]]; then
   [[ $(pg "SELECT count(*) FROM task WHERE formal AND state='FAILED'") == 1 ]]
   [[ $(pg "SELECT count(*) FROM domain_event e JOIN task t
@@ -73,8 +76,12 @@ if [[ $scenario == failed ]]; then
   [[ $(pg "SELECT count(*) FROM confirmation_analysis WHERE report->>'batch_stop'='Task.Failed'
         AND report->>'verdict'='insufficient' AND jsonb_array_length(inputs)=128
         AND (report->>'received')::int BETWEEN 1 AND 127") == 1 ]]
-  "${stack[@]}" run --rm -T --no-deps private-study python -m eureka.private_study replay --analysis "$analysis" --snapshot "$snapshot"
+  before=$(measure)
+  cli=("${stack[@]}" run --rm -T --no-deps private-study python -m eureka.private_study replay --analysis "$analysis" --snapshot "$snapshot")
+  result=$("${cli[@]}")
+  [[ $("${cli[@]}") == "$result" && $(measure) == "$before" ]]
   [[ $(pg "SELECT count(*) FROM confirmation_analysis WHERE mode='recompute' AND report->>'new_units'='0'") == 1 ]]
+  echo "$result"
   echo "PASS terminal Run preserves the frozen denominator; snapshot=$snapshot analysis=$analysis"
   exit 0
 fi
@@ -102,9 +109,6 @@ fi
   JOIN source_edge edge ON edge.input_id=src.id JOIN artifact_version result ON result.id=edge.output_id
   JOIN task_validation v ON v.run_id=result.producer_run AND v.passed
   WHERE n.id='$analysis' AND result.producer_run=(n.inputs->0->>'run')::uuid") == 1 ]]
-measure() { pg "SELECT jsonb_build_array((SELECT count(*) FROM confirmed_unit),(SELECT count(*) FROM experiment_action),
-   (SELECT count(*) FROM run),(SELECT count(*) FROM budget_ledger),(SELECT sum(spent) FROM budget_account),
-   (SELECT count(*) FROM evidence_judgment),(SELECT count(*) FROM knowledge_revision))"; }
 before=$(measure)
 cli=("${stack[@]}" run --rm -T --no-deps private-study python -m eureka.private_study replay --analysis "$analysis")
 if bad=$("${cli[@]}" --snapshot 00000000-0000-0000-0000-000000000000 2>&1); then exit 1; fi
