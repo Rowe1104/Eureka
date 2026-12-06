@@ -24,6 +24,10 @@ COPY --from=runtime-dependencies /app/.venv ./.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY tools/enable_dev_worker.py ./tools/enable_dev_worker.py
+COPY docs/开发基线/contracts/openapi.yaml ./arp-openapi.yaml
+RUN install -d -o 65532 -g 65532 -m 0700 /run/eureka-private && \
+    install -d -o 65532 -g 65532 -m 0755 /run/eureka-trust && \
+    touch /run/eureka-private/.volume /run/eureka-trust/.volume
 USER 65532:65532
 
 FROM runtime AS disaster-recovery

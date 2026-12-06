@@ -144,6 +144,7 @@ class IndependentLedger:
         publication = fact.kind == Denial.WITHDRAW_PUBLICATION
         table = "publication_withdrawal" if publication else "deny_pending"
         with psycopg.connect(self.source, connect_timeout=5) as source:
+            source.execute("SELECT set_config('eureka.project_id',%s,true)", (str(fact.project),))
             if _one(source.execute("SELECT lineage FROM recovery_control"))[0] != self.lineage:
                 raise Rejected("ledger_identity_mismatch")
             (record,) = _one(
