@@ -69,7 +69,7 @@ assert request(f"records/{revision}") == historical
 print(f"M6 knowledge withdrawal={retraction} history={revision}")
 
 fact = claims.begin_denial(
-    config.context("manager", "M6 acceptance revoke reader"),
+    config.context("manager", "M6 acceptance revoke reader", expected=1),
     Denial.REVOKE,
     config.ref("staff/grant"),
 )
