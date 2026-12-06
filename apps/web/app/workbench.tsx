@@ -9,6 +9,7 @@ import {
 } from "react";
 import { query, screens, type Row, type Screen } from "./data";
 import { useEssence } from "./essence";
+import { ResearchEvents } from "./events";
 import Governance, { initialDraft } from "./governance";
 import { failure, message, WorkspaceError } from "./messages";
 import { ResearchPage, type Position } from "./research-page";
@@ -16,6 +17,7 @@ import { ResearchPage, type Position } from "./research-page";
 const titles: Record<Screen, string> = {
   goals: "Research goals",
   timeline: "Research timeline",
+  events: "Research events",
   decisions: "Research decisions",
   evidence: "Claims & evidence",
   knowledge: "Research knowledge",
@@ -32,6 +34,7 @@ const groups = [
     name: ["Research", "科研"],
     views: [
       "timeline",
+      "events",
       "goals",
       "decisions",
       "evidence",
@@ -57,6 +60,7 @@ type Session = {
   views: Set<Screen>;
   signal: AbortSignal;
   participation: string | null;
+  eventAuthorization: string | null;
 };
 
 function sessionViews(entry: Row): Set<Screen> {
@@ -65,6 +69,7 @@ function sessionViews(entry: Row): Set<Screen> {
     for (const view of ["timeline", "evidence", "coverage"] as const)
       views.add(view);
   if (entry.can_read_goals === true) views.add("goals");
+  if (typeof entry.event_authorization === "string") views.add("events");
   if (entry.can_read_knowledge === true) views.add("knowledge");
   if (entry.can_read_methods === true) views.add("methods");
   if (entry.can_read_tasks === true) views.add("tasks");
@@ -110,6 +115,8 @@ function Studio({
           !signal.aborted &&
           (entry.project_id !== session.project ||
             entry.identity !== session.name ||
+            (entry.event_authorization ?? null) !==
+              session.eventAuthorization ||
             (entry.can_review === true) !== session.review ||
             (entry.can_publish === true) !== session.publish ||
             views.size !== session.views.size ||
@@ -240,6 +247,13 @@ function Studio({
         ) : (
           <p role="alert">{message(new WorkspaceError("SCOPE_DENIED"), t)}</p>
         )
+      ) : screen === "events" && session.eventAuthorization ? (
+        <ResearchEvents
+          project={session.project}
+          authorization={session.eventAuthorization}
+          request={request}
+          leave={leave}
+        />
       ) : (
         <ResearchPage
           key={screen}
@@ -315,6 +329,10 @@ export default function Workbench({
         review: r.can_review === true,
         publish: r.can_publish === true,
         views,
+        eventAuthorization:
+          typeof r.event_authorization === "string"
+            ? r.event_authorization
+            : null,
         signal: controller.signal,
         participation:
           typeof r.participation_url === "string" &&

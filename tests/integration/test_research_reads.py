@@ -15,15 +15,17 @@ from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.claims import (
     AnalysisMode,
     Assessment,
+    ClaimDraft,
     JudgmentDisposition,
     JudgmentSpec,
     KnowledgeSpec,
 )
+from eureka.dare.postgres import _event
 from eureka.dare.postgres_decisions import PostgresDecisions
 from eureka.dare.postgres_events import EventWorker
 from eureka.research_reads import ResearchReads
 
-from .authority_support import next_command
+from .authority_support import create, next_command
 from .test_arp import CONTRACT, OBJECTS, ORIGIN, Participant, check
 from .test_arp import anyio_backend as anyio_backend
 from .test_arp import participant as participant
@@ -40,6 +42,110 @@ def credential(
     return StaffCredential(
         ctx, digest(token), frozenset(scopes), datetime.now(UTC) + timedelta(hours=1), budget_scopes
     )
+
+
+def test_research_event_cursor_resumes_and_reconciles_authorized_prefix(database: str) -> None:
+    env = _build_env(database)
+    ctx = env.staff_ctx
+    secret, token, other_token = (uuid4().hex for _ in range(3))
+    grants = tuple(credential(ctx, t, (Scope.RESEARCH_READ,)) for t in (token, other_token))
+    reads = ResearchReads(database, ctx.project, secret, grants)
+    draft = ClaimDraft(
+        env.case.goal.id,
+        uuid4(),
+        "Hypothesis",
+        "Prediction",
+        "Synthetic study",
+        "Alternative",
+        "Discriminator",
+        "Synthetic rationale",
+        (env.source_new,),
+    )
+
+    def register(i: int) -> str:
+        return str(
+            env.claims.register_claim(
+                next_command(ctx, 0),
+                replace(draft, family_ref=uuid4(), statement=f"Synthetic hypothesis {i}"),
+            )[1]
+        )
+
+    registered = [register(i) for i in range(23)]
+    first = reads.browser_events(token, "")
+    assert first["event_authorization"] == reads.browser_entry(token)["event_authorization"]
+    assert len(first["items"]) == 20 and first["has_more"] and not first["reset"]
+    # A response lost between pages can be fetched again while new events arrive.
+    new_event = register(24)
+    tail = reads.browser_events(token, first["cursor"])
+    assert reads.browser_events(token, first["cursor"])["items"] == tail["items"]
+    items = first["items"] + tail["items"]
+    actual = [row["event_ref"] for row in items]
+    assert list(dict.fromkeys(actual)) == actual
+    assert all(
+        set(row) == {"event_ref", "event_type", "occurred_at", "version_ref"} for row in items
+    )
+    assert [ref for ref in actual if ref in registered] == registered
+    assert actual[-1] == new_event and not tail["has_more"] and not tail["reset"]
+
+    other = create(database).ctx
+    foreign = ResearchReads(
+        database, other.project, secret, (credential(other, token, (Scope.RESEARCH_READ,)),)
+    )
+    empty = foreign.browser_events(token, "")
+    assert empty["items"] == [] and empty["project_id"] != first["project_id"]
+    for host, access, cursor in (
+        (foreign, token, tail["cursor"]),
+        (reads, other_token, tail["cursor"]),
+        (reads, token, tail["cursor"] + "0"),
+    ):
+        with pytest.raises(Rejected, match="version_conflict"):
+            host.browser_events(access, cursor)
+
+    with psycopg.connect(database) as db:
+        hidden = _seed_artifact(db, ctx.project, env.case.policy, "hidden")
+        hidden_event = _event(
+            db,
+            ctx,
+            event_type="Artifact.Validated",
+            aggregate="artifact",
+            entity=hidden,
+            version=1,
+            policy=env.case.policy,
+            payload={"passed": True},
+        )
+    empty = reads.browser_events(token, tail["cursor"])
+    assert empty["items"] == [] and empty["cursor"] == tail["cursor"] and not empty["reset"]
+
+    # Fault input: a committed event with an occurrence time earlier than the accepted prefix.
+    # This models a writer committing late, without modifying any recorded event.
+    late = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute(
+            """INSERT INTO domain_event(id,project_id,aggregate_type,aggregate_id,aggregate_version,
+                   event_type,occurred_at,correlation_id,actor_ref,policy_version,payload_ref,
+                   payload_bytes,payload_sha256)
+            SELECT %s,project_id,'artifact',%s,1,'Artifact.Validated',
+                   occurred_at-interval '1 microsecond',correlation_id,actor_ref,policy_version,
+                   %s,payload_bytes,payload_sha256 FROM domain_event WHERE id=%s""",
+            (late, env.source_new, uuid4(), actual[0]),
+        )
+        assert reads.browser_events(token, tail["cursor"])["items"] == []
+    replacement = reads.browser_events(token, tail["cursor"])
+    assert replacement["reset"] and replacement["has_more"]
+    remaining = reads.browser_events(token, replacement["cursor"])
+    assert not remaining["reset"] and not remaining["has_more"]
+    rebuilt = [row["event_ref"] for row in replacement["items"] + remaining["items"]]
+    assert rebuilt == [str(late), *actual] and str(hidden_event) not in rebuilt
+
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE grant_record SET row_version=row_version+1 WHERE id=%s", (ctx.grant,))
+    with pytest.raises(Rejected, match="version_conflict"):
+        reads.browser_events(token, remaining["cursor"])
+    assert reads.browser_entry(token)["event_authorization"] != first["event_authorization"]
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE grant_record SET pending=true WHERE id=%s", (ctx.grant,))
+    with pytest.raises(Rejected, match="revoked"):
+        reads.browser_events(token, remaining["cursor"])
 
 
 def test_timeline_graph_coverage_invalidation(database: str) -> None:
