@@ -339,7 +339,7 @@ def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str
     with db.cursor() as cur:
         cur.executemany(
             """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,window_ref,starts_at,ends_at,limit_units)
-                       VALUES (%s,%s,%s,%s,%s,0,%s,'-infinity',%s,%s)""",
+                       VALUES (%s,%s,%s,%s,%s,0,%s,'-infinity',coalesce(%s::timestamptz,'infinity'),%s)""",
             [
                 (
                     project,
@@ -348,7 +348,7 @@ def install_counter(db: Connection, c: PrivateConfig, policy: UUID, version: str
                     scope,
                     unit,
                     c.ref("budget/window"),
-                    c.expires,
+                    c.expires if kind == "resource" else None,
                     limit,
                 )
                 for kind, scope, unit, limit in rows
@@ -407,7 +407,12 @@ def bootstrap() -> UUID:
 def main() -> None:
     try:
         print(f"private_project={bootstrap()}")
-    except (Rejected, ValueError, OSError, psycopg.Error, BotoCoreError, ClientError) as exc:
+    except psycopg.Error as exc:
+        raise SystemExit(
+            f"private_bootstrap_failed reason={type(exc).__name__} "
+            f"sqlstate={exc.sqlstate} constraint={exc.diag.constraint_name}"
+        ) from None
+    except (Rejected, ValueError, OSError, BotoCoreError, ClientError) as exc:
         code = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
         raise SystemExit(f"private_bootstrap_failed reason={code}") from None
 
