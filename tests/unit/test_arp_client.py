@@ -11,6 +11,37 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("invalid", ["count", "limit", "reason", "provenance", "schema"])
+def test_counter_rejects_invalid_recipe_before_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    client = arp_client.Pilot(
+        tmp_path / "session.json", "https://arp.test", "https://objects.test", None
+    )
+    guide = Path(arp_client.__file__).with_name("join.md").read_text("utf-8")
+    template = json.loads(guide.split("```json\n", 1)[1].split("\n```", 1)[0])
+    client.state["consent"] = {
+        "data_scope": {"destination_ref": "@DEST@"},
+        "limits": {"max_upload_bytes": 10 if invalid == "limit" else 1024},
+    }
+    if invalid == "count":
+        template["artifact"]["count"] = 1
+    elif invalid == "reason":
+        template["submit"]["reason"] = "free text"
+    elif invalid == "provenance":
+        template["submit"]["provenance"]["sample_origin_ref"] = "unapproved"
+    elif invalid == "schema":
+        template["upload"]["output_schema_ref"] = template["upload"].pop("schema_ref")
+
+    def no_network(*args: object, **kwargs: object) -> bytes:
+        pytest.fail("Recipe validation must precede network access")
+
+    monkeypatch.setattr(arp_client, "exchange", no_network)
+    with pytest.raises(arp_client.Stopped):
+        client.run("00000000-0000-4000-8000-000000000000", template)
+    assert not client.path.exists()
+
+
 def test_registration_requires_private_handoff(tmp_path: Path) -> None:
     client = arp_client.Pilot(
         tmp_path / "session.json", "https://arp.test", "https://objects.test", None

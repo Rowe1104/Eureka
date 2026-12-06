@@ -1,10 +1,11 @@
-"""Step-at-a-time ARP 1.0 reference client for the public-input counter pilot."""
+"""ARP 1.0 reference client for the public-input counter pilot."""
 
 import argparse
 import hashlib
 import http.client
 import json
 import os
+import re
 import ssl
 import sys
 import tempfile
@@ -25,6 +26,62 @@ class Refused(Stopped):
     def __init__(self, status: int):
         super().__init__(f"HTTP {status}")
         self.status = status
+
+
+def observation(count: int) -> bytes:
+    return json.dumps({"count": count}, separators=(",", ":")).encode()
+
+
+def counter_provenance(observed_at: str) -> Data:
+    return {
+        **dict.fromkeys(
+            (
+                "sample_origin_ref",
+                "batch_ref",
+                "group_ref",
+                "subject_config_ref",
+                "execution_team_ref",
+                "environment_ref",
+            ),
+            "fixture",
+        ),
+        "kind": "original",
+        "first_observed_at": observed_at,
+        "shared_conditions": ["fixture"],
+    }
+
+
+def preflight(value: Data, destination: str, upload_limit: int) -> None:
+    """Support the single published counter recipe and its exact wire field sets."""
+    if value.get("artifact") != {"count": "$count"}:
+        raise Stopped("Artifact must contain only count, filled from the leased context")
+    if len(observation(100)) > upload_limit:
+        raise Stopped("Upload limit cannot fit the counter output for a complete context page")
+    if value.get("upload") != {
+        "binding": "$binding",
+        "task_id": "$task_id",
+        "artifact_kind": "structured_observation",
+        "destination_ref": destination,
+        "media_type": "application/json",
+        "byte_length": "$byte_length",
+        "sha256": "$sha256",
+        "schema_ref": "$output_schema_ref",
+    }:
+        raise Stopped("Invalid artifact initialization template or destination")
+    submission = value.get("submit")
+    if not isinstance(submission, dict) or submission.get("reason") != "completed":
+        raise Stopped("Counter submission reason must be completed")
+    if submission.get("provenance") != counter_provenance("$first_observed_at"):
+        raise Stopped("Counter submission must use the approved fixture provenance")
+    if submission != {
+        "binding": "$binding",
+        "output_schema_ref": "$output_schema_ref",
+        "outcome": "observed",
+        "reason": "completed",
+        "artifact_refs": ["$artifact_ref"],
+        "provenance": counter_provenance("$first_observed_at"),
+    } or set(value) != {"artifact", "upload", "submit"}:
+        raise Stopped("Invalid counter submission template")
 
 
 def origin(value: str) -> str:
@@ -135,6 +192,66 @@ class Pilot:
             del s["pending"]
         return result
 
+    def run(self, task_id: str, template: Data) -> Data:
+        """Preflight before claim and complete the observed counter in this process."""
+        s = self.state
+        task_id = str(UUID(task_id))
+        if "consent" not in s:
+            raise Stopped("Registration required")
+        preflight(
+            template,
+            s["consent"]["data_scope"]["destination_ref"],
+            s["consent"]["limits"]["max_upload_bytes"],
+        )
+        if "task" in s and s["task"]["task_id"] != task_id:
+            raise Stopped("Resume with the original task")
+        # A persisted observation and heartbeat allow retry of any lost write reply.
+        if s.get("completed") != "submit":
+            if "lease" not in s:
+                self.step("claim", task_id)
+            if "run_count" not in s:
+                context = self.step("context", None)
+                lease = s["lease"]
+                items = context["items"]
+                if (
+                    context["task_id"] != task_id
+                    or context["run_id"] != lease["binding"]["run_id"]
+                    or context["context_ref"] != lease["context_ref"]
+                    or len(items) > 100
+                    or [item["ref"] for item in items] != lease["input_refs"]
+                    or any(
+                        hashlib.sha256(item["content"].encode()).hexdigest() != item["sha256"]
+                        for item in items
+                    )
+                ):
+                    raise Stopped("Context does not match the leased material manifest")
+                for item in items:
+                    value = json.loads(item["content"])
+                    if (
+                        not isinstance(value, dict)
+                        or set(value) != {"observation"}
+                        or type(value["observation"]) is not int
+                    ):
+                        raise Stopped("Unexpected counter input; return this pilot task")
+                s["run_count"] = len(items)
+                self.persist()
+            if not s.get("heartbeat_done"):
+                self.step("heartbeat", None)
+            receipt = self.step("submit", str(s["run_count"]))
+        else:
+            receipt = s["receipt"]
+        if not s.get("receipt_verified"):
+            task = self.call("/v1/tasks/" + task_id)
+            if (
+                receipt["state"] != "SUBMITTED"
+                or receipt["task_id"] != task_id
+                or task.get("last_receipt_id") != receipt["receipt_id"]
+            ):
+                raise Stopped("Task detail did not confirm the submission receipt")
+            s["receipt_verified"] = True
+            self.persist()
+        return dict(receipt)
+
     def step(self, action: str, arg: str | None) -> Data:
         s = self.state
         if action == "stop":
@@ -227,6 +344,9 @@ class Pilot:
                 scope = task["required_data_scope"]
                 if (
                     not task["resources"]["claimable"]
+                    or not re.fullmatch(
+                        r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}", task["output_schema_ref"]
+                    )
                     or scope != s["consent"]["data_scope"]
                     or scope["input_mode"] != "public_inputs"
                     or scope["allowed_artifact_kinds"] != ["structured_observation"]
@@ -257,6 +377,7 @@ class Pilot:
             return result
         if action == "heartbeat":
             s["lease"] = self.call(lease_path + "/heartbeat", binding, lease=True)
+            s["heartbeat_done"] = True
             self.persist()
             return {"expires_at": s["lease"]["expires_at"]}
         if action == "release":
@@ -270,6 +391,8 @@ class Pilot:
             if "observed_at" not in s:
                 raise Stopped("Read the authorized context first")
             receipt = self.submit(task_path, int(arg or ""), binding)
+            if "run_count" in s and receipt["run_id"] != binding["run_id"]:
+                raise Stopped("Submission receipt belongs to another Run")
         else:
             raise Stopped("Unknown operation")
         s.update(receipt=receipt, stopped=True, completed=action)
@@ -280,7 +403,7 @@ class Pilot:
 
     def submit(self, task_path: str, count: int, binding: Data) -> Data:
         s = self.state
-        raw = json.dumps({"count": count}, separators=(",", ":")).encode()
+        raw = observation(count)
         if count < 0 or len(raw) > s["consent"]["limits"]["max_upload_bytes"]:
             raise Stopped("Observation outside local limits")
         if s.setdefault("count", count) != count:
@@ -325,17 +448,6 @@ class Pilot:
             )
             s["uploaded"] = True
             self.persist()
-        provenance = dict.fromkeys(
-            (
-                "sample_origin_ref",
-                "batch_ref",
-                "group_ref",
-                "subject_config_ref",
-                "execution_team_ref",
-                "environment_ref",
-            ),
-            "fixture",
-        )
         return self.call(
             task_path + "/submit",
             {
@@ -344,12 +456,7 @@ class Pilot:
                 "reason": "completed",
                 "output_schema_ref": schema,
                 "artifact_refs": [ticket["artifact_ref"]],
-                "provenance": {
-                    **provenance,
-                    "kind": "original",
-                    "first_observed_at": s["observed_at"],
-                    "shared_conditions": ["fixture"],
-                },
+                "provenance": counter_provenance(s["observed_at"]),
             },
             lease=True,
         )
@@ -359,10 +466,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices="register renew list claim context heartbeat submit release stop revoke".split(),
+        choices="register renew list claim context heartbeat submit release stop revoke run".split(),
     )
     parser.add_argument("argument", nargs="?")
+    parser.add_argument("--template", type=Path, help="counter recipe from join.md (run only)")
     args = parser.parse_args()
+    if args.action == "run" and (not args.argument or args.template is None):
+        parser.error("run requires TASK_ID and --template FILE")
+    if args.action != "run" and args.template is not None:
+        parser.error("--template is only used by run")
     try:
         if os.name != "posix":
             raise Stopped("Use a private POSIX directory (Linux, macOS, or WSL)")
@@ -383,7 +495,14 @@ def main() -> int:
                 os.environ["ARP_OBJECTS"],
                 os.environ.get("ARP_CA"),
             )
-            print(json.dumps(client.step(args.action, args.argument), ensure_ascii=True))
+            if args.action == "run":
+                template = json.loads(args.template.read_bytes())
+                if not isinstance(template, dict):
+                    raise Stopped("Expected a JSON counter template object")
+                result = client.run(args.argument, template)
+            else:
+                result = client.step(args.action, args.argument)
+            print(json.dumps(result, ensure_ascii=True))
     except Stopped as exc:
         print(str(exc), file=sys.stderr)
         return 1
