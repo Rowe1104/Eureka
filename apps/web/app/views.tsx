@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { isRow, type Row, type Screen } from "./data";
+import { DecisionRounds } from "./decisions";
 import { Evidence } from "./evidence";
 import { Grid, Fields, useFormat } from "./presentation";
 import { MethodCatalog, type OpenRecord } from "./methods";
@@ -154,6 +155,8 @@ export function View({
   if (screen === "evidence")
     return <Evidence rows={rows} open={(ref) => open("record", ref)} />;
   if (screen === "methods") return <MethodCatalog rows={rows} open={open} />;
+  if (screen === "decision_rounds")
+    return <DecisionRounds rows={rows} open={open} />;
   if (screen === "coverage") return <Coverage rows={rows} />;
   if (screen === "budget") return <Budget rows={rows} />;
   if (screen === "goals")

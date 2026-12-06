@@ -255,6 +255,83 @@ ORDER BY i.recorded_at DESC,i.id
 """
 
 
+# Resolve the decision's own inputs. Joining each intent's latest observation or
+# permit here would alter both historical visibility and the meaning of the comparison.
+_ROUND_CANDIDATES = """
+, readable_proposals AS MATERIALIZED (
+    SELECT p.project_id,p.id
+    FROM research_proposal p
+    JOIN visible proposal ON proposal.id=p.id
+    JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
+    LEFT JOIN domain_event trigger ON (trigger.project_id,trigger.id)=(received.project_id,received.causation_id)
+    WHERE (trigger.event_type IS DISTINCT FROM 'Artifact.Validated'
+        OR EXISTS (SELECT FROM visible v WHERE v.id=trigger.aggregate_id))
+      AND NOT EXISTS (SELECT FROM jsonb_array_elements(p.source_versions) source
+        WHERE NOT EXISTS (SELECT FROM visible v WHERE v.id::text=source->>'id'))
+), readable_candidates AS (
+    SELECT r.id,r.strategy_id,strategy.revision,e.occurred_at,
+        coalesce(r.snapshot->>'ranker','score@1') AS ranker,
+        r.snapshot->>'primary_unit' AS cost_unit,i.id AS intent_id,i.goal_id,
+        i.proposal_id,c AS candidate,r.result->'intents'->i.id::text AS choice
+    FROM decision_round r
+    JOIN domain_event e ON (e.project_id,e.id)=(r.project_id,r.event_id)
+    JOIN decision_policy strategy ON (strategy.project_id,strategy.id)=(r.project_id,r.strategy_id)
+    CROSS JOIN LATERAL jsonb_array_elements(nullif(r.snapshot->'candidates','null')) c
+    JOIN research_intent i ON i.project_id=r.project_id AND i.id::text=c->>'intent'
+    JOIN readable_proposals p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+    WHERE r.project_id=%(project)s AND (%(ref)s::uuid IS NULL OR r.id=%(ref)s)
+      AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements_text(nullif(c#>'{facts,proposals}','null')) linked
+        WHERE NOT EXISTS (SELECT FROM readable_proposals p2 WHERE p2.id::text=linked)
+      )
+      AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements(nullif(c#>'{facts,package,source_versions}','null')) source
+        WHERE NOT EXISTS (SELECT FROM visible v WHERE v.id::text=source->>'id')
+      )
+      AND NOT EXISTS (
+        SELECT FROM (VALUES (c#>>'{facts,observation,source_id}'),(c#>>'{facts,cell,source}')) AS basis(ref)
+        WHERE basis.ref IS NOT NULL AND NOT EXISTS (SELECT FROM visible v WHERE v.id::text=basis.ref)
+      )
+      AND (c#>>'{facts,cell,covered_by}' IS NULL OR EXISTS (
+        SELECT FROM decision_observation o JOIN visible v ON (v.project_id,v.id)=(o.project_id,o.source_id)
+        WHERE o.project_id=r.project_id AND o.event_id::text=c#>>'{facts,cell,covered_by}'
+      ))
+)
+"""
+
+_ROUND_LIST = """
+SELECT DISTINCT id::text AS decision_ref,occurred_at AS recorded_at,
+    strategy_id::text AS strategy_ref,revision AS strategy_version,ranker,cost_unit
+FROM readable_candidates
+ORDER BY recorded_at DESC,decision_ref
+"""
+
+_ROUND_DETAIL = """
+SELECT id::text AS decision_ref,occurred_at AS recorded_at,
+    strategy_id::text AS strategy_ref,revision AS strategy_version,ranker,cost_unit,
+    jsonb_agg(jsonb_build_object(
+        'intent_ref',intent_id,'goal_id',goal_id,'proposal_ref',proposal_id,
+        'question',candidate#>>'{facts,package,question}',
+        'proposal_reason',candidate#>>'{facts,package,reason}',
+        'task_type',candidate#>>'{facts,package,task_type}',
+        'compilation_status',candidate#>>'{facts,status}',
+        'lane',candidate->>'lane','outcome',choice->>'outcome',
+        'reason',choice->>'reason_code','score',choice->'score',
+        'score_parts',choice->'score_parts','estimated_cost',candidate->'cost'
+    ) ORDER BY intent_id) AS candidates
+FROM readable_candidates
+GROUP BY id,occurred_at,strategy_id,revision,ranker,cost_unit
+"""
+
+
+def decision_round_rows(db: Connection, project: UUID, ref: str) -> list[Fields]:
+    with db.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            _VISIBLE + _ROUND_CANDIDATES + (_ROUND_DETAIL if ref else _ROUND_LIST),
+            {"project": project, "levels": ["public", "restricted"], "ref": ref or None},
+        ).fetchall()
+
+
 def research_rows(
     db: Connection, project: UUID, view: ResearchView, levels: list[str], scopes: list[UUID] | None
 ) -> list[Fields]:

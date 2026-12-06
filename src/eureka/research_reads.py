@@ -19,6 +19,7 @@ from eureka.dare.method_views import catalog
 from eureka.dare.postgres import _authorize, _clock, _global, _grants, _project, _retry_contention
 from eureka.dare.research_views import (
     ResearchView,
+    decision_round_rows,
     knowledge_record,
     operations,
     research_events,
@@ -101,6 +102,19 @@ class ResearchReads(OfflineEvidence):
             )
         )
 
+    def decision_rounds(self, bearer: str, cursor: str, ref: UUID | None) -> Fields:
+        return self._read(
+            Call(
+                "decision_rounds",
+                str(self.project),
+                "",
+                bearer,
+                "",
+                {"ref": str(ref) if ref else ""},
+                {"limit": 20, "cursor": cursor},
+            )
+        )
+
     def browser_events(self, bearer: str, cursor: str) -> Fields:
         return self._read(Call("events", str(self.project), "", bearer, "", {}, {"cursor": cursor}))
 
@@ -175,11 +189,12 @@ class ResearchReads(OfflineEvidence):
             grant = _grants(db, ctx)[ctx.grant]
             _authorize(db, ctx, grant, scope)
             if (
-                call.op in ("goals", "decisions", "methods", "knowledge", "events")
+                call.op
+                in ("goals", "decisions", "decision_rounds", "methods", "knowledge", "events")
                 and role != "staff"
             ):
                 raise Rejected("scope_denied")
-            if call.op == "decisions":
+            if call.op in ("decisions", "decision_rounds"):
                 if Scope.OPERATIONS_READ not in scopes:
                     raise Rejected("scope_denied")
                 _authorize(db, ctx, grant, Scope.OPERATIONS_READ)
@@ -239,18 +254,19 @@ class ResearchReads(OfflineEvidence):
                         raise Rejected("unavailable")
                     result["oldest_ready_seconds"] = 0
             else:
-                ref = call.body.get("ref", "") if call.op == "methods" else ""
-                rows = (
-                    catalog(db, ctx, call.body["kind"], ref)
-                    if call.op == "methods"
-                    else research_rows(
+                ref = call.body.get("ref", "") if call.op in ("methods", "decision_rounds") else ""
+                if call.op == "methods":
+                    rows = catalog(db, ctx, call.body["kind"], ref)
+                elif call.op == "decision_rounds":
+                    rows = decision_round_rows(db, ctx.project, ref)
+                else:
+                    rows = research_rows(
                         db,
                         ctx.project,
                         cast(ResearchView, call.op),
                         ["public", "restricted"] if role == "staff" else ["public"],
                         list(allowed) if allowed is not None else None,
                     )
-                )
                 items = [
                     {k: v.isoformat() if isinstance(v, datetime) else v for k, v in row.items()}
                     for row in rows

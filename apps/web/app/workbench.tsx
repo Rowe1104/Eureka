@@ -20,6 +20,7 @@ const titles: Record<Screen, string> = {
   timeline: "Research timeline",
   events: "Research events",
   decisions: "Research decisions",
+  decision_rounds: "Decision rounds",
   evidence: "Claims & evidence",
   knowledge: "Research knowledge",
   coverage: "Observation coverage",
@@ -39,6 +40,7 @@ const groups = [
       "events",
       "goals",
       "decisions",
+      "decision_rounds",
       "evidence",
       "coverage",
       "knowledge",
@@ -84,7 +86,10 @@ function sessionViews(entry: Row): Set<Screen> {
       "executors",
     ] as const)
       views.add(view);
-    if (entry.can_read_goals === true) views.add("decisions");
+    if (entry.can_read_goals === true) {
+      views.add("decisions");
+      views.add("decision_rounds");
+    }
   }
   if (entry.can_review === true || entry.can_publish === true)
     views.add("governance");

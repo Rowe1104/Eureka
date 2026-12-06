@@ -2,11 +2,12 @@ import { isRow, type Row } from "./data";
 import { Fields, Grid, useFormat } from "./presentation";
 
 export type RecordPosition =
-  | { view: "task" | "record" | "knowledge"; ref: string }
+  | { view: "task" | "record" | "knowledge" | "decision_rounds"; ref: string }
   | { view: "methods"; ref: string; kind: string };
 export type OpenRecord = (
   ...target:
-    ["task" | "record" | "knowledge", string] | ["methods", string, string]
+    | ["task" | "record" | "knowledge" | "decision_rounds", string]
+    | ["methods", string, string]
 ) => void;
 
 const kinds: Record<string, [string, string]> = {
