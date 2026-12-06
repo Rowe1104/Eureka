@@ -1,0 +1,83 @@
+# Use with -f compose.yaml -f compose.private.yaml (without the HTTP development override).
+x-runtime: &runtime
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: ${POSTGRES_DB:?set the private database name}
+  VAULT_HOST: deny-vault
+  S3_ENDPOINT: http://objects:8333
+  AWS_EC2_METADATA_DISABLED: "true"
+
+x-private-app: &private-app
+  image: ${COMPOSE_PROJECT_NAME}-python:dev
+  init: true
+  security_opt: [no-new-privileges:true]
+  volumes: [private-config:/run/eureka-private:ro]
+  environment:
+    <<: *runtime
+    AWS_ACCESS_KEY_ID: ${MATERIAL_ACCESS_KEY:?set the material proxy identity}
+    AWS_SECRET_ACCESS_KEY: ${MATERIAL_SECRET_KEY:?set the material proxy credential}
+    ARP_PORT: ${ARP_PORT:-18443}
+    ARP_OBJECTS_PORT: ${ARP_OBJECTS_PORT:-18444}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    material-buckets:
+      condition: service_completed_successfully
+    deny-vault:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-m", "eureka.private_runtime", "probe"]
+    interval: 5s
+    timeout: 10s
+    retries: 12
+
+services:
+  deny-vault:
+    profiles: !reset []
+    environment:
+      POSTGRES_DB: deny
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "vault_provisioner", "-d", "deny"]
+
+  private-bootstrap:
+    profiles: [bootstrap]
+    image: ${COMPOSE_PROJECT_NAME}-python:dev
+    build:
+      context: .
+      target: runtime
+    init: true
+    security_opt: [no-new-privileges:true]
+    command: ["python", "-m", "eureka.private_bootstrap"]
+    networks: [database, storage, vault]
+    volumes: [private-config:/run/eureka-private]
+    environment:
+      <<: *runtime
+      POSTGRES_USER: ${POSTGRES_USER:?set the private provisioning identity}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set the private provisioning credential}
+      TEST_VAULT_PASSWORD: ${TEST_VAULT_PASSWORD:?set a separate ledger provisioning credential}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set the storage provisioning identity}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set the storage provisioning credential}
+
+  api:
+    <<: *private-app
+    command: ["python", "-m", "eureka.private_runtime", "api"]
+    networks: [frontend, database, storage, vault]
+    ports: ["127.0.0.1:${ARP_PORT:-18443}:8443"]
+
+  private-objects:
+    <<: *private-app
+    command: ["python", "-m", "eureka.private_runtime", "objects"]
+    networks: [database, storage, vault]
+    ports: ["127.0.0.1:${ARP_OBJECTS_PORT:-18444}:8443"]
+
+  web:
+    ports: ["127.0.0.1:${WEB_PORT:-3000}:3000"]
+    volumes: [private-config:/run/eureka-private:ro]
+    environment:
+      EUREKA_WORKSPACE_ORIGIN: https://api:8443
+      NODE_EXTRA_CA_CERTS: /run/eureka-private/ca.pem
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  private-config:

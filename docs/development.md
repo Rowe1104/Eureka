@@ -171,3 +171,68 @@ PR 代码审查通过 GitHub Codex Review 完成。触发、复审和最终提�
 仅测试装配调用 `claim → stage_result → submit`。模拟程序计数已发放的输入，受控的固定程序统计这些输入中的词数。两者只接收租约授权的上下文，宿主持有材料代理并校验提交。重试沿用原命令 ID；数据与来源落在同一提交事务中。测试使用合成任务、同意与许可，真实选题属于 DEV-013，外部 ARP 适配属于 DEV-021。
 
 复验使用 `pytest -v tests/integration/test_executors.py`（真实 PostgreSQL 16 和版本化 S3），或运行 `bash tools/check_compose.sh`。含执行器配置或 Run 记录的数据库拒绝降级。应用回退时保留迁移头、数据库和对象卷，采用后续向前迁移修复。
+## DEV-028 M1 私有运行
+
+使用一个新的 Compose 项目名和独立本地卷。此入口运行内置的合成计数项目，提供一个只读/审查操作员、一个普通任务授权主体以及独立的扫描身份。完整测试栈继续使用原开发入口。以下命令在 Linux、macOS 或 WSL 的 POSIX shell 中执行，Docker Compose 须支持覆盖文件的 `!reset`。
+
+```bash
+umask 077
+mkdir -p .local
+cp .env.example .local/private.env
+```
+
+在 `.local/private.env` 中将 PostgreSQL、事件 Worker、Recovery、S3 管理、S3 材料代理和拒绝账本密码换成各自独立的随机值。S3 管理身份与材料代理身份须使用不同 access key。`TEST_VAULT_PASSWORD` 是基础 Compose 沿用的拒绝账本初始化配置名。Compose 项目仅用于这个私有环境。ARP 缺省端口是 `18443` 和 `18444`，Web 缺省端口是 `3000`，均绑定到 `127.0.0.1`。通过 `ARP_PORT`、`ARP_OBJECTS_PORT`、`WEB_PORT` 可调整端口。
+
+```bash
+private=(docker compose --env-file .local/private.env -f compose.yaml -f compose.private.yaml -p eureka-private)
+"${private[@]}" up --build --detach --wait postgres objects deny-vault migrate material-buckets
+"${private[@]}" run --rm --no-deps private-bootstrap
+"${private[@]}" up --build --detach --wait
+"${private[@]}" exec -T api python -m eureka.private_runtime status
+```
+
+引导在 PostgreSQL 中通过已授权内核命令建立项目、许可、初始目标和到期观察窗，并装入固定版本的合成方法、策略及有限资源。运行时以既有 Outbox Worker 和 Recovery 决策扫描消费已提交事件。Reference client 完成授权注册后，扫描按真实匹配和预算发出许可。引导可原样重试。已初始化时只核对项目、配置和账本绑定，不续期、不授予新权限，也不改写旧版本。保留配置卷，主库、S3 与拒绝账本卷；任一丢失应停止并检查安装记录。
+
+### 登录、授权与提交
+
+在私有终端执行下面的命令，将两个凭证文件和证书存到与其他会话分开的目录。两个凭证分别用于 Essence 登录和 `/participate` 授权。短票也须在该目录内用仅本人可读的权限保存。浏览器需信任该本地证书方可访问 HTTPS 授权页。
+
+```bash
+mkdir -m 700 .local/private-client
+"${private[@]}" exec -T api python -m eureka.private_runtime ca > .local/private-client/ca.pem
+"${private[@]}" exec -T api python -m eureka.private_runtime browser-code > .local/private-client/browser-code
+"${private[@]}" exec -T api python -m eureka.private_runtime owner-token > .local/private-client/owner-token
+export ARP_STATE="$PWD/.local/private-client"
+export ARP_CA="$ARP_STATE/ca.pem"
+export ARP_ORIGIN=https://127.0.0.1:18443 ARP_OBJECTS=https://127.0.0.1:18444
+curl --cacert "$ARP_CA" "$ARP_ORIGIN/readyz"
+```
+
+在 `http://127.0.0.1:3000/studio` 输入 `browser-code`，验证实际项目时间线、运行和预算可见。打开 `https://127.0.0.1:18443/participate`，核对合成范围，输入 `owner-token`，批准一次并保存 `handoff.json`。从已安装项目的 Python 3.12 环境执行以下步骤。`list` 可能需要等一个决策扫描周期，领取时使用 `list` 返回的 `task_id`。
+
+```bash
+chmod 600 "$ARP_STATE/handoff.json"
+python -m eureka.arp_client register
+python -m eureka.arp_client list
+python -m eureka.arp_client claim <task_id>
+python -m eureka.arp_client context
+python -m eureka.arp_client submit 1
+python -m eureka.arp_client revoke
+```
+
+合成任务提交状态是 `SUBMITTED`。本切片没有自动独立验证和后续多轮科研。管理、授权和客户端的代次由现有内核校验；停止或撤权后的恢复遵循已有流程。`/healthz` 表示进程存活，`/readyz` 检查迁移头、配置/持久项目、确切 S3 源版本与独立账本。授权的 Studio 运行面板和容器 `status` 命令提供研究状态；无可领任务可处于正常等待。认证、上传和材料均不走普通访问日志。
+
+### 同卷重启和回退
+
+先停止接入流量，再关停其余容器。合成客户端应先提交、释放或停止。在途租约的失联与到期由 Recovery 按现有规则处理。保留所有命名卷、原环境文件和项目名。
+
+```bash
+"${private[@]}" stop web api private-objects
+"${private[@]}" down --timeout 10
+"${private[@]}" up --detach --wait
+"${private[@]}" exec -T api python -m eureka.private_runtime status
+```
+
+重启后登录同一项目核对原任务和观察源。回退时关闭私有栈，保留这些卷，使用上一个已批准的构建和独立的开发项目名。M1 没有新的数据库迁移，历史账本和对象版本随原卷保留。数据库或对象事故的复原走 DEV-027 配对恢复；此本地宿主的卷隔离不代表生产故障域隔离。引导身份有效期为 30 日，证书有效期为一年，长期续期与灾难恢复后的私有部署重绑定留待独立运行工作。
+
+`bash tools/check_private_compose.sh` 在独立 Compose 项目运行空库引导、真实登录领交与同卷复验，也是现有 Compose Actions 的新增步骤。验收只使用合成内容和无外部模型的计量路径。M2 多轮、M3-min 的扩展联调、M4 独立参与者和相应 C1/C2/G0-D 另行核收。
