@@ -31,13 +31,21 @@ from eureka.dare.postgres import _authorize, _one
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_confirmation import PostgresConfirmation, _snapshot
 from eureka.dare.postgres_execution import PostgresExecution
-from eureka.dare.postgres_methods import method_proposal
+from eureka.dare.postgres_methods import PostgresMethods, method_proposal
 from eureka.dare.postgres_research import PostgresResearch, _sources
 from eureka.dare.postgres_sessions import PostgresSessions
+from eureka.executors import stage_result
 from eureka.private_config import STUDY_STATE
 from eureka.private_runtime import Deployment
 from eureka.private_study_setup import StudyInput
 from eureka.research_sdk import visibility
+from eureka.research_sdk.private_method import (
+    CONFIGURATION_LAB,
+    CONFIGURATION_PROTOCOL,
+    CONFIGURATION_RELEASE,
+    CONFIGURATION_TASK,
+    CONFIGURATION_TRIAL_COUNT,
+)
 from eureka.synthetic_proposer import (
     ALTERNATIVES,
     ResearchContext,
@@ -85,6 +93,7 @@ class Study(PostgresResearch):
         self.execution = PostgresExecution(pg, self.store)
         self.claims = PostgresClaims(pg)
         self.failure_visibility = False
+        self.configuration_lab = False
         self.confirmation = PostgresConfirmation(pg, paired_counter)
         self.sessions = PostgresSessions(pg, self.c.evidence_key.get_secret_value().encode())
 
@@ -92,10 +101,18 @@ class Study(PostgresResearch):
         self.deployment.check()
         ctx = self.c.context("researcher")
         with self._authorized(ctx, Scope.READ) as (db, _, _):
-            (protocol,) = _one(
+            protocol, self.configuration_lab = _one(
                 db.execute(
-                    "SELECT protocol FROM research_pack WHERE project_id=%s AND id=%s",
-                    (ctx.project, self.c.ref("study/pack")),
+                    """SELECT protocol, EXISTS(SELECT FROM method_lab l WHERE l.project_id=p.project_id
+                        AND (l.goal_id,l.phase,l.template_id,l.source_id)=(%s,'pilot',%s,%s))
+                        FROM research_pack p WHERE p.project_id=%s AND p.id=%s""",
+                    (
+                        self.c.ref("goal"),
+                        self.c.ref("study/template/" + CONFIGURATION_LAB),
+                        self.c.ref("study/source"),
+                        ctx.project,
+                        self.c.ref("study/pack"),
+                    ),
                 )
             )
         self.failure_visibility = protocol == visibility.PROTOCOL
@@ -332,10 +349,11 @@ class Study(PostgresResearch):
         ctx = replace(self.c.context("program"), grant=self.program_grant)
         task = UUID(job.payload["task"])
         with self._authorized(ctx, Scope.READ) as (db, _, _):
-            state, owner, run, lease, generation, version, workflow, name = _one(
+            state, owner, run, lease, generation, version, workflow, name, method_stage = _one(
                 db.execute(
                     """
-                SELECT p.state,l.actor_id,r.id,r.lease_id,r.attempt_no,p.task_version,t.workflow_id,i.package->>'task_type'
+                SELECT p.state,l.actor_id,r.id,r.lease_id,r.attempt_no,p.task_version,t.workflow_id,
+                       i.package->>'task_type',i.package->>'method_stage'
                 FROM research_permit p JOIN task t ON (t.project_id,t.id)=(p.project_id,p.task_id)
                 JOIN research_intent i ON (i.project_id,i.id)=(p.project_id,p.intent_ref)
                 LEFT JOIN run r ON (r.project_id,r.id)=(p.project_id,p.consumed_run) AND r.state<>'closed'
@@ -344,6 +362,8 @@ class Study(PostgresResearch):
                     (ctx.project, job.entity, self.c.ref("goal")),
                 )
             )
+        if method_stage and (name != CONFIGURATION_TASK or method_stage not in ("trial", "pilot")):
+            raise Rejected("unsupported_study_method")
         if state == "ISSUED":
             offer = self.execution.get_task(ctx, task)
             if not offer.claim or offer.claim.permit != job.entity:
@@ -357,6 +377,19 @@ class Study(PostgresResearch):
             return "permit_closed"
         claimed = version + 1
         live = self.cmd("program", job, "output", claimed)
+        if method_stage:
+            ticket = stage_result(self.execution, live, workflow, task, attempt)
+            self.execution.submit_report(
+                self.cmd("program", job, "submit", claimed),
+                workflow,
+                task,
+                attempt,
+                (ticket,),
+                "observed",
+                "bounded configuration identity measurement",
+                {"manifest_run": str(attempt.run), "method_stage": method_stage},
+            )
+            return "submitted"
         issued = (
             self.execution.context(live, workflow, task, attempt) if name != "confirm" else None
         )
@@ -438,9 +471,9 @@ class Study(PostgresResearch):
         task, run = job.entity, UUID(job.payload["run"])
         ctx = self.c.context("validator")
         with self._authorized(ctx, Scope.RESEARCH_READ) as (db, _, _):
-            workflow, name = _one(
+            workflow, name, method_stage = _one(
                 db.execute(
-                    """SELECT t.workflow_id,i.package->>'task_type'
+                    """SELECT t.workflow_id,i.package->>'task_type',i.package->>'method_stage'
                 FROM task t JOIN decision_task d ON (d.project_id,d.task_id)=(t.project_id,t.id)
                 JOIN research_intent i ON (i.project_id,i.id)=(d.project_id,d.intent_id)
                 WHERE t.project_id=%s AND t.id=%s""",
@@ -468,15 +501,22 @@ class Study(PostgresResearch):
                         (ctx.project, run),
                     )
                 )[0]
-            expected = (
-                (data["screened"] if name == "observe" else completed)
-                if self.failure_visibility
-                else {
+            if method_stage:
+                if name != CONFIGURATION_TASK or method_stage not in ("trial", "pilot"):
+                    raise Rejected("unsupported_study_method")
+                expected = (
+                    CONFIGURATION_TRIAL_COUNT
+                    if method_stage == "trial"
+                    else (1 if StudyInput.model_validate(data).comparable else -1)
+                )
+            elif self.failure_visibility:
+                expected = data["screened"] if name == "observe" else completed
+            else:
+                expected = {
                     "observe": data["current_score"] - data["previous_score"],
                     "rescore": data["current"] - data["previous"],
                     "confirm": completed,
                 }[name]
-            )
             passed = (
                 parents == [(self.c.ref("study/source"),)]
                 and json.loads(raw) == {"count": expected}
@@ -523,15 +563,19 @@ class Study(PostgresResearch):
             return "validation_failed"
         ctx = self.c.context("researcher")
         with self._authorized(ctx, Scope.RESEARCH_READ) as (db, _, _):
-            name, snapshot, question = _one(
+            name, snapshot, question, method_stage = _one(
                 db.execute(
-                    """SELECT i.package->>'task_type',i.package->>'snapshot',g.question
+                    """SELECT i.package->>'task_type',i.package->>'snapshot',g.question,i.package->>'method_stage'
                 FROM decision_task d JOIN research_intent i ON (i.project_id,i.id)=(d.project_id,d.intent_id)
                 JOIN research_goal g ON (g.project_id,g.id)=(i.project_id,i.goal_id)
                 WHERE d.project_id=%s AND d.task_id=%s""",
                     (ctx.project, UUID(job.payload["task"])),
                 )
             )
+        if method_stage:
+            # A validation result is input to independent method review. Keep the
+            # original comparison waiting, even after a successfully delivered pilot.
+            return "method_result_ready"
         version, raw = self.material("researcher", job.entity)
         count = int(json.loads(raw)["count"])
         source = self.c.ref("study/source")
@@ -572,7 +616,15 @@ class Study(PostgresResearch):
             data = StudyInput.model_validate_json(original)
             body = self.proposer.propose(
                 ResearchContext(
-                    question, source, sv, job.entity, version, count, name, data.comparable
+                    question,
+                    source,
+                    sv,
+                    job.entity,
+                    version,
+                    count,
+                    name,
+                    data.comparable,
+                    self.configuration_lab,
                 )
             )
         # Only this immutable source and a single bounded next experiment were delegated.
@@ -967,6 +1019,36 @@ class Study(PostgresResearch):
                 )
             return gaps
 
+    def propose_configuration_method(self, intent: UUID, number: int) -> dict[str, Any]:
+        self.deployment.check_denials()
+        report = next(
+            (
+                gap
+                for gap in self.method_gaps()
+                if gap["intent"] == intent and gap["protocol"] == CONFIGURATION_PROTOCOL
+            ),
+            None,
+        )
+        candidate = report["candidate"] if report else None
+        if not report or not candidate or candidate["missing_capability"] != CONFIGURATION_TASK:
+            raise Rejected("configuration_gap_required")
+        method = self.c.ref(f"study/method/{intent}")
+        version = (
+            UUID(candidate["proposal_ref"])
+            if number == 1
+            else self.c.ref(f"study/method-proposal/{intent}/{number}")
+        )
+        ctx = replace(
+            self.c.context("researcher", f"propose-configuration-method/{version}"),
+            causation_id=report["proposal_event"],
+        )
+        event = PostgresMethods(self._conninfo).propose(
+            ctx, intent, method, version, number, CONFIGURATION_RELEASE
+        )
+        return dict(
+            method=method, version=version, number=number, plan=CONFIGURATION_RELEASE, event=event
+        )
+
     def metrics(self) -> dict[str, Any]:
         ctx = self.c.context("staff")
         with self._authorized(ctx, Scope.OPERATIONS_READ, allow_paused=True) as (db, _, _):
@@ -1074,13 +1156,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("run", "check", "status", "replay", "reuse", "method-gaps"),
+        choices=("run", "check", "status", "replay", "reuse", "method-gaps", "method-propose"),
         default="run",
         nargs="?",
     )
     parser.add_argument("--analysis", type=UUID)
     parser.add_argument("--snapshot", type=UUID)
     parser.add_argument("--knowledge", type=UUID)
+    parser.add_argument("--intent", type=UUID)
+    parser.add_argument("--version", type=int, default=1)
     args = parser.parse_args()
     command = args.command
     app = Study(Deployment.load(), SyntheticProposer())
@@ -1104,6 +1188,16 @@ def main() -> None:
         app.check()
         app.deployment.check_denials()
         print(json.dumps(app.method_gaps(), default=str))
+        return
+    if command == "method-propose":
+        if not args.intent:
+            parser.error("method-propose requires --intent")
+        app.check()
+        try:
+            result = app.propose_configuration_method(args.intent, args.version)
+        except Rejected as exc:
+            raise SystemExit(f"method_propose_failed reason={exc}") from None
+        print(json.dumps(result, default=str))
         return
     if command == "status":
         app.deployment.check()

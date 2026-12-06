@@ -22,8 +22,19 @@ from eureka.dare.postgres import (
     _request,
     _retry_contention,
 )
+from eureka.dare.postgres_publications import require_human
 from eureka.dare.postgres_research import MethodBinding, _goal, _pack, _record, _sources
-from eureka.research_sdk.private_method import declaration, signed_plan
+from eureka.research_sdk.private_method import (
+    CONFIGURATION_EXPECTED,
+    CONFIGURATION_LAB,
+    CONFIGURATION_OPERATION,
+    CONFIGURATION_PROTOCOL,
+    CONFIGURATION_RELEASE,
+    CONFIGURATION_TASK,
+    CONFIGURATION_TRIAL_COUNT,
+    declaration,
+    signed_plan,
+)
 
 
 def method_proposal(
@@ -87,6 +98,8 @@ def _lab(db: Connection, project: UUID, goal: UUID, pkg: dict[str, Any], phase: 
         or len(pkg["source_versions"]) != 1
         or pkg["source_versions"][0]["id"] != str(row[1])
         or pkg["source_versions"][0]["visibility"] != "public"
+        or (row[0] == CONFIGURATION_LAB)
+        != ((pkg["protocol"], pkg["task_type"]) == (CONFIGURATION_PROTOCOL, CONFIGURATION_TASK))
     ):
         raise Rejected("method_lab_unavailable")
     if pkg.get("template"):
@@ -140,6 +153,8 @@ def _compile_version(
 ) -> UUID:
     goal, pkg, _ = _gap(db, ctx, intent, policy)
     phase: Literal["pilot", "formal"] = "formal" if stage == "formal" else "pilot"
+    if phase == "formal" and spec["outcome_rules_ref"] == CONFIGURATION_OPERATION:
+        raise Rejected("method_pilot_only")
     tpl = _lab(db, ctx.project, goal, pkg, phase)
     workflow, _, pack_id, _, head = _goal(db, ctx, goal)
     if head.state != "active":
@@ -228,6 +243,7 @@ class PostgresMethods(PostgresAuthority):
                 proposal=proposal,
                 spec=spec,
                 manifest=bundle["manifest"],
+                **({"plan": bundle["private_plan"]} if "private_plan" in bundle else {}),
                 history=[
                     dict(ordinal=n, state=s, actor=a, event=e, record=r) for n, s, a, e, r in rows
                 ],
@@ -266,6 +282,12 @@ class PostgresMethods(PostgresAuthority):
 
         def apply(db: Connection, policy: UUID) -> UUID:
             goal, pkg, claim = _gap(db, ctx, intent, policy)
+            configuration_gap = (pkg["protocol"], pkg["task_type"]) == (
+                CONFIGURATION_PROTOCOL,
+                CONFIGURATION_TASK,
+            )
+            if configuration_gap != (release == CONFIGURATION_RELEASE):
+                raise Rejected("method_plan_mismatch")
             _lab(db, ctx.project, goal, pkg, "pilot")
             if (
                 ctx.expected_version != 0
@@ -337,6 +359,8 @@ class PostgresMethods(PostgresAuthority):
                 or ordinal != ctx.expected_version
             ):
                 raise Rejected("version_conflict")
+            if spec["outcome_rules_ref"] == CONFIGURATION_OPERATION:
+                require_human(db, ctx)
             if action != "revoke" and (ctx.actor == author or reviewer_team == author_team):
                 raise Rejected("independent_method_review")
             states = {
@@ -457,25 +481,37 @@ class PostgresMethods(PostgresAuthority):
             ).fetchall()
             if len(row) != 1 or row[0][1] != ctx.expected_version or not row[0][5]:
                 raise Rejected("method_trial_evidence_required")
-            _, _, out, sha, artifact, entries, validated = row[0]
-            passed = (
-                validated
-                and out.get("positive") == 1
-                and out.get("negative") == -1
-                and sha == result_digest(out)
+            spec, _, out, sha, artifact, entries, validated = row[0]
+            configuration = spec["outcome_rules_ref"] == CONFIGURATION_OPERATION
+            if configuration:
+                require_human(db, ctx)
+            checks_pass = (
+                out.get("checks") == CONFIGURATION_EXPECTED
+                and out.get("count") == CONFIGURATION_TRIAL_COUNT
+                if configuration
+                else out.get("positive") == 1 and out.get("negative") == -1
             )
+            passed = validated and checks_pass and sha == result_digest(out)
             record = dict(
                 kind="method_validation",
                 project_ref=str(ctx.project),
                 method_version_ref=str(version),
                 run_refs=[str(run)],
-                positive_fixture_ref="binary.0-1@1",
-                negative_fixture_ref="binary.1-0@1",
+                positive_fixture_ref=(
+                    "configuration-identity.positive@1" if configuration else "binary.0-1@1"
+                ),
+                negative_fixture_ref=(
+                    "configuration-identity.negative-unknown@1" if configuration else "binary.1-0@1"
+                ),
                 security_test_ref="signed-evp-bounded@1",
                 resource_report_ref=str(run),
                 reviewer_ref=str(ctx.actor),
                 outcome="pass" if passed else "fail",
-                reason="Independent signed pair fixture comparison",
+                reason=(
+                    "Independent configuration identity fixture comparison"
+                    if configuration
+                    else "Independent signed pair fixture comparison"
+                ),
             )
             event = _history(
                 db,

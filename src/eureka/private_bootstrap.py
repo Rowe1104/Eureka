@@ -46,9 +46,10 @@ from eureka.private_config import (
     database,
     objects,
 )
-from eureka.private_study_setup import StudyInput
+from eureka.private_study_setup import CONFIGURATION_ATTEMPTS, StudyInput
 from eureka.private_study_setup import install as install_study
 from eureka.research_sdk import visibility
+from eureka.research_sdk.private_method import CONFIGURATION_LAB, CONFIGURATION_RELEASE
 
 RULES = {
     "required_capabilities": ["observe"],
@@ -225,13 +226,20 @@ def source_version(config: PrivateConfig, name: str = "source", data: bytes = SO
 
 
 def manifest_digest(
-    study: StudyInput | None, action_limit: int, *, failure_visibility: bool = False
+    study: StudyInput | None,
+    action_limit: int,
+    *,
+    failure_visibility: bool = False,
+    method_trial: bool = False,
 ) -> str:
     if failure_visibility:
         return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
     if study is None:
         return _digest(["private-counter", 1, RULES, CAPS])
-    return _digest(["private-paired-study", 1, study.model_dump(), action_limit, RULES])
+    inputs = ["private-paired-study", 1, study.model_dump(), action_limit, RULES]
+    if method_trial:
+        inputs.extend((CONFIGURATION_RELEASE, CONFIGURATION_ATTEMPTS))
+    return _digest(inputs)
 
 
 def install_project(
@@ -241,6 +249,7 @@ def install_project(
     study: StudyInput | None,
     action_limit: int,
     failure_visibility: bool,
+    method_trial: bool,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -267,7 +276,12 @@ def install_project(
     commands.create_project(
         manager,
         Manifest(
-            manifest_digest(study, action_limit, failure_visibility=failure_visibility),
+            manifest_digest(
+                study,
+                action_limit,
+                failure_visibility=failure_visibility,
+                method_trial=method_trial,
+            ),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
         ),
@@ -306,9 +320,27 @@ def install_project(
     )
     if study is not None or failure_visibility:
         goal = install_study(
-            db, config, commands, policy, RULES, study, action_limit, source_version
+            db,
+            config,
+            commands,
+            policy,
+            RULES,
+            study,
+            action_limit,
+            source_version,
+            method_trial=method_trial,
         )
     created = commands.create_goal(config.context("manager", "create goal"), goal)
+    if method_trial:
+        db.execute(
+            "INSERT INTO method_lab VALUES (%s,%s,'pilot',%s,%s)",
+            (
+                project,
+                goal.id,
+                config.ref("study/template/" + CONFIGURATION_LAB),
+                config.ref("study/source"),
+            ),
+        )
     commands.mark_window_due(
         config.context("manager", "initial window", 1), goal.id, SUBJECT, WINDOW, created
     )
@@ -397,8 +429,14 @@ def install_counter(
 
 
 def bootstrap(
-    study: StudyInput | None = None, action_limit: int = 2, *, failure_visibility: bool = False
+    study: StudyInput | None = None,
+    action_limit: int = 2,
+    *,
+    failure_visibility: bool = False,
+    method_trial: bool = False,
 ) -> UUID:
+    if method_trial and (study is None or study.comparable or failure_visibility):
+        raise Rejected("configuration_lab_requires_synthetic_gap")
     if failure_visibility:
         if study is not None or action_limit != 2:
             raise Rejected("visibility_bootstrap_conflict")
@@ -420,7 +458,12 @@ def bootstrap(
                 "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
                 (project,),
             ).fetchone() != (
-                manifest_digest(study, action_limit, failure_visibility=failure_visibility),
+                manifest_digest(
+                    study,
+                    action_limit,
+                    failure_visibility=failure_visibility,
+                    method_trial=method_trial,
+                ),
             ):
                 raise Rejected("study_bootstrap_conflict")
             return project
@@ -455,7 +498,13 @@ def bootstrap(
                 )
             )
         return install_project(
-            db, config, source_version(config), study, action_limit, failure_visibility
+            db,
+            config,
+            source_version(config),
+            study,
+            action_limit,
+            failure_visibility,
+            method_trial,
         )
 
 
@@ -472,9 +521,14 @@ def main() -> None:
             "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
+        parser.add_argument(
+            "--configuration-lab",
+            action="store_true",
+            help="provision a bounded method lab for an isolated synthetic gap",
+        )
         args = parser.parse_args()
         print(
-            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility)}"
+            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility, method_trial=args.configuration_lab)}"
         )
     except psycopg.Error as exc:
         raise SystemExit(

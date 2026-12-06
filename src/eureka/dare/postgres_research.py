@@ -149,14 +149,18 @@ def _valid_caps(caps: object) -> bool:
     )
 
 
-def _binding(db: Connection, project: UUID, pack: Pack, step: Step) -> tuple[str, dict[str, Any]]:
+def _binding(
+    db: Connection, project: UUID, pack: Pack, step: Step, *, private: bool = False
+) -> tuple[str, dict[str, Any]]:
     row = db.execute(
         """SELECT t.id,t.output_schema,t.requirements,t.max_seconds,t.caps,
         m.id,m.spec_sha256 FROM research_template t LEFT JOIN approved_method m
         ON (m.project_id,m.id,m.protocol,m.policy_id,m.phase,m.output_schema)=
            (t.project_id,t.method_id,t.protocol,t.policy_id,t.phase,t.output_schema)
-        WHERE (t.project_id,t.policy_id,t.protocol,t.task_type,t.phase)=(%s,%s,%s,%s,%s)""",
-        (project, pack.policy_id, pack.protocol, step.task_type, step.phase),
+        WHERE (t.project_id,t.policy_id,t.protocol,t.task_type,t.phase)=(%s,%s,%s,%s,%s)
+        AND (%s OR NOT EXISTS(SELECT FROM method_lab l
+            WHERE (l.project_id,l.template_id)=(t.project_id,t.id)))""",
+        (project, pack.policy_id, pack.protocol, step.task_type, step.phase, private),
     ).fetchone()
     if row is None:
         return "missing_template", {}
@@ -243,7 +247,7 @@ def _compile(
     for step in steps:
         deps = sorted({compiled[key] for key in step.depends_on})
         lookup = replace(step, task_type=private.template_type) if private else step
-        status, binding = _binding(db, ctx.project, pack, lookup)
+        status, binding = _binding(db, ctx.project, pack, lookup, private=private is not None)
         if private:
             if status != "compiled":
                 raise Rejected("method_lab_unavailable")

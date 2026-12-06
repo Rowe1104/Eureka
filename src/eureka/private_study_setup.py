@@ -20,7 +20,14 @@ from eureka.dare.postgres import _digest
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.private_config import DESTINATION, MATERIAL_POLICY, STUDY_STATE, PrivateConfig
 from eureka.research_sdk import visibility
-from eureka.synthetic_proposer import CAPS, PROTOCOL
+from eureka.research_sdk.private_method import (
+    CONFIGURATION_LAB,
+    CONFIGURATION_OPERATION,
+    CONFIGURATION_TASK,
+)
+from eureka.synthetic_proposer import CAPS, CONFIGURATION_CAPS, PROTOCOL
+
+CONFIGURATION_ATTEMPTS = 3
 
 
 class StudyInput(BaseModel):
@@ -113,6 +120,8 @@ def install(
     observation: StudyInput | None,
     action_limit: int,
     put: Callable[[PrivateConfig, str, bytes], str],
+    *,
+    method_trial: bool = False,
 ) -> Goal:
     from eureka.private_bootstrap import write_private
 
@@ -124,6 +133,7 @@ def install(
     )
     protocol = PROTOCOL if observation else visibility.PROTOCOL
     caps = CAPS if observation else dict.fromkeys(CAPS, visibility.TARGET * 2)
+    program_caps = CONFIGURATION_CAPS if method_trial else caps
     seconds = 60 if observation else visibility.BATCH_SECONDS
     schema = c.ref("study/observation-schema")
     fields: dict[str, object] = dict.fromkeys(
@@ -210,7 +220,7 @@ def install(
         max_actions=caps["action"],
         max_runtime_seconds=seconds,
         max_upload_bytes=8192,
-        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in caps.items()],
+        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in program_caps.items()],
     )
     conditions = {
         k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
@@ -228,7 +238,9 @@ def install(
         DESTINATION,
         c.ref("program/attestation"),
         conditions,
-        ("observe", "rescore", "confirm"),
+        ("observe", "rescore", "confirm", CONFIGURATION_TASK)
+        if method_trial
+        else ("observe", "rescore", "confirm"),
         ("tasks:read", "tasks:work", "sessions:manage"),
     )
     signed = dict(
@@ -263,7 +275,10 @@ def install(
         executor_kind="controlled_program",
     )
     write_private(STUDY_STATE / "study-program.grant", str(subject.ctx.grant).encode())
-    for unit, limit in (("action", action_limit), ("world_tick", caps["world_tick"]), ("slot", 1)):
+    accounts = {"action": action_limit, "world_tick": caps["world_tick"], "slot": 1}
+    if method_trial:
+        accounts["method_attempt"] = CONFIGURATION_ATTEMPTS
+    for unit, limit in accounts.items():
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(
             """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,
@@ -279,21 +294,31 @@ def install(
                 limit,
             ),
         )
-    for name in (
-        ("observe", "rescore", "confirm", "recover_configuration")
+    names = (
+        ["observe", "rescore", "confirm", CONFIGURATION_TASK]
         if observation
-        else ("observe", "confirm")
-    ):
+        else ["observe", "confirm"]
+    )
+    if method_trial:
+        names.append(CONFIGURATION_LAB)
+    source = c.ref("study/source")
+    for name in names:
         formal = name == "confirm"
         phase = "formal" if formal else "pilot"
-        method = c.ref("study/method/" + name) if name != "recover_configuration" else None
+        configuration = method_trial and name in (CONFIGURATION_TASK, CONFIGURATION_LAB)
+        method = c.ref("study/method/" + name) if name != CONFIGURATION_TASK else None
         tpl = c.ref("study/template/" + name)
         required = ["measure", "isolated_validation"]
         requirements = {
             **rules,
             "required_capabilities": required,
-            "verification": "recompute-pair@1",
+            "verification": CONFIGURATION_OPERATION if configuration else "recompute-pair@1",
         }
+        template_caps = (
+            caps if formal else dict.fromkeys(CONFIGURATION_CAPS if configuration else caps, 1)
+        )
+        if method_trial and name == "observe":
+            template_caps["method_attempt"] = 0
         if method:
             db.execute(
                 "INSERT INTO approved_method VALUES (%s,%s,%s,%s,%s,'obs@1',%s)",
@@ -311,7 +336,7 @@ def install(
                 method,
                 Jsonb(requirements),
                 seconds if formal else 60,
-                Jsonb(caps if formal else dict.fromkeys(caps, 1)),
+                Jsonb(template_caps),
             ),
         )
         db.execute(
@@ -331,7 +356,6 @@ def install(
                 "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,%s)",
                 (project, policy, str(tpl), 2 if observation else 1),
             )
-    source = c.ref("study/source")
     profile = dict(
         kind="observation_pack",
         version_ref="paired-observation@1" if observation else visibility.PROTOCOL,
@@ -343,8 +367,17 @@ def install(
         budget_policy_ref="fixed-local-actions@1",
     )
     db.execute(
-        "INSERT INTO research_pack VALUES (%s,%s,%s,%s,%s,'observe','obs@1',%s,%s,3)",
-        (project, c.ref("study/pack"), policy, protocol, Jsonb(profile), seconds, Jsonb(caps)),
+        "INSERT INTO research_pack VALUES (%s,%s,%s,%s,%s,'observe','obs@1',%s,%s,%s)",
+        (
+            project,
+            c.ref("study/pack"),
+            policy,
+            protocol,
+            Jsonb(profile),
+            seconds,
+            Jsonb(program_caps),
+            1 + CONFIGURATION_ATTEMPTS if method_trial else 3,
+        ),
     )
     return Goal(
         c.ref("goal"),

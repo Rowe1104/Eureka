@@ -1,4 +1,4 @@
-"""Fixed signed EVP plans for the private binary-pair synthetic lab."""
+"""Fixed plans using the installed, signed EVP analyzer in the private synthetic lab."""
 
 import json
 from typing import Any
@@ -8,13 +8,37 @@ from eureka.dare.domain.authority import Rejected
 from eureka.research_sdk import evp
 from eureka.research_sdk.analyzer_v1 import digest
 
+CONFIGURATION_TASK = "recover_configuration"
+CONFIGURATION_PROTOCOL = "private-paired-counter@1"
+CONFIGURATION_RELEASE = "configuration-identity@1"
+CONFIGURATION_OPERATION = "known-equal-configuration-ids@1"
+CONFIGURATION_LAB = "configuration-identity-lab"
+CONFIGURATION_FIXTURES = {
+    "positive": ("input@1", "input@1"),
+    "negative": ("input@1", "input@2"),
+    "unknown": ("unknown", "unknown"),
+}
+CONFIGURATION_EXPECTED = {"positive": 1, "negative": -1, "unknown": -1}
+CONFIGURATION_TRIAL_COUNT = len(CONFIGURATION_FIXTURES)
+CONFIGURATION_PLAN = dict(
+    ref=CONFIGURATION_RELEASE,
+    input_schema="paired-observation@1",
+    operation=CONFIGURATION_OPERATION,
+    fixtures={name: list(refs) for name, refs in CONFIGURATION_FIXTURES.items()},
+    expected=CONFIGURATION_EXPECTED,
+    stage="pilot",
+)
+
 
 def signed_plan(release: str) -> dict[str, Any]:
-    if release not in evp.RELEASES:
+    analyzer = "behavior" if release == CONFIGURATION_RELEASE else release
+    if analyzer not in evp.RELEASES:
         raise Rejected("unknown_private_plan")
-    bundle: dict[str, Any] = json.loads((evp.ROOT / (release + ".json")).read_text("utf8"))
+    bundle: dict[str, Any] = json.loads((evp.ROOT / (analyzer + ".json")).read_text("utf8"))
     bundle["engine"] = evp.ENGINE.read_text("utf8")
     evp.verify(bundle)
+    if release == CONFIGURATION_RELEASE:
+        bundle["private_plan"] = CONFIGURATION_PLAN
     return bundle
 
 
@@ -40,6 +64,16 @@ def declaration(
         resource_profile_ref="esim-evp-bounded@1",
         limitations="Public synthetic binary pairs only.",
     )
+    if plan := bundle.get("private_plan"):
+        if plan != CONFIGURATION_PLAN or bundle["manifest"]["plugin_version"] != "1.0.0":
+            raise Rejected("method_plan_mismatch")
+        spec.update(
+            input_schema_ref=plan["input_schema"],
+            primitive_plan_ref=digest([plan, image]),
+            termination_rule_ref="one-observation-or-three-fixtures@1",
+            outcome_rules_ref=plan["operation"],
+            limitations="Synthetic pilot only. Missing configuration IDs cannot be recovered.",
+        )
     spec["spec_sha256"] = digest(spec)
     return spec
 
@@ -77,6 +111,28 @@ def evaluate(
         pair = json.loads(content)
     except ValueError as error:
         raise Rejected("invalid_synthetic_pair") from error
+    if plan := bundle.get("private_plan"):
+        if plan != CONFIGURATION_PLAN or not isinstance(pair, dict):
+            raise Rejected("method_plan_mismatch")
+        previous, current = pair.get("previous_config"), pair.get("current_config")
+        if (
+            not isinstance(previous, str)
+            or not isinstance(current, str)
+            or not 0 < len(previous) <= 64
+            or not 0 < len(current) <= 64
+        ):
+            raise Rejected("invalid_synthetic_configuration")
+
+        def score(left: str, right: str) -> int:
+            match = int(left != "unknown" and left == right)
+            return _score(project, run, bundle, 1 - match, match)
+
+        if not trial:
+            return dict(count=score(previous, current))
+        checks = {name: score(*refs) for name, refs in CONFIGURATION_FIXTURES.items()}
+        return dict(
+            checks=checks, count=sum(n == CONFIGURATION_EXPECTED[k] for k, n in checks.items())
+        )
     if (
         not isinstance(pair, dict)
         or pair.keys() != {"control", "candidate"}

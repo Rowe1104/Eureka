@@ -196,6 +196,9 @@ PY
       event=$(pg "SELECT event_id FROM event_followup WHERE terminal_reason='study:missing_method'")
       gaps=("${stack[@]}" exec -T private-study python -m eureka.private_study method-gaps)
       report=$("${gaps[@]}")
+      intent=$(pg "SELECT id FROM research_intent WHERE status='missing_method'")
+      if denied=$("${stack[@]}" exec -T private-study python -m eureka.private_study method-propose --intent "$intent" 2>&1); then exit 1; fi
+      grep -F 'method_lab_unavailable' <<< "$denied"
       "${stack[@]}" exec -T private-study python - "$report" \
         "$(<docs/开发基线/contracts/method-strategy.schema.json)" < tools/check_method_gap.py
       before=$(snapshot)
