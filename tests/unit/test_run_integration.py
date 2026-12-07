@@ -439,7 +439,15 @@ def test_isolated_never_runs(database: str) -> None:
         encoding="utf-8",
     )
     completed = subprocess.run(
-        [sys.executable, str(RUNNER_PATH), "--workers", "2", str(tmp_path)],
+        [
+            sys.executable,
+            str(RUNNER_PATH),
+            "--workers",
+            "2",
+            "--diagnostics-dir",
+            str(tmp_path / "diag"),
+            str(tmp_path),
+        ],
         cwd=REPO_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -448,6 +456,11 @@ def test_isolated_never_runs(database: str) -> None:
     )
     assert completed.returncode == 1
     assert "SENTINEL_SERIAL_FAILURE" in completed.stdout
+    summary = json.loads((tmp_path / "diag/summary.json").read_text())
+    assert summary["executed"] == 1
+    assert summary["failed"] == 1
+    assert summary["integrity_errors"]
+    assert (tmp_path / "diag/serial.xml").is_file()
     assert not marker.exists()
 
 
@@ -594,7 +607,7 @@ def test_iso_skipped(database: str) -> None:
 def test_resource_aware_workers_bounds_by_cpu_memory_and_lock_budget() -> None:
     runner = _load_runner()
     assert runner.resource_aware_workers(16) == 4
-    assert runner.resource_aware_workers(4, lock_table_capacity=6400, memory_mb=8192) == 3
+    assert runner.resource_aware_workers(4, lock_table_capacity=6400, memory_mb=8192) == 2
     assert runner.resource_aware_workers(4, lock_table_capacity=12800, memory_mb=8192) == 4
     assert runner.resource_aware_workers(8, lock_table_capacity=12800, memory_mb=2048) == 1
 
@@ -659,3 +672,27 @@ def test_diagnostics_dir_and_group_target_validation(tmp_path: Path) -> None:
     )
     assert conflict.returncode == 1
     assert "Specify either --group or explicit targets" in conflict.stdout
+
+
+def test_memory_budget_uses_available_before_total(tmp_path: Path) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 8192000 kB\nMemAvailable: 1024000 kB\n")
+    runner = _load_runner()
+    assert runner._available_memory_mb(meminfo) == 1000
+    meminfo.write_text("MemTotal: 8192000 kB\n")
+    assert runner._available_memory_mb(meminfo) == 8000
+
+
+def test_sampler_failure_reaches_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_runner()
+    import psycopg
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("sample failure sentinel")
+
+    monkeypatch.setattr(psycopg, "connect", fail)
+    sampler = module.LockSampler("unused", interval=0.01)
+    sampler.start()
+    with pytest.raises(RuntimeError, match="sample failure sentinel"):
+        sampler.stop()
+    assert sampler.samples.samples == 0

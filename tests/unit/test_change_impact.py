@@ -60,10 +60,11 @@ def test_pure_markdown_docs_mark_l1_l2_l3_not_applicable_with_reason() -> None:
     assert jobs["l4-long-running-validation"] == ("NOT_APPLICABLE", "manual_or_scheduled_only")
 
 
-def test_contracts_and_frozen_protocols_are_never_treated_as_docs_only() -> None:
+@pytest.mark.parametrize("contract", ["openapi.yaml", "method-strategy.schema.json", "README.md"])
+def test_contracts_and_frozen_protocols_are_never_treated_as_docs_only(contract: str) -> None:
     mod = _load_module()
     oas_plan = mod.classify_changes(
-        ["docs/standards/contracts/openapi.yaml"],
+        [f"docs/standards/contracts/{contract}"],
         event_name="pull_request",
         source_head_sha=HEAD_SHA,
         base_sha=BASE_SHA,

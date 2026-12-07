@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 INTEGRATION_ROOT = Path("tests/integration")
 
@@ -59,6 +60,22 @@ L1_COMPONENT_GROUPS: tuple[str, ...] = (
 )
 
 ALL_GROUP_NAMES: tuple[str, ...] = tuple(INTEGRATION_GROUPS.keys())
+
+JobLevel = Literal["L0", "L1", "L2", "L3", "L4"]
+
+L0_JOBS: tuple[str, ...] = ("l0-contracts", "l0-python", "l0-web")
+L1_JOB_BY_GROUP: dict[str, str] = {group: f"l1-{group}" for group in L1_COMPONENT_GROUPS}
+L2_JOB = "l2-system-acceptance"
+L3_JOB = "l3-scientific-validation"
+L4_JOB = "l4-long-running-validation"
+
+EXPECTED_JOB_LEVELS: dict[str, JobLevel] = {
+    **{job: "L0" for job in L0_JOBS},
+    **{job: "L1" for job in L1_JOB_BY_GROUP.values()},
+    L2_JOB: "L2",
+    L3_JOB: "L3",
+    L4_JOB: "L4",
+}
 
 # Multi-database backup/restore tests invoke pg_dump + psql --single-transaction
 # across multiple databases and can exhaust PostgreSQL's shared lock table when

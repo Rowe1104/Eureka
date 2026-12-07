@@ -140,3 +140,30 @@ def test_quality_gate_fails_on_missing_job_sha_mismatch_unexpected_skip_and_head
     head_only_eval = gate.evaluate_gate(head_only_plan, _results_for_plan(head_only_plan))
     assert head_only_eval.passed is False
     assert any("head-only" in msg for msg in head_only_eval.failures)
+
+
+@pytest.mark.parametrize("defect", ["missing", "duplicate", "unknown", "level", "event"])
+def test_gate_rejects_incomplete_or_inconsistent_registry(defect: str) -> None:
+    plan = (
+        _load("change_impact")
+        .classify_changes(
+            ["README.md"],
+            event_name="pull_request",
+            source_head_sha=HEAD_SHA,
+            base_sha=BASE_SHA,
+            tested_candidate_sha=CANDIDATE_SHA,
+        )
+        .to_dict()
+    )
+    if defect == "missing":
+        plan["jobs"] = plan["jobs"][:1]
+    elif defect == "duplicate":
+        plan["jobs"].append(plan["jobs"][0])
+    elif defect == "unknown":
+        plan["jobs"][0]["job"] = "unknown"
+    elif defect == "level":
+        plan["jobs"][0]["level"] = "L4"
+    results = _results_for_plan(plan)
+    if defect == "event":
+        results[0]["event_name"] = "workflow_dispatch"
+    assert not _load("quality_gate").evaluate_gate(plan, results).passed

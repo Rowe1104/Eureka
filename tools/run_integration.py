@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,10 +29,12 @@ from ci_groups import (  # noqa: E402
     LOCK_HEAVY_TEST_FILES,
     resolve_group_targets,
 )
+from measure_pg_locks import LockSampler, read_postgres_settings  # noqa: E402
 
 STACK_FIXTURES = frozenset({"phase", "connection", "s3"})
 MAX_DEFAULT_WORKERS = 4
-ESTIMATED_LOCKS_PER_WORKER = 1200
+# Four concurrent full upgrades reached 1,897 lock rows for one backend on PG 16.16.
+ESTIMATED_LOCKS_PER_WORKER = 2000
 TARGET_LOCK_UTILIZATION = 0.65
 MEMORY_MB_PER_WORKER = 1536
 VALID_PHASES = frozenset({"empty", "write", "persisted"})
@@ -70,31 +71,17 @@ class GroupResult:
     junit_path: Path | None = None
 
 
-@dataclass(frozen=True)
-class PostgresTelemetry:
-    server_version: str
-    max_locks_per_transaction: int
-    max_connections: int
-    max_prepared_transactions: int
-    lock_table_capacity: int
-    peak_total_locks: int
-    peak_single_tx_locks: int
-    peak_active_connections: int
-
-
-def _available_memory_mb() -> int | None:
-    meminfo = Path("/proc/meminfo")
+def _available_memory_mb(meminfo: Path = Path("/proc/meminfo")) -> int | None:
     if not meminfo.is_file():
         return None
     try:
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemAvailable:") or line.startswith("MemTotal:"):
-                parts = line.split()
-                if len(parts) >= 2:
-                    return max(1, int(parts[1]) // 1024)
-    except OSError:
+        fields = dict(
+            line.split(":", 1) for line in meminfo.read_text().splitlines() if ":" in line
+        )
+        value = fields.get("MemAvailable", fields.get("MemTotal"))
+        return int(value.split()[0]) // 1024 if value else None
+    except (OSError, ValueError, IndexError):
         return None
-    return None
 
 
 def _postgres_dsn_from_env() -> str | None:
@@ -110,29 +97,6 @@ def _postgres_dsn_from_env() -> str | None:
         password=os.environ["POSTGRES_PASSWORD"],
         connect_timeout=5,
     )
-
-
-def _read_postgres_lock_settings(dsn: str) -> dict[str, str] | None:
-    try:
-        import psycopg
-
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            return dict(
-                conn.execute(
-                    """
-                    SELECT name, setting
-                    FROM pg_settings
-                    WHERE name IN (
-                        'server_version',
-                        'max_locks_per_transaction',
-                        'max_connections',
-                        'max_prepared_transactions'
-                    )
-                    """
-                ).fetchall()
-            )
-    except Exception:
-        return None
 
 
 def resource_aware_workers(
@@ -161,11 +125,7 @@ def default_workers() -> int:
     lock_capacity: int | None = None
     dsn = _postgres_dsn_from_env()
     if dsn is not None:
-        settings = _read_postgres_lock_settings(dsn)
-        if settings is not None:
-            lock_capacity = int(settings["max_locks_per_transaction"]) * (
-                int(settings["max_connections"]) + int(settings["max_prepared_transactions"])
-            )
+        lock_capacity = read_postgres_settings(dsn).lock_table_capacity
     return resource_aware_workers(cpus, lock_table_capacity=lock_capacity, memory_mb=memory_mb)
 
 
@@ -367,83 +327,16 @@ def resolve_phase(raw_phase: str | None) -> tuple[str, bool]:
     return raw_phase, raw_phase not in PHASE_SKIP_ISOLATED
 
 
-class _PostgresLockSampler:
-    def __init__(self, dsn: str, interval_s: float = 0.2) -> None:
-        self._dsn = dsn
-        self._interval_s = interval_s
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._settings: dict[str, str] | None = None
-        self._peak_total_locks = 0
-        self._peak_single_tx_locks = 0
-        self._peak_active_connections = 0
-
-    def start(self) -> None:
-        self._settings = _read_postgres_lock_settings(self._dsn)
-        if self._settings is None:
-            return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        try:
-            import psycopg
-
-            with psycopg.connect(self._dsn, autocommit=True) as conn:
-                while not self._stop.is_set():
-                    total_locks = conn.execute("SELECT count(*) FROM pg_locks").fetchall()[0][0]
-                    single_tx = conn.execute(
-                        """
-                        SELECT coalesce(max(cnt), 0)
-                        FROM (SELECT pid, count(*) AS cnt FROM pg_locks GROUP BY pid) s
-                        """
-                    ).fetchall()[0][0]
-                    active_conns = conn.execute(
-                        "SELECT count(*) FROM pg_stat_activity WHERE datname IS NOT NULL"
-                    ).fetchall()[0][0]
-                    self._peak_total_locks = max(self._peak_total_locks, int(total_locks))
-                    self._peak_single_tx_locks = max(self._peak_single_tx_locks, int(single_tx))
-                    self._peak_active_connections = max(
-                        self._peak_active_connections, int(active_conns)
-                    )
-                    self._stop.wait(self._interval_s)
-        except Exception:
-            return
-
-    def stop(self) -> PostgresTelemetry | None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._settings is None:
-            return None
-        max_locks = int(self._settings["max_locks_per_transaction"])
-        max_conns = int(self._settings["max_connections"])
-        max_prep = int(self._settings["max_prepared_transactions"])
-        return PostgresTelemetry(
-            server_version=self._settings["server_version"],
-            max_locks_per_transaction=max_locks,
-            max_connections=max_conns,
-            max_prepared_transactions=max_prep,
-            lock_table_capacity=max_locks * (max_conns + max_prep),
-            peak_total_locks=self._peak_total_locks,
-            peak_single_tx_locks=self._peak_single_tx_locks,
-            peak_active_connections=self._peak_active_connections,
-        )
-
-
 def _find_leftover_databases(dsn: str, run_id: str) -> tuple[str, ...]:
     prefix = f"eureka_test_{run_id}_"
-    try:
-        import psycopg
+    import psycopg
 
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            rows = conn.execute(
-                "SELECT datname FROM pg_database WHERE datname LIKE %s ORDER BY datname",
-                (prefix + "%",),
-            ).fetchall()
-        return tuple(row[0] for row in rows)
-    except Exception:
-        return ()
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        rows = conn.execute(
+            "SELECT datname FROM pg_database WHERE starts_with(datname, %s) ORDER BY datname",
+            (prefix,),
+        ).fetchall()
+    return tuple(row[0] for row in rows)
 
 
 def run_suite(
@@ -485,12 +378,13 @@ def run_suite(
         )
 
     dsn = _postgres_dsn_from_env()
-    sampler = _PostgresLockSampler(dsn) if (dsn is not None and run_isolated) else None
+    sampler = LockSampler(dsn, interval=0.2) if (dsn is not None and run_isolated) else None
     if sampler is not None:
         sampler.start()
 
     results: list[GroupResult] = []
     env_overrides = {"EUREKA_TEST_RUN_ID": run_id}
+    integrity_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="eureka-integration-") as tmpdir:
         tmp = Path(tmpdir)
         try:
@@ -513,7 +407,8 @@ def run_suite(
                     or serial_result.counts.errors != 0
                 ):
                     print("Serial stack lane failed; aborting before parallel shards.", flush=True)
-                    return 1
+                    shards = []
+                    lock_heavy_isolated = ()
 
             if len(shards) == 1:
                 shard_result = run_pytest_group(
@@ -556,21 +451,32 @@ def run_suite(
                 )
                 _print_result(heavy_result)
                 results.append(heavy_result)
+        except Exception as exc:
+            integrity_errors.append(f"Test execution failed: {type(exc).__name__}: {exc}")
         finally:
             if diagnostics_dir is not None:
                 diagnostics_dir.mkdir(parents=True, exist_ok=True)
                 for xml_file in tmp.glob("*.xml"):
                     shutil.copy2(xml_file, diagnostics_dir / xml_file.name)
 
-    telemetry = sampler.stop() if sampler is not None else None
-    leftover_dbs = _find_leftover_databases(dsn, run_id) if dsn is not None else ()
+    telemetry = None
+    if sampler is not None:
+        try:
+            telemetry = sampler.stop()
+        except Exception as exc:
+            integrity_errors.append(f"Lock telemetry failed: {exc}")
+    leftover_dbs: tuple[str, ...] = ()
+    if dsn is not None:
+        try:
+            leftover_dbs = _find_leftover_databases(dsn, run_id)
+        except Exception as exc:
+            integrity_errors.append(f"Database cleanup check failed: {exc}")
 
     elapsed = monotonic() - started
     total_tests = 0
     total_failures = 0
     total_errors = 0
     total_skipped = 0
-    integrity_errors: list[str] = []
 
     for result in results:
         if result.returncode != 0:
@@ -616,18 +522,24 @@ def run_suite(
             flush=True,
         )
 
-    if telemetry is not None:
+    settings = None
+    if telemetry is not None and dsn is not None:
+        try:
+            settings = read_postgres_settings(dsn)
+        except Exception as exc:
+            integrity_errors.append(f"Lock settings unavailable: {exc}")
+    if settings is not None and telemetry is not None:
         util = (
-            round((telemetry.peak_total_locks / telemetry.lock_table_capacity) * 100.0, 2)
-            if telemetry.lock_table_capacity > 0
+            round((telemetry.peak_total_locks / settings.lock_table_capacity) * 100.0, 2)
+            if settings.lock_table_capacity > 0
             else 0.0
         )
         print(
-            f"PostgreSQL lock telemetry (PG {telemetry.server_version}): "
-            f"max_locks_per_transaction={telemetry.max_locks_per_transaction}, "
-            f"max_connections={telemetry.max_connections}, "
-            f"capacity={telemetry.lock_table_capacity}, "
-            f"peak_total_locks={telemetry.peak_total_locks} ({util}%), "
+            f"PostgreSQL lock telemetry (PG {settings.server_version}): "
+            f"max_locks_per_transaction={settings.max_locks_per_transaction}, "
+            f"max_connections={settings.max_connections}, "
+            f"capacity={settings.lock_table_capacity}, "
+            f"peak_total_locks={telemetry.peak_total_locks} ({util}% of nominal lock budget), "
             f"peak_single_tx_locks={telemetry.peak_single_tx_locks}, "
             f"peak_active_connections={telemetry.peak_active_connections}",
             flush=True,
@@ -649,7 +561,9 @@ def run_suite(
             "errors": total_errors,
             "leftover_databases": list(leftover_dbs),
             "integrity_errors": integrity_errors,
-            "postgres_telemetry": asdict(telemetry) if telemetry is not None else None,
+            "postgres_telemetry": {**asdict(telemetry), **asdict(settings)}
+            if telemetry and settings
+            else None,
             "lanes": [
                 {
                     "label": res.label,

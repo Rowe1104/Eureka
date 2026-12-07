@@ -16,17 +16,19 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from ci_groups import L1_COMPONENT_GROUPS, group_for_path  # noqa: E402
+from ci_groups import (  # noqa: E402
+    L0_JOBS,
+    L1_COMPONENT_GROUPS,
+    L1_JOB_BY_GROUP,
+    L2_JOB,
+    L3_JOB,
+    L4_JOB,
+    group_for_path,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 JobRequirement = Literal["REQUIRED", "NOT_APPLICABLE"]
-
-L0_JOBS: tuple[str, ...] = ("l0-contracts", "l0-python", "l0-web")
-L1_JOB_BY_GROUP: dict[str, str] = {group: f"l1-{group}" for group in L1_COMPONENT_GROUPS}
-L2_JOB = "l2-system-acceptance"
-L3_JOB = "l3-scientific-validation"
-L4_JOB = "l4-long-running-validation"
 
 RESEARCH_EVIDENCE_MODULES: tuple[str, ...] = (
     "src/eureka/research_sdk/*",
@@ -150,7 +152,7 @@ class VerificationPlan:
 
 
 def _normalize(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    return path.replace("\\", "/").removeprefix("./")
 
 
 def _matches_any(path: str, patterns: Sequence[str]) -> bool:
@@ -228,10 +230,7 @@ def classify_changes(
                 require_l1("kernel-authority", "contracts-or-protocols")
                 require_l1("agent-execution", "contracts-or-protocols")
                 require_l1("research-evidence", "contracts-or-protocols")
-                if path == "docs/standards/contracts/openapi.yaml" or path.startswith(
-                    "docs/research-protocols/"
-                ):
-                    l2_reasons.add("runtime-contract-or-protocol")
+                l2_reasons.add("runtime-contract-or-protocol")
                 if path.startswith("docs/research-protocols/"):
                     l3_reasons.add("frozen-research-protocol")
                 continue
@@ -344,25 +343,9 @@ def classify_changes(
         l2_reasons.add(fail_closed_reason or "fail-closed")
         l3_reasons.add(fail_closed_reason or "fail-closed")
 
-    jobs: list[JobPlan] = [
-        JobPlan(
-            job="l0-contracts",
-            level="L0",
-            requirement="REQUIRED",
-            reason="L0 contract and local document link checks run on every candidate",
-        ),
-        JobPlan(
-            job="l0-python",
-            level="L0",
-            requirement="REQUIRED",
-            reason="L0 Python quality, types, unit, architecture, and build checks run on every candidate",
-        ),
-        JobPlan(
-            job="l0-web",
-            level="L0",
-            requirement="REQUIRED",
-            reason="L0 Web lint, typecheck, build, and entry checks run on every candidate",
-        ),
+    jobs = [
+        JobPlan(job=job, level="L0", requirement="REQUIRED", reason="L0 runs on every candidate")
+        for job in L0_JOBS
     ]
 
     docs_only = matched_rules == {"pure-docs"} and not fail_closed

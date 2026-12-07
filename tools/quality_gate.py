@@ -10,6 +10,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from ci_groups import EXPECTED_JOB_LEVELS  # noqa: E402
+
 VALID_CONCLUSIONS = frozenset(
     {
         "success",
@@ -152,6 +158,10 @@ def evaluate_gate(
         if not job or requirement not in {"REQUIRED", "NOT_APPLICABLE"}:
             failures.append(f"Malformed plan entry for job {job!r}")
             continue
+        if job in planned_names:
+            failures.append(f"Duplicate planned job {job!r}")
+        if job not in EXPECTED_JOB_LEVELS or EXPECTED_JOB_LEVELS[job] != level:
+            failures.append(f"Unknown job or incorrect level: {job!r} at {level!r}")
         planned_names.add(job)
 
         observed = observed_by_job.get(job)
@@ -177,6 +187,8 @@ def evaluate_gate(
         obs_reason = str(observed.get("reason", "")).strip() or plan_reason
 
         job_errors: list[str] = []
+        if observed.get("event_name") != event_name:
+            job_errors.append("event_name mismatch")
         if conclusion not in VALID_CONCLUSIONS:
             job_errors.append(f"unknown conclusion {conclusion!r}")
         if obs_tested != tested_candidate_sha:
@@ -224,16 +236,10 @@ def evaluate_gate(
             }
         )
 
-    for extra_job, observed in sorted(observed_by_job.items()):
-        if extra_job in planned_names:
-            continue
-        conclusion = str(observed.get("conclusion", "")).strip().lower()
-        obs_tested = str(observed.get("tested_candidate_sha", "")).strip()
-        if conclusion not in {"success", "not_applicable"} or obs_tested != tested_candidate_sha:
-            failures.append(
-                f"Unexpected unplanned job {extra_job!r} concluded {conclusion!r} "
-                f"on SHA {obs_tested!r}"
-            )
+    for missing_job in sorted(EXPECTED_JOB_LEVELS.keys() - planned_names):
+        failures.append(f"Verification plan is missing {missing_job!r}")
+    for extra_job in sorted(observed_by_job.keys() - planned_names):
+        failures.append(f"Unexpected unplanned job {extra_job!r}")
 
     return GateEvaluation(
         passed=not failures,
