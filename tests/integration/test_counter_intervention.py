@@ -3,7 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -12,10 +12,11 @@ from alembic.config import Config
 from mypy_boto3_s3 import S3Client
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+from sqlalchemy.exc import ProgrammingError
 
 from eureka import private_foundation_assets as assets
 from eureka import private_study_setup
-from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_events import worker_role
 from eureka.material_buckets import MATERIALS, QUARANTINE
@@ -24,9 +25,14 @@ from eureka.private_config import PrivateConfig
 from eureka.private_mechanism import CounterStudy
 from eureka.private_study_setup import StudyInput
 from eureka.recovery import scanner_role
+from eureka.research_reads import ResearchReads
+
+from .test_research_reads import credential
 
 
+@pytest.mark.parametrize("scenario", ["complete", "short_budget", "lost_delivery"])
 def test_counter_intervention(
+    scenario: str,
     postgres: str,
     objects: tuple[S3Client, S3Client],
     monkeypatch: pytest.MonkeyPatch,
@@ -44,6 +50,9 @@ def test_counter_intervention(
             monkeypatch.setenv("EUREKA_PRIVATE_PREVIEW", "1")
             monkeypatch.setattr(private_study_setup, "STUDY_STATE", tmp_path)
             command.upgrade(Config("alembic.ini"), "head")
+            if scenario == "complete":
+                command.downgrade(Config("alembic.ini"), "m020_discovery_sources")
+                command.upgrade(Config("alembic.ini"), "head")
             now = datetime.now(UTC)
             facts = dict(
                 pr=1,
@@ -91,12 +100,80 @@ def test_counter_intervention(
                     previous_config="synthetic",
                     current_config="synthetic",
                 )
-                install_project(db, c, source_version(c), obs, 300, False, False, mechanism=True)
+                install_project(
+                    db,
+                    c,
+                    source_version(c),
+                    obs,
+                    149 if scenario == "short_budget" else 300,
+                    False,
+                    False,
+                    mechanism=True,
+                )
                 assets.install_preview_code(db, c, mechanism=True)
             host = CounterStudy(dsn, MaterialStore(objects[1], QUARANTINE, MATERIALS), c)
+            if scenario == "short_budget":
+                with pytest.raises(Rejected, match="counter_waiting_for_permit"):
+                    host.run()
+                with psycopg.connect(dsn) as db:
+                    assert db.execute("SELECT count(*) FROM counter_measurement").fetchone() == (0,)
+                    assert db.execute("SELECT count(*) FROM research_append").fetchone() == (0,)
+                    assert db.execute("SELECT count(*) FROM research_permit").fetchone() == (0,)
+                return
+            if scenario == "lost_delivery":
+
+                def interrupted(*args: object, **kwargs: object) -> UUID:
+                    raise OSError("injected transport interruption")
+
+                with monkeypatch.context() as pause:
+                    pause.setattr(host.execution, "init_upload", interrupted)
+                    with pytest.raises(OSError, match="transport interruption"):
+                        host.run()
+                with psycopg.connect(dsn) as db:
+                    assert db.execute("SELECT count(*) FROM counter_measurement").fetchone() == (1,)
+                    assert db.execute("SELECT count(*) FROM research_append").fetchone() == (0,)
             first = host.run()
             assert first["verdict"] == "support"
-            assert host.run() == first
+            assert host.run(UUID(str(first["context_ref"]))) == first
+            token = uuid4().hex
+            staff = c.context("staff")
+            other_token = uuid4().hex
+            reads = ResearchReads(
+                dsn,
+                staff.project,
+                uuid4().hex,
+                (
+                    credential(staff, token, (Scope.RESEARCH_READ,)),
+                    credential(c.context("researcher"), other_token, (Scope.RESEARCH_READ,)),
+                ),
+            )
+
+            def results(bearer: str = token) -> list[object]:
+                rows: list[object] = []
+                cursor = ""
+                while True:
+                    page = reads.research_foundation(bearer, cursor, c.ref("goal"))
+                    rows.extend(page["receipts"])
+                    if not page["next_cursor"]:
+                        return rows
+                    cursor = page["next_cursor"]
+
+            assert not results()
+            reads.result_materials = (staff.actor, c.ref("wp03/results-reader"))
+            assert len(results()) == 2
+            assert not results(other_token)
+            with psycopg.connect(dsn) as db:
+                assert db.execute(
+                    "SELECT actor_ref FROM research_version WHERE version_ref=%s",
+                    (UUID(str(first["finding_ref"])),),
+                ).fetchone() == (c.ref("counter-reviewer"),)
+            if scenario == "complete":
+                with pytest.raises(ProgrammingError, match="Counter measurement history exists"):
+                    command.downgrade(Config("alembic.ini"), "m020_discovery_sources")
+
+            with pytest.raises(Rejected):
+                reads.research_foundation(token, "", uuid4())
+
             with psycopg.connect(dsn) as db:
                 rows = db.execute("""SELECT c.cohort,c.calls,c.visits,l.actor_id FROM counter_measurement c
                     JOIN run r ON (r.project_id,r.id)=(c.project_id,c.run_id) JOIN lease l
@@ -116,6 +193,14 @@ def test_counter_intervention(
                 )
             with pytest.raises(Rejected):
                 host.run()
+            with psycopg.connect(dsn) as db:
+                db.execute(
+                    "UPDATE grant_record SET revoked_at=clock_timestamp() WHERE id=%s",
+                    (c.ref("wp03/results-reader"),),
+                )
+            with pytest.raises(Rejected):
+                results()
+
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
             for role in (worker_role(name), scanner_role(name), "eureka_kernel_" + str(oid)):

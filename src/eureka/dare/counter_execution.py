@@ -1,11 +1,10 @@
 """Execute the installed finite counter under the claimed task's lease and reserved resources."""
 
-import json
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from eureka.counter_experiment import METHOD, TASKS, delivery, run_panel
+from eureka.counter_experiment import METHOD, TASKS, delivery_bytes, method_digest, run_panel
 from eureka.dare.counter_contracts import Cohort
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
@@ -34,10 +33,10 @@ class CounterExecution(PostgresExecution):
         with self._live(ctx, workflow, task, attempt) as (db, live):
             # Bind this exact permit, installed method and prospective manifest. The program
             # receives only the stimulus and arm order, never database access or predictions.
-            payload, package, package_digest = _one(
+            payload, package, package_digest, requirements = _one(
                 db.execute(
                     """
-                SELECT p.payload,i.package,t.package_sha256 FROM task t
+                SELECT p.payload,i.package,t.package_sha256,tpl.requirements FROM task t
                 JOIN research_intent i ON (i.project_id,i.id)=(t.project_id,t.package_ref)
                 JOIN research_version m ON (m.project_id,m.goal_ref,m.version_ref)=(i.project_id,i.goal_id,%s)
                 CROSS JOIN LATERAL jsonb_array_elements(m.links) l
@@ -52,6 +51,7 @@ class CounterExecution(PostgresExecution):
             )
             if (
                 package_digest != _digest(package)
+                or package.get("method_sha256") != method_digest(TASKS[cohort], requirements)
                 or package.get("discriminator") != str(manifest)
                 or package.get("verification") != METHOD
             ):
@@ -67,16 +67,15 @@ class CounterExecution(PostgresExecution):
                 (a.unit, a.length, tuple(a.order)) for a in panel.assignments if a.cohort == cohort
             ]
             previous = db.execute(
-                """SELECT run_id,output FROM counter_measurement
-                WHERE (project_id,manifest_ref,cohort)=(%s,%s,%s)""",
+                """SELECT r.task_id,c.output,l.actor_id FROM counter_measurement c JOIN run r
+                ON (r.project_id,r.id)=(c.project_id,c.run_id) JOIN lease l ON (l.project_id,l.id)=(r.project_id,r.lease_id)
+                WHERE (c.project_id,c.manifest_ref,c.cohort)=(%s,%s,%s)""",
                 (ctx.project, manifest, cohort),
             ).fetchone()
             if previous:
-                if previous[0] != attempt.run:
+                if (previous[0], previous[2]) != (task, ctx.actor):
                     raise Rejected("counter_already_measured")
-                return json.dumps(
-                    delivery(previous[1]), sort_keys=True, separators=(",", ":")
-                ).encode()
+                return delivery_bytes(previous[1])
             amounts = {
                 "action": sum(len(arms) for _, _, arms in assignments),
                 "world_tick": sum(n * len(arms) for _, n, arms in assignments),
@@ -126,4 +125,4 @@ class CounterExecution(PostgresExecution):
                     "SELECT counter_meter_evidence(%s,%s,%s)", (attempt.run, account, evidence)
                 )
                 settle_evidence(db, ctx, live.policy, evidence)
-        return json.dumps(delivery(output), sort_keys=True, separators=(",", ":")).encode()
+        return delivery_bytes(output)

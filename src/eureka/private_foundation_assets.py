@@ -64,13 +64,9 @@ def install_preview_code(
     # The versioned conditional put verifies bytes on retry, including after an aborted install.
     archive, raw, sha, name = ARCHIVE, CODE_BYTES, CODE_SHA256, CODE_NAME
     if mechanism:
-        from eureka.research_sdk import intervenable_counter
+        from eureka.counter_experiment import code_archive
 
-        archive = {
-            "language": "python",
-            "path": "intervenable_counter.py",
-            "source": Path(intervenable_counter.__file__).read_text("utf8"),
-        }
+        archive = code_archive()
         raw = json.dumps(archive, sort_keys=True, separators=(",", ":")).encode()
         sha = hashlib.sha256(raw).hexdigest()
         name = "wp03/code/sha256/" + sha

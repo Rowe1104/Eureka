@@ -7,9 +7,19 @@ import platform
 from dataclasses import replace
 from os import environ
 from pathlib import Path
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
-from eureka.counter_experiment import METHOD, SCOPE, TASKS, analyze, delivery, expand_forecast, plan
+from eureka.counter_experiment import (
+    METHOD,
+    SCOPE,
+    TASKS,
+    analyze,
+    code_archive,
+    delivery,
+    delivery_bytes,
+    expand_forecast,
+    plan,
+)
 from eureka.dare.counter_contracts import Cohort, CounterPanel, CounterResult
 from eureka.dare.counter_execution import CounterExecution
 from eureka.dare.domain.authority import CommandContext, Consent, MaterialConsent, Rejected, Scope
@@ -19,7 +29,7 @@ from eureka.dare.domain.materials import MaterialObject, Upload
 from eureka.dare.domain.research import Explanation, Proposal, Step
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
 from eureka.dare.materials import MaterialStore
-from eureka.dare.postgres import _authorize, _one
+from eureka.dare.postgres import _authorize, _grants, _one
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_decisions import PostgresDecisions
 from eureka.dare.postgres_research import PostgresResearch
@@ -33,12 +43,13 @@ from eureka.dare.research_foundation import (
     ManifestReceipt,
     MechanismHypothesis,
     ResearchDraft,
+    ResearchFinding,
     ResearchManifest,
 )
-from eureka.discovery_host import DiscoveryHost, DiscoveryRequest, _parse
+from eureka.discovery_host import DiscoveryHost, DiscoveryRequest, _parse, _VersionCommands
 from eureka.private_config import DESTINATION, MATERIAL_POLICY, PrivateConfig
 from eureka.private_runtime import Deployment, PreviewBuild
-from eureka.research_sdk import intervenable_counter
+from eureka.research_sdk.analyzer_v1 import digest
 from eureka.research_sdk.private_method import signed_plan
 
 
@@ -172,14 +183,7 @@ class CounterStudy(PostgresResearchFoundation):
         profile_ref = self.record_research_version(
             self.ctx("researcher", key + "/profile"), draft("profile", profile, (pl,))
         )
-        code_archive = {
-            "language": "python",
-            "path": "intervenable_counter.py",
-            "source": Path(intervenable_counter.__file__).read_text("utf8"),
-        }
-        code_sha = hashlib.sha256(
-            json.dumps(code_archive, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        code_sha = digest(code_archive())
         code = self.code_snapshot(ctx, self.config.ref("wp03/code/sha256/" + code_sha))
         manifest = ResearchManifest(
             code=code,
@@ -263,45 +267,60 @@ class CounterStudy(PostgresResearchFoundation):
 
     def material_grant(self, who: str, manifest: UUID, cohort: Cohort | None) -> UUID:
         """Issue immutable selections from the admitted panel, through the existing DARE grant command."""
+        if (who, cohort) not in (
+            ("staff", None),
+            ("counter-reviewer", None),
+            ("validator", "primary"),
+            ("validator", "replication"),
+        ):
+            raise Rejected("counter_grant_scope")
         base = self.ctx(who, "material-selection")
         scopes = (
             (Scope.READ, Scope.RESEARCH_READ)
             if who == "staff"
             else (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN)
         )
-        with self._authorized(base, Scope.RESEARCH_READ) as (db, _, grant):
+        with self._authorized(self.ctx("manager", "select-results"), Scope.ADMIN) as (db, _, _):
+            grant = _grants(db, base)[base.grant]
+            withdrawn, inherited = version_ancestry(db, base, manifest)
+            if withdrawn:
+                raise Rejected("withdrawn_reference")
+            checked_sources(db, base, inherited)
             for scope in scopes:
                 _authorize(db, base, grant, scope)
-            sources = [
-                row[0]
-                for row in db.execute(
-                    """
-                SELECT a.id FROM counter_measurement m JOIN artifact_version a
-                    ON (a.project_id,a.producer_run)=(m.project_id,m.run_id)
-                JOIN run r ON (r.project_id,r.id)=(m.project_id,m.run_id)
+            rows = db.execute(
+                """
+                SELECT a.id,a.sha256,m.output FROM counter_measurement m
+                JOIN run measured ON (measured.project_id,measured.id)=(m.project_id,m.run_id)
+                JOIN run r ON (r.project_id,r.task_id)=(measured.project_id,measured.task_id)
+                JOIN artifact_version a ON (a.project_id,a.producer_run)=(r.project_id,r.id)
                 JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
                 JOIN research_intent i ON (i.project_id,i.id)=(t.project_id,t.package_ref)
                 WHERE (m.project_id,m.manifest_ref)=(%s,%s) AND (%s::text IS NULL OR m.cohort=%s)
                   AND i.package->>'discriminator'=%s AND a.visibility='restricted'
                   AND a.schema_id=CASE WHEN m.cohort='primary' THEN %s::uuid ELSE %s::uuid END
                 ORDER BY m.cohort,a.id""",
-                    (
-                        base.project,
-                        manifest,
-                        cohort,
-                        cohort,
-                        str(manifest),
-                        self.config.ref("wp03/schema/counter_panel"),
-                        self.config.ref("wp03/schema/counter_replication"),
-                    ),
-                )
-            ]
-            if len(sources) != (2 if cohort is None else 1):
+                (
+                    base.project,
+                    manifest,
+                    cohort,
+                    cohort,
+                    str(manifest),
+                    self.config.ref("wp03/schema/counter_panel"),
+                    self.config.ref("wp03/schema/counter_replication"),
+                ),
+            ).fetchall()
+            if any(
+                sha != hashlib.sha256(delivery_bytes(data)).hexdigest() for _, sha, data in rows
+            ):
+                raise Rejected("counter_material_mismatch")
+            sources = [ref for ref, _, _ in rows]
+            if (cohort is not None and len(sources) != 1) or len(sources) > 2:
                 raise Rejected("counter_material_mismatch")
         ref = (
             self.config.ref("wp03/results-reader")
             if who == "staff"
-            else uuid5(manifest, "validator/" + str(cohort))
+            else uuid5(manifest, who + "/" + str(cohort))
         )
         self.issue_grant(
             self.ctx("manager", "material-selection/" + str(ref)),
@@ -309,24 +328,132 @@ class CounterStudy(PostgresResearchFoundation):
             materials=MaterialConsent(
                 MATERIAL_POLICY,
                 DESTINATION,
-                "task_workspace",
+                "task_workspace" if who == "staff" else "selected_inputs",
                 ("structured_observation",),
                 0,
-                tuple(sources),
+                tuple(sources) if who == "staff" else tuple(sorted(set(inherited + sources))),
             ),
         )
         return ref
 
+    def decision(self, manifest: UUID, hypothesis: UUID) -> tuple[UUID, str]:
+        """A separate controller classifies the two persisted receipts and never promotes a Claim."""
+        role = "counter-reviewer"
+        base = self.ctx(role, str(manifest) + "/decision")
+        judge = replace(base, grant=self.material_grant(role, manifest, None))
+        with self._authorized(judge, Scope.ADMIN, write_project=True) as (db, _, _):
+            _authorize(db, base, _grants(db, base)[base.grant], Scope.ADMIN)
+            rows = db.execute(
+                """SELECT receipt_ref,payload->'counter_result',actor_ref FROM research_append
+                WHERE (project_id,version_ref,operation)=(%s,%s,'receipt') ORDER BY sequence""",
+                (judge.project, manifest),
+            ).fetchall()
+            if len(rows) != 2 or any(r[2] != self.config.ref("validator") for r in rows):
+                raise Rejected("counter_verified_receipts_required")
+            results = [CounterResult.model_validate(r[1]) for r in rows]
+            if [r.cohort for r in results] != ["primary", "replication"] or any(
+                r.manifest_ref != manifest for r in results
+            ):
+                raise Rejected("counter_allocation_mismatch")
+            actors = [
+                self.config.ref(who)
+                for who in ("researcher", "manager", "program", "replicator", "validator", role)
+            ]
+            (teams,) = _one(
+                db.execute("SELECT count(DISTINCT team_id) FROM actor WHERE id=ANY(%s)", (actors,))
+            )
+            if teams != len(actors):
+                raise Rejected("independence_unmet")
+            refs = tuple(r.artifact_ref for r in results if r.artifact_ref is not None)
+            checked_sources(db, judge, refs)
+            direction = (
+                results[0].verdict if results[0].verdict == results[1].verdict else "inconclusive"
+            )
+            if direction != "inconclusive" and (
+                len(refs) != 2
+                or len({r.run_ref for r in results}) != 2
+                or [r.executor_ref for r in results]
+                != [self.config.ref("program"), self.config.ref("replicator")]
+            ):
+                raise Rejected("independence_unmet")
+            unit, claim_version = _one(
+                db.execute(
+                    """SELECT (u->>'version_ref')::uuid,(p.payload->>'claim_version_ref')::uuid
+                FROM research_version h CROSS JOIN LATERAL jsonb_array_elements(h.links) u
+                JOIN research_version m ON (m.project_id,m.version_ref)=(h.project_id,%s)
+                CROSS JOIN LATERAL jsonb_array_elements(m.links) prof JOIN research_version p
+                  ON (p.project_id,p.version_ref)=(m.project_id,(prof->>'version_ref')::uuid)
+                WHERE (h.project_id,h.version_ref,h.kind)=(%s,%s,'mechanism_hypothesis')
+                AND u->>'role'='research_unit' AND p.kind='evidence_profile'""",
+                    (manifest, judge.project, hypothesis),
+                )
+            )
+            finding = ResearchFinding(
+                finding_type="mechanism",
+                outcome="positive"
+                if direction == "support"
+                else "negative"
+                if direction == "challenge"
+                else "undetermined",
+                summary=f"{direction}: {SCOPE}; primary {results[0].verdict}, replication {results[1].verdict}.",
+                claim_version_ref=claim_version,
+                knowledge_version_ref=None,
+                analysis_ref=None,
+                novelty_search="No external search",
+                value="Private synthetic engineering rehearsal",
+                limits=(
+                    "Local deterministic finite input family only; no formal scientific promotion.",
+                    "Separate offline program identities and disjoint lengths; no independent human participants.",
+                ),
+                reuse=("Use the same frozen code, scoring and complete allocation.",),
+                contributions=tuple(
+                    f"{r.cohort} receipt {row[0]}, EVP analysis {r.evp_analysis_sha256}"
+                    for row, r in zip(rows, results, strict=True)
+                ),
+            )
+            draft = ResearchDraft(
+                goal_ref=self.goal,
+                record_id=uuid5(manifest, "finding"),
+                source_refs=(self.source, *refs),
+                links=(
+                    Link(role="research_unit", version_ref=unit),
+                    Link(role="research_manifest", version_ref=manifest),
+                ),
+                payload=finding,
+            )
+            ref = _VersionCommands(db).record_research_version(judge, draft)
+            return ref, direction
+
     def run(self, context: UUID | None = None) -> dict[str, object]:
         context, hyp, plan_ref, manifest, panel, code_sha = self.freeze(context)
         intents = self.propose(manifest, panel)
-        results = {}
+        results: dict[Cohort, CounterResult] = {}
         for index, (cohort, name) in enumerate(TASKS.items()):
-            result = self.cohort(manifest, panel, code_sha, cohort, intents[name], index)
+            if cohort == "replication" and results["primary"].reason.startswith("terminal_task_"):
+                # The frozen DAG cannot dispatch this cohort after a terminal predecessor.
+                judge = self.ctx("validator", str(manifest) + "/replication/verification", index)
+                result = analyze(judge.project, manifest, cohort, panel, None, {})
+                result = result.model_copy(
+                    update={"reason": "terminal_predecessor", "validator_ref": judge.actor}
+                )
+                self._append(
+                    judge,
+                    manifest,
+                    ManifestReceipt(
+                        actual_versions=(METHOD, code_sha, result.evp_analysis_sha256),
+                        cost_units=0,
+                        result=result.verdict,
+                        fault=result.reason,
+                        source_refs=(self.source,),
+                        counter_result=result,
+                    ),
+                    None,
+                )
+            else:
+                result = self.cohort(manifest, panel, code_sha, cohort, intents[name], index)
             results[cohort] = result
         self.material_grant("staff", manifest, None)
-        verdicts = [r.verdict for r in results.values()]
-        direction = verdicts[0] if len(set(verdicts)) == 1 else "inconclusive"
+        finding, direction = self.decision(manifest, hyp)
         return dict(
             project_id=str(self.config.ref("project")),
             goal_ref=str(self.goal),
@@ -334,6 +461,7 @@ class CounterStudy(PostgresResearchFoundation):
             hypothesis_ref=str(hyp),
             plan_ref=str(plan_ref),
             manifest_ref=str(manifest),
+            finding_ref=str(finding),
             verdict=direction,
             cohorts={
                 k: v.model_dump(mode="json", exclude={"observations"}) for k, v in results.items()
@@ -352,7 +480,19 @@ class CounterStudy(PostgresResearchFoundation):
         who = "program" if cohort == "primary" else "replicator"
         prefix = f"{manifest}/{cohort}"
         judge = self.ctx("validator", prefix + "/verification", index)
-        self.decisions.decide(self.ctx("scanner", prefix + "/decision"))
+        with self._authorized(judge, Scope.RESEARCH_READ) as (db, _, _):
+            dispatch_needed = not db.execute(
+                """SELECT 1 FROM decision_task d JOIN task t
+                ON (t.project_id,t.id)=(d.project_id,d.task_id) WHERE (d.project_id,d.intent_id)=(%s,%s)
+                AND (t.state NOT IN ('CREATED','READY') OR EXISTS(SELECT FROM research_permit p
+                    WHERE (p.project_id,p.task_id)=(t.project_id,t.id) AND p.state='ISSUED'
+                    AND p.expires_at>clock_timestamp()))""",
+                (judge.project, intent),
+            ).fetchone()
+        if dispatch_needed:
+            self.decisions.run_pending(
+                replace(self.ctx("scanner", prefix + "/decision"), command_id=uuid4())
+            )
         with self._authorized(judge, Scope.RESEARCH_READ) as (db, _, _):
             (g,) = _one(
                 db.execute(
@@ -445,6 +585,7 @@ class CounterStudy(PostgresResearchFoundation):
             version += 1
             state = "SUBMITTED"
         output = {}
+        measured_run = None
         if artifact and run_id:
             judge = replace(judge, grant=self.material_grant("validator", manifest, cohort))
             with self._authorized(judge, Scope.RESEARCH_READ) as (db, _, grant):
@@ -459,11 +600,12 @@ class CounterStudy(PostgresResearchFoundation):
                         )
                     )
                 )
-                (expected,) = _one(
+                measured_run, expected = _one(
                     db.execute(
-                        """SELECT output FROM counter_measurement WHERE
-                    (project_id,run_id,manifest_ref,cohort)=(%s,%s,%s,%s)""",
-                        (judge.project, run_id, manifest, cohort),
+                        """SELECT m.run_id,m.output FROM counter_measurement m JOIN run r
+                    ON (r.project_id,r.id)=(m.project_id,m.run_id)
+                    WHERE (m.project_id,r.task_id,m.manifest_ref,m.cohort)=(%s,%s,%s,%s)""",
+                        (judge.project, task, manifest, cohort),
                     )
                 )
                 _authorize(db, judge, grant, Scope.RESEARCH_READ)
@@ -487,9 +629,14 @@ class CounterStudy(PostgresResearchFoundation):
             )
         elif state not in ("ACCEPTED", "FAILED", "REJECTED", "CANCELLED"):
             raise Rejected("counter_waiting_for_permit")
-        result = analyze(judge.project, manifest, cohort, panel, run_id, output)
+        result = analyze(judge.project, manifest, cohort, panel, measured_run, output)
+        if state in ("FAILED", "CANCELLED", "REJECTED"):
+            result = result.model_copy(
+                update={"verdict": "inconclusive", "reason": "terminal_task_" + state.lower()}
+            )
         result = result.model_copy(
             update=dict(
+                delivery_run_ref=run_id,
                 permit_ref=permit,
                 executor_ref=owner,
                 validator_ref=judge.actor,
@@ -505,7 +652,10 @@ class CounterStudy(PostgresResearchFoundation):
             source_refs=(artifact,) if artifact else (self.source,),
             counter_result=result,
         )
-        self._append(judge, manifest, receipt, None)
+        with self._authorized(
+            self.ctx("validator", "base-verification"), Scope.ADMIN, write_project=True
+        ) as (db, _, _):
+            _VersionCommands(db)._append(judge, manifest, receipt, None)
         return result
 
 

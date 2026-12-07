@@ -191,6 +191,11 @@ def install(
         ("generate", (Scope.READ,)),
         ("score", (Scope.READ,)),
         ("analyze", (Scope.READ,)),
+        *(
+            (("counter-reviewer", (Scope.READ, Scope.RESEARCH_READ, Scope.ADMIN)),)
+            if mechanism
+            else ()
+        ),
     ):
         ctx = c.context(who)
         db.execute(
@@ -271,9 +276,10 @@ def install(
         )
         if method_trial and name == "observe":
             template_caps["method_attempt"] = 0
+        method_sha = _digest([name, requirements])
         output_schema = policy
         if mechanism and name != "observe":
-            from eureka.counter_experiment import output_fields
+            from eureka.counter_experiment import method_digest, output_fields
 
             output_schema = c.ref("wp03/schema/" + name)
             db.execute(
@@ -282,10 +288,11 @@ def install(
             )
             template_caps = caps
             requirements.update(verification="counter-intervention@1")
+            method_sha = method_digest(name, requirements)
         if method:
             db.execute(
                 "INSERT INTO approved_method VALUES (%s,%s,%s,%s,%s,'obs@1',%s)",
-                (project, method, policy, protocol, phase, _digest([name, requirements])),
+                (project, method, policy, protocol, phase, method_sha),
             )
         db.execute(
             "INSERT INTO research_template VALUES (%s,%s,%s,%s,%s,%s,'obs@1',%s,%s,%s,%s)",

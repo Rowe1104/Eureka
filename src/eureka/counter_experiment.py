@@ -1,6 +1,7 @@
 """Bounded intervention design, measurement and EVP analysis for the private counter study."""
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
@@ -23,7 +24,7 @@ from eureka.dare.research_foundation import (
     MechanismHypothesis,
 )
 from eureka.hypothesis_engine import Observations, Rule, fit, predictions
-from eureka.research_sdk import evp
+from eureka.research_sdk import evp, intervenable_counter
 from eureka.research_sdk.analyzer_v1 import digest
 from eureka.research_sdk.intervenable_counter import ARMS, measure
 from eureka.research_sdk.private_method import signed_plan
@@ -31,6 +32,31 @@ from eureka.research_sdk.private_method import signed_plan
 METHOD = "counter-intervention@1"
 TASKS: dict[Cohort, str] = {"primary": "counter_panel", "replication": "counter_replication"}
 SCOPE = "Synthetic two-per-item counter, fresh lists of lengths 3 through 62"
+
+
+def code_archive() -> dict[str, str]:
+    return {
+        "language": "python",
+        "path": "intervenable_counter.py",
+        "source": Path(intervenable_counter.__file__).read_text("utf8"),
+    }
+
+
+def method_digest(task_type: str, requirements: Mapping[str, object]) -> str:
+    return digest(
+        [
+            METHOD,
+            task_type,
+            requirements,
+            digest(code_archive()),
+            hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            signed_plan("behavior")["manifest"]["image_sha256"],
+        ]
+    )
+
+
+def delivery_bytes(output: Mapping[str, int]) -> bytes:
+    return json.dumps(delivery(output), sort_keys=True, separators=(",", ":")).encode()
 
 
 def output_fields(task_type: str) -> dict[str, str]:
@@ -151,8 +177,8 @@ def plan(hypothesis: UUID, review: UUID, forecast: Forecast) -> ExperimentPlan:
         metrics=("intact, sham and restored agree with forecast; removed differs",),
         scoring="Compare intact forecast hit to removed hit. Require sham and recovery integrity.",
         effect="paired difference in exact-hit rate; minimum one half",
-        analysis="signed esim-paired-analysis behavior 1.0; two-sided Hoeffding interval",
-        criteria="Support requires lower bound >= 0.5 and restored/sham agreement plus rival separation. Challenge requires upper bound < 0.5. Other results are inconclusive.",
+        analysis="signed esim-paired-analysis behavior 1.0; two-sided Hoeffding bound on paired hits; interpretation limited to the enumerated deterministic lengths",
+        criteria="Support requires lower bound >= 0.5 and restored/sham agreement plus rival separation. Challenge requires upper bound < 0.5 or failed restoration with intact sham and resource controls. Other results are inconclusive.",
         missing="Any missing arm or unequal resource count makes cohort inconclusive.",
         multiplicity="one prespecified paired contrast; conjunctive controls; require both cohorts",
         stopping="all allocated units once or terminal task failure; no optional extension",

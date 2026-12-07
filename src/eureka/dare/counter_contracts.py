@@ -63,6 +63,7 @@ class CounterResult(Frozen):
     cohort: Cohort
     manifest_ref: UUID
     run_ref: UUID | None
+    delivery_run_ref: UUID | None = None
     executor_ref: UUID | None = None
     validator_ref: UUID | None = None
     permit_ref: UUID | None = None
