@@ -7,15 +7,17 @@
 |交付项|可复核入口|
 |---|---|
 |1. 已有 jobs 与测试组|[初始检查与映射](wp00-ci-baseline.md)、[单一主组表](../tools/ci_groups.py)|
-|2. L0～L4 与影响范围|[Engineering quality](../.github/workflows/quality.yml)、[候选分类](../tools/change_impact.py)、[科研场景依赖](../tools/compose_impact.py)|
+|2. L0～L4 与影响范围|[Engineering quality](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/.github/workflows/quality.yml)、[候选分类](../tools/change_impact.py)、[科研场景依赖](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/tools/compose_impact.py)|
 |3. PG 锁与并发|本文 PostgreSQL 实测，基线报告的 1～4 worker 峰值与数据库清理对账。|
-|4. 可独立运行的 L1/L2|[单组入口](../tools/ci_component.sh)、[完整系统入口](../tools/check_compose.sh)；本文两组冻结对照。|
+|4. 可独立运行的 L1/L2|[单组入口](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/tools/ci_component.sh)、[完整系统入口](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/tools/check_compose.sh)；本文两组冻结对照。|
 |5. 同候选 Gate|[聚合判定](../tools/quality_gate.py)、本文普通文档、失败传播及真实合并候选回执。|
-|6. 脱敏失败诊断|[运行环境证据](../tools/ci_stack_evidence.sh)、[阶段诊断](../tools/ci_stage.py)，基线报告列出保留范围与期限。|
+|6. 脱敏失败诊断|[运行环境证据](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/tools/ci_stack_evidence.sh)、[阶段诊断](https://github.com/Rowe1104/Eureka/blob/866a078e86d94deed4cd042d9c9a59299f614e34/tools/ci_stage.py)，基线报告列出保留范围与期限。|
 |7. 三环境及运维|[启动、更新、停机、回退与清理命令](development.md)，本文记录真实隔离、回退、中断恢复及预览关闭核验。|
 |8. 私有 Studio|本文 Development 及三个实际候选的后端、浏览器、截图、SHA 和合成标记。|
 |9. 开发文档|[仓库入口](../README.md)、[Agent 规则](../AGENTS.md)、[文档索引](README.md)、[开发计划](03-无人值守开发计划.md)、[运行手册](development.md)、[审查指南](code-review.md)。|
 |10. 风险和回退|本文末节列明已测范围、未运行资源和回退方式。|
+
+#66 候选 `0950184283ef1d03836602f378ba5c24e17d179f` 的 phases 检查发现，仓库 checkout 中有效的 workflow 相对链接在精简 verify 镜像中不存在。上表改用已核验 Git 对象的固定提交链接指向镜像外的工作流及主机脚本。执行 `docker build --target verify -t eureka-wp00-ec6509-doc-verification .` 和 `docker run --rm --network none eureka-wp00-ec6509-doc-verification python tools/check_contracts.py`，镜像内 457 个本地链接和契约检查通过。[初次失败](https://github.com/Rowe1104/Eureka/actions/runs/47768586540/job/146460415157)
 
 ## PostgreSQL 与完整 Compose
 
