@@ -71,6 +71,28 @@ class MechanismHypothesis(Contract):
         return self
 
 
+class DiscoveryBarrier(Contract):
+    category: Literal[
+        "theoretical_conflict",
+        "unobservable",
+        "unidentifiable",
+        "missing_method",
+        "resource_authorization",
+        "existing_research",
+    ]
+    reason: Text
+    restart_condition: Text
+
+
+class Discovery(Contract):
+    engine_version: Text
+    mode: Literal["offline_synthetic"] = "offline_synthetic"
+    actual_cost: Literal[0] | None
+    status: Literal["candidate", "rejected", "waiting"]
+    barrier: DiscoveryBarrier | None
+    knowledge_versions: tuple[UUID, ...] = Field(default=(), max_length=32)
+
+
 class ContextManifest(Contract):
     kind: Literal["context_manifest"] = "context_manifest"
     event_ref: UUID
@@ -82,6 +104,7 @@ class ContextManifest(Contract):
     visible_summary: Text
     exposure: Text
     limit: int = Field(strict=True, ge=1)
+    discovery: Discovery | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HypothesisReview(Contract):
