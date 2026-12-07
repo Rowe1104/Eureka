@@ -62,6 +62,7 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
         raise ValueError("candidate, scope or exact Studio history differs from PostgreSQL")
     totals: Counter[str] = Counter(
         observation_rows=0,
+        initial_observation_rows=0,
         judged_trials=0,
         proposals=0,
         waits=0,
@@ -75,17 +76,24 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
         product_gpt_reconciled=0,
     )
     requests: dict[UUID, UsageReceipt] = {}
-    previous_proposal: Proposed | None = None
-    for record in pg.records:
+    for index, record in enumerate(pg.records):
         study = record.bounded_study
         detail = study.detail
         if isinstance(detail, Observed):
             totals["observation_rows"] += len(detail.observations)
+            if index == 0:
+                totals["initial_observation_rows"] = len(detail.observations)
         if isinstance(detail, Judged):
             judgment = detail.judgment
             proposal = judgment.proposal
-            if previous_proposal is None or previous_proposal.proposal != proposal:
+            if index < 2:
+                raise ValueError("judgment lacks its proposal and measurement")
+            plan = pg.records[index - 2].bounded_study.detail
+            observed = pg.records[index - 1].bounded_study.detail
+            if not isinstance(plan, Proposed) or plan.proposal != proposal:
                 raise ValueError("judgment lacks its preceding exact proposal")
+            if not isinstance(observed, Observed) or observed.observations != (judgment.actual,):
+                raise ValueError("judgment lacks its preceding exact measurement")
             if judgment.actual.trial != proposal.trial:
                 raise ValueError("measurement used a different trial")
             actual = judgment.actual.comparisons
@@ -126,7 +134,6 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
                         raise ValueError("product dispatch without recorded coverage")
                 requests[receipt.request_ref] = receipt
                 totals[f"{receipt.channel}_{receipt.disposition}"] += 1
-        previous_proposal = detail if isinstance(detail, Proposed) else None
     return dict(totals)
 
 

@@ -40,6 +40,7 @@ def history() -> dict[str, Any]:
     details = [
         {"event": "observed", "observations": [reading]},
         {"event": "proposed", "proposal": proposal, "receipt": receipt},
+        {"event": "observed", "observations": [reading]},
         {
             "event": "judged",
             "judgment": {"proposal": proposal, "actual": reading, "verdict": "neither"},
@@ -78,12 +79,13 @@ def test_unordered_history_and_separate_counts() -> None:
     payload["records"].reverse()
     counts = reconcile(pg, Snapshot.model_validate(payload))
     assert [counts[k] for k in ("observation_rows", "judged_trials", "proposals", "waits")] == [
-        1,
+        2,
         1,
         1,
         1,
     ]
     assert counts["engineering_double_settled"] == 1
+    assert counts["initial_observation_rows"] == 1
     assert counts["product_gpt_settled"] == counts["product_gpt_unknown"] == 0
 
 
@@ -117,19 +119,23 @@ def test_reject_mixed_exports_and_omitted_tail(field: str) -> None:
         reconcile(saved, Snapshot.model_validate(data))
 
 
-@pytest.mark.parametrize("problem", ["trial", "proposal", "verdict", "double_charge", "channel"])
+@pytest.mark.parametrize(
+    "problem", ["trial", "observation", "proposal", "verdict", "double_charge", "channel"]
+)
 def test_recompute_even_when_exports_agree(problem: str) -> None:
     data = history()
     details = [row["bounded_study"]["detail"] for row in data["records"]]
-    judgment = details[2]["judgment"]
+    judgment = details[3]["judgment"]
     if problem == "trial":
         judgment["actual"] = {"trial": {"length": 3, "order": "ascending"}, "comparisons": 1}
+    elif problem == "observation":
+        details[2]["observations"] = [{**judgment["actual"], "comparisons": 3}]
     elif problem == "proposal":
         judgment["proposal"] = {**judgment["proposal"], "question": "replaced"}
     elif problem == "verdict":
         judgment["verdict"] = "primary_only"
     elif problem == "double_charge":
-        details[3]["receipt"] = details[1]["receipt"]
+        details[4]["receipt"] = details[1]["receipt"]
     else:
         details[1]["receipt"]["channel"] = "product_gpt"
     same = Snapshot.model_validate(data)

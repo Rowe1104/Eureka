@@ -1,6 +1,6 @@
 # WP-04 包级验收
 
-本切片建立只读对账工具和独立验收口径，对应 DEV-007/008/013/015/027/028、TC-02/03/07–10/35。可留存的方法材料包括[协议 1.1.0 和同一程序的新条件候选](research-protocols/wp04-bounded-1.1.0.md)、[开发暴露清单](research-protocols/wp04-exposure-1.1.0.md)及[空白独立审查回执](research-protocols/wp04-review-form-1.1.0.md)。实际分配、出站材料、逐请求凭证和原始运行记录由私有角色保管。正式科研出口要求见[开发计划 §5](03-无人值守开发计划.md#5-wp-04-真实自主科研闭环)。
+本切片建立只读对账工具和独立验收口径，对应 DEV-007/008/013/015/027/028、TC-02/03/07–10/35。当前[协议 1.2.0](research-protocols/wp04-bounded-1.2.0.md)及[空白独立审查回执](research-protocols/wp04-review-form-1.2.0.md)按宿主仅向 Orca 提交一轮 Codex 科研任务计量。研究材料包括[同一排序程序的新条件候选](research-protocols/wp04-bounded-1.1.0.md)和[开发暴露清单](research-protocols/wp04-exposure-1.1.0.md)。实际分配、出站材料、逐轮凭证和原始运行记录由私有角色保管。正式科研出口要求见[开发计划 §5](03-无人值守开发计划.md#5-wp-04-真实自主科研闭环)。
 
 ## 可以独立重复的检查
 
