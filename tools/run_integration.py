@@ -6,7 +6,6 @@ import argparse
 import inspect
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +13,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -281,6 +281,13 @@ def run_pytest_group(
     env = os.environ.copy()
     if env_overrides:
         env.update(env_overrides)
+        # Match the run-wide DB audit prefix while keeping the lane identifiable in pg_database.
+        lane = junit_path.stem
+        env["EUREKA_TEST_LANE"] = (
+            lane.split("-")[-1]
+            if lane.startswith("shard-")
+            else ("h" if lane == "isolated-serial" else "s")
+        )
     started = monotonic()
     completed = subprocess.run(
         command,
@@ -327,6 +334,29 @@ def resolve_phase(raw_phase: str | None) -> tuple[str, bool]:
     return raw_phase, raw_phase not in PHASE_SKIP_ISOLATED
 
 
+def export_junit(source: Path, target: Path) -> None:
+    """Export test identity, timing and verdict without tracebacks, SQL or captured data."""
+    root = ET.parse(source).getroot()
+    for node in root.iter():
+        node.text = None
+        node.tail = None
+        allowed = {
+            "name",
+            "classname",
+            "time",
+            "tests",
+            "errors",
+            "failures",
+            "skipped",
+            "timestamp",
+        }
+        node.attrib = {key: value for key, value in node.attrib.items() if key in allowed}
+        for child in list(node):
+            if child.tag not in {"testsuite", "testcase", "error", "failure", "skipped"}:
+                node.remove(child)
+    ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
+
+
 def _find_leftover_databases(dsn: str, run_id: str) -> tuple[str, ...]:
     prefix = f"eureka_test_{run_id}_"
     import psycopg
@@ -348,6 +378,7 @@ def run_suite(
     diagnostics_dir: Path | None = None,
 ) -> int:
     started = monotonic()
+    started_at = datetime.now(UTC).isoformat()
     phase, run_isolated = resolve_phase(os.environ.get("EUREKA_SMOKE_PHASE"))
     run_id = uuid4().hex[:8]
     partition = collect_partition(targets)
@@ -457,7 +488,10 @@ def run_suite(
             if diagnostics_dir is not None:
                 diagnostics_dir.mkdir(parents=True, exist_ok=True)
                 for xml_file in tmp.glob("*.xml"):
-                    shutil.copy2(xml_file, diagnostics_dir / xml_file.name)
+                    try:
+                        export_junit(xml_file, diagnostics_dir / xml_file.name)
+                    except (ET.ParseError, OSError) as exc:
+                        integrity_errors.append(f"JUnit export failed: {exc}")
 
     telemetry = None
     if sampler is not None:
@@ -548,6 +582,8 @@ def run_suite(
     if diagnostics_dir is not None:
         summary_payload = {
             "run_id": run_id,
+            "started_at": started_at,
+            "ended_at": datetime.now(UTC).isoformat(),
             "phase": phase,
             "groups": list(groups),
             "targets": list(targets),
@@ -560,7 +596,7 @@ def run_suite(
             "failed": total_failures,
             "errors": total_errors,
             "leftover_databases": list(leftover_dbs),
-            "integrity_errors": integrity_errors,
+            "integrity_errors": [message.split(":", 1)[0] for message in integrity_errors],
             "postgres_telemetry": {**asdict(telemetry), **asdict(settings)}
             if telemetry and settings
             else None,

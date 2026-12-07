@@ -8,13 +8,6 @@ on:
       - 'docs/**'
       - 'tools/**'
       - '.github/workflows/contracts.yml'
-  pull_request:
-    paths:
-      - 'README.md'
-      - 'AGENTS.md'
-      - 'docs/**'
-      - 'tools/**'
-      - '.github/workflows/contracts.yml'
   workflow_dispatch:
 
 concurrency:

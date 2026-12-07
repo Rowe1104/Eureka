@@ -11,6 +11,24 @@ private_project="eureka-m1-$suffix"
 test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "$test_project")
 dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "$dev_project")
 private_pid=
+diagnostics=${EUREKA_CI_DIAGNOSTICS:-}
+if [[ -n $diagnostics ]]; then
+  mkdir -p "$diagnostics"
+  date -u +'%FT%TZ' > "$diagnostics/started.txt"
+fi
+
+run_suite() {
+  local phase=$1
+  shift
+  local opts=() args=()
+  if [[ -n $diagnostics ]]; then
+    mkdir -p "$diagnostics/$phase"
+    sudo chown 65532 "$diagnostics/$phase"
+    opts=(-v "$diagnostics/$phase:/evidence")
+    args=(--diagnostics-dir /evidence)
+  fi
+  "$@" run --rm "${opts[@]}" -e EUREKA_SMOKE_PHASE="$phase" verify python tools/run_integration.py "${args[@]}" tests/integration
+}
 
 cleanup() {
   local status=$? private_status=0 dev_status=0 test_status=0
@@ -24,11 +42,19 @@ cleanup() {
     "${test_stack[@]}" ps --all
     "${dev_stack[@]}" ps --all
   fi
+  local evidence_status=0
+  if [[ -n $diagnostics ]]; then
+    bash tools/ci_stack_evidence.sh "$diagnostics" "$test_project" .env.test.example
+    evidence_status=$?
+  fi
   "${dev_stack[@]}" down --timeout 10
   dev_status=$?
   "${test_stack[@]}" down --timeout 10
   test_status=$?
-  for result in "$status" "$private_status" "$dev_status" "$test_status"; do
+  if [[ -n $diagnostics ]]; then
+    printf '{"test_exit":%s,"private_exit":%s,"dev_cleanup":%s,"test_cleanup":%s,"evidence_exit":%s}\n' "$status" "$private_status" "$dev_status" "$test_status" "$evidence_status" > "$diagnostics/cleanup.json"
+  fi
+  for result in "$evidence_status" "$status" "$private_status" "$dev_status" "$test_status"; do
     if (( result != 0 )); then
       exit "$result"
     fi
@@ -86,10 +112,17 @@ for service in api web postgres objects; do
 done
 "${test_stack[@]}" run --rm verify python tools/check_contracts.py
 "${test_stack[@]}" run --rm verify alembic current --check-heads
-"${test_stack[@]}" run --rm verify python tools/measure_pg_locks.py --workers 4 --iterations 2
+probe_opts=() probe_args=()
+if [[ -n $diagnostics ]]; then
+  mkdir -p "$diagnostics/locks"
+  sudo chown 65532 "$diagnostics/locks"
+  probe_opts=(-v "$diagnostics/locks:/evidence")
+  probe_args=(--output-json /evidence/stress.json)
+fi
+"${test_stack[@]}" run --rm "${probe_opts[@]}" verify python tools/measure_pg_locks.py --workers 4 --iterations 2 "${probe_args[@]}"
 # Preserve due work across a real private scanner outage. The recreated service must drain it.
 "${test_stack[@]}" stop recovery
-"${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=write verify
+run_suite write "${test_stack[@]}"
 echo "Test stack write phase completed in $((SECONDS - write_started))s"
 
 # Start private M1/M4 acceptance after write-phase DB shards finish so 4-core
@@ -118,7 +151,7 @@ done
 [[ "$(curl --fail --silent --show-error --max-time 5 "http://$api_address/healthz")" == '{"status":"ok"}' ]]
 home=$(curl --fail --silent --show-error --max-time 5 "http://$web_address/")
 [[ "$home" == *'<h1>Eureka</h1>'* ]]
-"${dev_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=empty verify
+run_suite empty "${dev_stack[@]}"
 echo "Development stack empty phase completed in $((SECONDS - empty_started))s"
 
 echo "Verify Worker shutdown and persistence after container recreation"
@@ -130,7 +163,7 @@ docker logs "$worker" 2>&1 | grep -F worker_stopped
 [[ "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" == 0 ]]
 "${test_stack[@]}" down --timeout 10
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
-"${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=persisted verify
+run_suite persisted "${test_stack[@]}"
 echo "Test stack persisted phase completed in $((SECONDS - persisted_started))s"
 
 private_wait_started=$SECONDS

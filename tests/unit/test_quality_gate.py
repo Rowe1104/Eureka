@@ -187,3 +187,29 @@ def test_source_checkout_cannot_masquerade_as_merge_candidate() -> None:
     assert gate.evaluate_gate(plan, _results_for_plan(plan), allow_head_only=True).passed
     plan["head_only"] = False
     assert not gate.evaluate_gate(plan, _results_for_plan(plan), allow_head_only=True).passed
+
+
+def test_actions_cancelled_or_unexpected_skip_fails_even_with_matching_receipts() -> None:
+    plan = (
+        _load("change_impact")
+        .classify_changes(
+            ["README.md"],
+            event_name="pull_request",
+            source_head_sha=HEAD_SHA,
+            base_sha=BASE_SHA,
+            tested_candidate_sha=CANDIDATE_SHA,
+        )
+        .to_dict()
+    )
+    gate = _load("quality_gate")
+    needs = {
+        name: {"result": "success"} for name in ("plan", "contracts", "python", "web", "compose")
+    }
+    needs["components"] = {"result": "skipped"}
+    receipts = _results_for_plan(plan)
+    assert gate.evaluate_gate(plan, receipts, actions_needs=needs).passed
+    for bad in ("skipped", "cancelled", "timed_out", "failure"):
+        needs["compose"]["result"] = bad
+        assert not gate.evaluate_gate(plan, receipts, actions_needs=needs).passed
+    del needs["compose"]
+    assert not gate.evaluate_gate(plan, receipts, actions_needs=needs).passed
