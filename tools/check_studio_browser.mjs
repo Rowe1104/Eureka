@@ -73,11 +73,22 @@ try {
     entry,
     operations;
   const observed = new Set();
+  const finalRequests = new Set();
+  let navigationComplete = false,
+    finalEntry;
   const statuses = [];
   let responseReadErrors = 0;
   const pending = new Map();
   socket.addEventListener("message", ({ data }) => {
     const msg = JSON.parse(data);
+    if (
+      navigationComplete &&
+      msg.method === "Network.requestWillBeSent" &&
+      msg.params.request.url === url.origin + "/workspace" &&
+      msg.params.request.method === "POST"
+    ) {
+      finalRequests.add(msg.params.requestId);
+    }
     if (
       msg.method === "Network.responseReceived" &&
       msg.params.response.url === url.origin + "/workspace"
@@ -93,6 +104,12 @@ try {
         .then(({ body }) => {
           const row = JSON.parse(body);
           if (row.project_id && row.identity) entry = row;
+          if (
+            finalRequests.delete(msg.params.requestId) &&
+            row.project_id &&
+            row.identity
+          )
+            finalEntry = row;
           if (
             typeof row.projection_ref === "string" &&
             row.ready_count !== undefined
@@ -210,12 +227,12 @@ try {
     Buffer.from(shot.data, "base64"),
   );
   if (mode === "--foundation") {
-    const { checkFoundation } = await import("./check_foundation_browser.mjs");
+    const { checkFoundation, verifyFoundationEntry } =
+      await import("./check_foundation_browser.mjs");
     const expected = JSON.parse(await readFile(expectedFile, "utf8"));
     assert.equal(expected.tested_candidate_sha, expectedSha);
     assert.equal(expected.project_id, report.project);
-    assert.equal(entry.preview.work_package, "WP-01");
-    assert.equal(entry.preview.freshness, "current");
+    verifyFoundationEntry(entry, expected);
     report.foundation = await checkFoundation({
       expected,
       output,
@@ -223,6 +240,11 @@ try {
       send,
       until,
     });
+    // Wait for Studio's own authenticated periodic entry request started after the last click.
+    navigationComplete = true;
+    await until(() => finalEntry, "fresh entry after foundation navigation");
+    verifyFoundationEntry(finalEntry, expected);
+    report.preview = finalEntry.preview;
   }
   if (follow) {
     assert.equal(entry.preview.freshness, "current");

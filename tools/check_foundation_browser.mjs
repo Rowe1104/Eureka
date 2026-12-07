@@ -16,6 +16,17 @@ const labels = {
   research_finding: "Research finding",
 };
 
+export function verifyFoundationEntry(entry, expected) {
+  assert.equal(entry.project_id, expected.project_id);
+  assert.equal(
+    entry.preview?.tested_candidate_sha,
+    expected.tested_candidate_sha,
+  );
+  assert.equal(entry.preview.work_package, "WP-01");
+  assert.equal(entry.preview.data_type, "synthetic");
+  assert.equal(entry.preview.freshness, "current");
+}
+
 function label(record) {
   const { question, mechanism, summary } = record.payload;
   return [

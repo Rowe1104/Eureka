@@ -4,6 +4,17 @@
 
 [Studio #71](https://github.com/Rowe1104/Eureka/pull/71) 已合入 main。源提交为 `40b94e1d997d6f66b691cee23d39bd21565cbb9b`，受测候选 `f93c6030b196ed3f302921688871a2db39705546` 与 squash 提交 `c5cf4077f70ab33cacbabd15057e9becae50d2b2` 共享 Git 树 `c6d38a948f7f6b9e010740bd89477ecef5689df8`。
 
+[后端 #73](https://github.com/Rowe1104/Eureka/pull/73) 随 `4a1421dabdd884c450211768d075d99cf3e36b84` 合入。#72 从此主干构建的第一个包级候选为 `46583eef6c09574d4f7908d02cf099971c0342a9`，源提交 `cfaec511243a57ed13f381eb2ccd1e5afd499481`。
+
+首候选的 [Engineering quality，attempt 1](https://github.com/Rowe1104/Eureka/actions/runs/47802054478) 已通过。另以此候选归档在独立 PG 16.16 与 S3 执行以下检查。
+
+| 检查 | 首候选结果 |
+|---|---|
+| `bash tools/check_foundation_migration.sh` | PASS。m018 旧 Goal 和对象、空历史降级、带数据降级拒绝、恢复与重放、真实过期授权读写拒绝、撤回重放和引用拒绝均通过。源工件 SHA-256 为 `eb5bd2d3ffb079e48b6ad1b73ab8f5acc9787995a0eaad820bd998bcd4c7134c`。 |
+| 双项目边界探针 | PASS，1/1。两份合法项目身份在同库内各自读取自己的 Goal，双向外部详情、来源和固定版本引用均拒绝。 |
+| `python tools/run_integration.py --workers 3 tests/integration/test_research_foundation.py tests/integration/test_confirmation.py tests/integration/test_protocol_replacement.py tests/integration/test_claims.py::test_tc22_competing_compatible_synthesis_concurrency_and_reopen` | PASS，20/20，零跳过。覆盖实物冻结、缺证据升级、历史保护、EVP 确认、复算和替换。 |
+| 正常 Preview | FAIL，runtime 镜像构建时 containerd 创建临时挂载目录返回 I/O 错误；清理该实例的地址预留时文件系统为只读。宿主 C 盘剩余约 68 MiB，实例未激活。该轮预置、浏览器、运行镜像摘要及实例回退为 NOT RUN。 |
+
 ## 验收数据和比对方法
 
 使用一次性合成计数器项目。保留宿主原 Goal 作为历史对照，在同一项目新建一个 Program 对应的 Goal。第一个问题研究相同输入重复出现时输出是否变化，第二个问题研究输入次序改变时输出是否变化。第一个问题登记按条累加与按值去重两种竞争预测，修订时保留原假设版本及指向该版本的审查。成果引用实际产生的私有合成工件，记录适用条件、贡献及独立价值。缺少的运行条件记为 unknown。
@@ -48,6 +59,8 @@ python3 tools/private_preview.py code --pr "$PR" |
 前一已验证 slot 存在时执行 `python3 tools/private_preview.py rollback --pr "$PR"` 并用 `status` 核对。首版只有一个 slot 时可执行 `stop --pr "$PR"` 停机，然后以原候选 `sync` 恢复。迁移退版在隔离副本演练。单包截图、PG 摘要和 S3 digest 仅取自当前合成实例。
 
 从候选源码运行 `bash tools/check_foundation_migration.sh` 会创建独立的合成 PG、S3 和拒绝账本，使用随机账号与密码。容器通过内部网络访问服务。该命令从空库安装 m018 和正常合成研究项目，随后执行升级、两种降级路径、过期授权和撤回检查，退出时清理资源。默认地址池不足的宿主可沿用 WP-00 的 `EUREKA_PREVIEW_IPV4_POOL` 设置。
+
+项目边界可在同候选的独立 verify 环境复验。启动 postgres、objects、deny-vault、restore-objects，升级数据库至 head。以只读卷将 `tools/check_foundation_projects.py` 挂载至 verify 容器同名的 `/app/tools/` 路径，执行 `python -m pytest -q -p tests.integration.conftest tools/check_foundation_projects.py`。两套测试身份和材料由集成夹具建立，Goal 与版本使用正式命令创建；同一个数据库中两边均须只读到自己的列表和版本，拒绝外部详情、来源和固定版本引用，最后核对仅有两个版本与两份写入回执。
 
 ## 已有证据与未测范围
 

@@ -4,14 +4,73 @@ import argparse
 import importlib
 import json
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 
-from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.research_foundation import CodeSnapshot, EvidenceProfile, ResearchDraft
 from eureka.private_bootstrap import bootstrap
 from eureka.private_study_setup import StudyInput
+
+
+def test_seed_uses_persisted_claim_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    helper = importlib.import_module("seed_foundation_preview")
+    goal, actor, grant = uuid4(), uuid4(), uuid4()
+    inputs = helper.Inputs(
+        goal,
+        uuid4(),
+        datetime.now(UTC),
+        uuid4(),
+        uuid4(),
+        CodeSnapshot(
+            artifact_ref=uuid4(), object_version="v1", sha256="a" * 64, form="full_source"
+        ),
+        uuid4(),
+        uuid4(),
+        "scope returned by the registered claim",
+    )
+    writer = Mock()
+    profiles: list[EvidenceProfile] = []
+
+    def context(label: str, expected: int) -> CommandContext:
+        key = uuid5(goal, label)
+        return CommandContext(goal, actor, grant, 1, 0, 0, expected, key, key)
+
+    def record(ctx: CommandContext, draft: ResearchDraft) -> UUID:
+        if isinstance(draft.payload, EvidenceProfile):
+            profiles.append(draft.payload)
+        return ctx.command_id
+
+    def freeze(ctx: CommandContext, draft: ResearchDraft) -> UUID:
+        if ctx.command_id == context("invalid code digest", 0).command_id:
+            raise Rejected("snapshot_digest_mismatch")
+        return ctx.command_id
+
+    writer.record_research_version.side_effect = record
+    writer.freeze_research_manifest.side_effect = freeze
+    writer.append_manifest_receipt.return_value = uuid4()
+    helper.seed(writer, context, inputs, lambda: "unit test")
+    assert profiles and all(
+        p.scope == inputs.claim_scope and p.claim_ref == inputs.claim for p in profiles
+    )
+
+
+def test_private_finding_export_uses_publication_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    helper = importlib.import_module("seed_foundation_preview")
+    row = {"kind": "research_finding", "payload": {"publication_ref": None}}
+    assert helper.exported_version(row) == {**row, "publication_state": "private"}
+    with pytest.raises(ValueError, match="remain private"):
+        helper.exported_version(
+            {"kind": "research_finding", "payload": {"publication_ref": "release"}}
+        )
+    assert helper.exported_version({"kind": "program"}) == {"kind": "program"}
 
 
 @pytest.mark.parametrize(

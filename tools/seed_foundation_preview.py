@@ -49,6 +49,8 @@ from eureka.private_foundation_assets import CODE, CODE_BYTES, CODE_NAME
 from eureka.private_runtime import Deployment, PreviewBuild
 from eureka.private_study_setup import StudyInput
 
+CLAIM_SCOPE = "Private synthetic integer counter; one repeated pair"
+
 
 @dataclass(frozen=True)
 class Inputs:
@@ -62,6 +64,7 @@ class Inputs:
     code: CodeSnapshot
     claim: UUID
     claim_version: UUID
+    claim_scope: str
 
 
 def seed(
@@ -123,7 +126,7 @@ def seed(
         edges[label] = Link(role=kind, version_ref=ref)
         return ref
 
-    scope = "Private synthetic integer counter; one repeated pair"
+    scope = CLAIM_SCOPE
     first = "Does duplicating one input change the count?"
     second = "Does exchanging two input positions change the count?"
     write("program", Program(scope=scope, category="primary", account_refs=(inputs.account,)))
@@ -242,7 +245,7 @@ def seed(
         EvidenceProfile(
             claim_ref=inputs.claim,
             claim_class="prediction",
-            scope=scope,
+            scope=inputs.claim_scope,
             required=("E3",),
             independence="New input and independent scorer",
             held_conditions=("Scoring rule",),
@@ -307,6 +310,14 @@ def seed(
     return versions
 
 
+def exported_version(row: dict[str, Any]) -> dict[str, Any]:
+    if row["kind"] != "research_finding":
+        return row
+    if row["payload"]["publication_ref"] is not None:
+        raise ValueError("Expected the synthetic finding to remain private")
+    return {**row, "publication_state": "private"}
+
+
 def export(
     foundation: PostgresResearchFoundation,
     staff: CommandContext,
@@ -332,7 +343,7 @@ def export(
                     FROM research_version v WHERE (v.project_id,v.goal_ref)=(%s,%s)""",
                     (staff.project, goal),
                 )
-                records = cur.fetchall()
+                records = [exported_version(row) for row in cur.fetchall()]
                 wanted = expected_versions if goal == inputs.goal else set()
                 if {row["version_ref"] for row in records} != wanted or any(
                     row["withdrawn"] for row in records
@@ -462,7 +473,7 @@ def main() -> None:
             family_ref=config.ref("wp01/family"),
             statement="Counting all inputs retains duplicates.",
             prediction="Duplicating one value increases the count by one.",
-            scope="Synthetic integer pair",
+            scope=CLAIM_SCOPE,
             alternative="Count distinct inputs",
             discriminator="Difference after duplicating the sole value",
             reason="Private WP-01 engineering fixture",
@@ -480,6 +491,7 @@ def main() -> None:
         code,
         claim,
         history.revisions[0].version_ref,
+        history.revisions[0].scope,
     )
 
     def run_counter() -> str:
