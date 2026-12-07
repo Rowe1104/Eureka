@@ -236,6 +236,8 @@ def extract_candidate(blob: bytes, src: Path) -> None:
 
 
 def study_bootstrap(work_package: str) -> list[str]:
+    if work_package == "WP-04":
+        return ["--bounded-goal", "Study how permitted input arrangements affect observed work"]
     samples = (("a",), ("a", "b"))
     # WP-02 and WP-03 expose only the observed inputs and outputs of this public counter.
     counts = [
@@ -345,6 +347,9 @@ def prepare(
         PREVIEW_RUNTIME_IMAGE=images["runtime_image"],
         PREVIEW_WEB_IMAGE=images["web_image"],
     )
+    if work_package == "WP-04":
+        # Keep the normal bounded consumer in the slot lifecycle, including stop and rollback.
+        env["COMPOSE_PROFILES"] = "study"
     for key in (
         "POSTGRES_PASSWORD",
         "RECOVERY_PASSWORD",
@@ -361,7 +366,7 @@ def prepare(
         stack(slot, "up", "-d", "--no-build", "--wait", "postgres", "objects", "deny-vault")
         for service in ("migrate", "material-buckets"):
             stack(slot, "run", "--rm", "--no-deps", service)
-        if work_package in {"WP-01", "WP-02", "WP-03"}:
+        if work_package in {"WP-01", "WP-02", "WP-03", "WP-04"}:
             stack(
                 slot,
                 "run",
