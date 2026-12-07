@@ -30,6 +30,7 @@ from ci_groups import (  # noqa: E402
     LOCK_HEAVY_TEST_FILES,
     resolve_group_targets,
 )
+from compose_lanes import WRITE_LANES, assigned_isolated, collection_digest  # noqa: E402
 from measure_pg_locks import LockSampler, read_postgres_settings  # noqa: E402
 
 STACK_FIXTURES = frozenset({"phase", "connection", "s3"})
@@ -378,12 +379,30 @@ def run_suite(
     groups: Sequence[str] = (),
     diagnostics_dir: Path | None = None,
     write_coverage: Path | None = None,
+    write_lane: str | None = None,
 ) -> int:
     started = monotonic()
     started_at = datetime.now(UTC).isoformat()
     phase, run_isolated = resolve_phase(os.environ.get("EUREKA_SMOKE_PHASE"))
     run_id = uuid4().hex[:8]
     partition = collect_partition(targets)
+    collection_hash = collection_digest((*partition.serial, *partition.isolated))
+    if write_lane is not None:
+        if (
+            phase != "write"
+            or write_lane not in WRITE_LANES
+            or diagnostics_dir is None
+            or write_coverage is None
+        ):
+            raise ValueError("Distributed write requires a verified write plan and diagnostics")
+        manifest = json.loads(write_coverage.read_text())
+        if not manifest["full_reason"] or manifest["covered"]:
+            raise ValueError("Distributed write requires full execution without component credit")
+        partition = Partition(
+            partition.rootdir,
+            partition.serial if write_lane == "stack" else (),
+            assigned_isolated(*split_lock_heavy_isolated(partition.isolated), write_lane),
+        )
     planned_isolated = partition.isolated if run_isolated else ()
     credited: dict[str, str] = {}
     if write_coverage is not None:
@@ -632,6 +651,8 @@ def run_suite(
             "workers": workers,
             "duration_s": round(elapsed, 3),
             "collected": partition.total,
+            "collection_sha256": collection_hash,
+            "write_lane": write_lane,
             "executed": total_tests,
             "credited": credited,
             "node_outcomes": observed_nodes,
@@ -691,6 +712,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional directory to write JUnit XMLs and structured JSON summary.",
     )
     parser.add_argument("--write-coverage", type=Path)
+    parser.add_argument("--write-lane", choices=WRITE_LANES)
     parser.add_argument(
         "targets",
         nargs="*",
@@ -714,6 +736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             groups=selected_groups,
             diagnostics_dir=args.diagnostics_dir,
             write_coverage=args.write_coverage,
+            write_lane=args.write_lane,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)

@@ -5,7 +5,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 lane=${1:-all}
-case "$lane" in web-smoke|science|phases|all) ;; *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;; esac
+case "$lane" in
+  web-smoke|science|phases|all|stack|write-[123]|science-normal|science-method|science-missing|science-timeout) ;;
+  *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;;
+esac
+case "$lane" in stack|write-*|science-*) suffix="$suffix-$lane" ;; esac
 source tools/ci_compose_resources.sh
 script_started=$SECONDS
 test_project="eureka-s0-test-$suffix"
@@ -46,6 +50,9 @@ run_suite() {
     opts+=(-v "$selection:/run/compose-inputs.json:ro")
     args+=(--write-coverage /run/compose-inputs.json)
   fi
+  if [[ $phase == write && ( $lane == stack || $lane == write-* ) ]]; then
+    args+=(--write-lane "$lane")
+  fi
   "$@" run --rm "${opts[@]}" -e EUREKA_SMOKE_PHASE="$phase" verify python tools/run_integration.py "${args[@]}" tests/integration
 }
 
@@ -82,6 +89,8 @@ cleanup() {
 require_fresh_project "$test_project"
 require_fresh_project "$dev_project"
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 check_studio_assets() {
   "${test_stack[@]}" exec -T web node --input-type=module <<'JS'
@@ -132,7 +141,7 @@ if [[ $lane != science || ${science_groups[*]} != visibility ]]; then
   targets+=(web)
   images+=(web:dev)
 fi
-if [[ $lane != science ]]; then
+if [[ $lane != science* ]]; then
   targets+=(verify)
   images+=(verify:latest)
 fi
@@ -143,14 +152,26 @@ echo "M4 checkout=$(git rev-parse HEAD) candidate=${GITHUB_HEAD_REF:-local}"
 sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .env.example docs/standards/contracts/openapi.yaml
 for image in "${images[@]}"; do
   docker image inspect --format '{{.Id}}' "$test_project-$image"
-  if [[ $lane != science ]]; then
+  if [[ $lane == phases || $lane == stack || $lane == all ]]; then
     docker image tag "$test_project-$image" "$dev_project-$image"
     docker image tag "$test_project-$image" "$private_project-$image"
   fi
 done
 echo "Acceptance images ready in $((SECONDS - build_started))s"
 
-if [[ $lane != phases ]]; then
+study_case() { bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev" "$1"; }
+method_case() { bash tools/check_method_pilot_compose.sh "$test_project-python:dev" "$test_project-web:dev"; }
+visibility_case() { bash tools/check_visibility_compose.sh "$test_project-python:dev" "$1"; }
+
+# Each scenario still owns its volumes, network, bootstrap and cleanup. Only immutable
+# images are shared on this runner. Groups balance the nine measured #69 durations.
+case "$lane" in
+  science-normal) study_case normal; study_case stop; exit 0 ;;
+  science-method) method_case; study_case null; exit 0 ;;
+  science-missing) study_case missing; visibility_case complete; exit 0 ;;
+  science-timeout) visibility_case timeout; visibility_case failed; study_case budget; exit 0 ;;
+esac
+if [[ $lane == science || $lane == all ]]; then
   study_started=$SECONDS
   for group in "${science_groups[@]}"; do
     case "$group" in
@@ -166,9 +187,25 @@ if [[ $lane != phases ]]; then
 fi
 if [[ $lane == science ]]; then exit 0; fi
 
+start_private() {
+  (
+    private_started=$SECONDS
+    bash tools/check_private_compose.sh --prebuilt "$private_project" &&
+      echo "Private acceptance completed in $((SECONDS - private_started))s"
+  ) 2>&1 | sed -u 's/^/[M1] /' &
+  private_pid=$!
+}
+
+if [[ $lane == stack ]]; then start_private; fi
+
 echo "Start the isolated test stack and verify its services"
 write_started=$SECONDS
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
+if [[ $lane == write-* ]]; then
+  "${test_stack[@]}" stop recovery
+  run_suite write "${test_stack[@]}"
+  exit 0
+fi
 check_studio_assets
 for service in api web postgres objects; do
   container=$("${test_stack[@]}" ps --quiet "$service")
@@ -196,12 +233,7 @@ echo "Test stack write phase completed in $((SECONDS - write_started))s"
 # Start private M1/M4 acceptance after write-phase DB shards finish so 4-core
 # runners do not contend during parallel migrations; overlap it with the
 # lightweight single-process empty and persisted checks instead.
-(
-  private_started=$SECONDS
-  bash tools/check_private_compose.sh --prebuilt "$private_project" &&
-    echo "Private acceptance completed in $((SECONDS - private_started))s"
-) 2>&1 | sed -u 's/^/[M1] /' &
-private_pid=$!
+if [[ $lane != stack ]]; then start_private; fi
 
 echo "Verify a separate development stack cannot see the test markers"
 empty_started=$SECONDS

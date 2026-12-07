@@ -66,6 +66,41 @@ esac""",
     assert log.read_text().strip() == targets
 
 
+def test_distributed_science_calls_all_original_scenarios_once(tmp_path: Path) -> None:
+    log = tmp_path / "calls"
+    script(
+        tmp_path / "docker",
+        'case " $* " in *" config --quiet "*) '
+        '[ "${POSTGRES_PASSWORD-ok}" != "" ] && [ "${S3_SECRET_KEY-ok}" != "" ];; esac',
+    )
+    script(
+        tmp_path / "bash",
+        'case "$1" in *check_study_compose.sh) echo "study $4";; '
+        '*check_visibility_compose.sh) echo "visibility $3";; '
+        '*check_method_pilot_compose.sh) echo method;; *) exit 71;; esac >> "$CALLS"',
+    )
+    for lane in ("science-normal", "science-method", "science-missing", "science-timeout"):
+        subprocess.run(
+            ["/bin/bash", "tools/check_compose.sh", lane],
+            check=True,
+            cwd=ROOT,
+            env=dict(
+                os.environ,
+                PATH=f"{tmp_path}:{os.environ['PATH']}",
+                CALLS=str(log),
+                EUREKA_CI_DIAGNOSTICS="",
+                EUREKA_COMPOSE_SELECTION="",
+            ),
+        )
+    assert sorted(log.read_text().splitlines()) == sorted(
+        [
+            "method",
+            *(f"study {s}" for s in ("normal", "null", "missing", "budget", "stop")),
+            *(f"visibility {s}" for s in ("complete", "timeout", "failed")),
+        ]
+    )
+
+
 @pytest.mark.parametrize(("evidence", "cleanup", "expected"), [(9, 0, 9), (0, 8, 8)])
 def test_component_cleanup_exit_is_visible(
     tmp_path: Path, evidence: int, cleanup: int, expected: int

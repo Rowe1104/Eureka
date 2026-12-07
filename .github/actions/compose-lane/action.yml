@@ -1,0 +1,53 @@
+name: Compose acceptance lane
+description: Run the selected acceptance and upload candidate-bound evidence
+inputs:
+  lane:
+    description: Planned physical lane
+    required: true
+  use-coverage:
+    description: Download same-attempt L1 evidence for a creditable write
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: plan-${{ github.sha }}-${{ github.run_attempt }}
+        path: ci-plan
+    - if: inputs.use-coverage == 'true'
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        pattern: diagnostics-l1-*-${{ github.sha }}-${{ github.run_attempt }}
+        path: ci-components
+    - shell: bash
+      run: python3 tools/ci_stage.py compose-inputs --plan ci-plan/plan.json --diagnostics ci-components --output ci-diagnostics/compose-inputs.json
+    - env:
+        EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
+        EUREKA_COMPOSE_SELECTION: ${{ github.workspace }}/ci-diagnostics/compose-inputs.json
+        LANE: ${{ inputs.lane }}
+      shell: bash
+      run: bash tools/check_compose.sh "$LANE"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always()
+      with:
+        name: diagnostics-l2-${{ inputs.lane }}-${{ github.sha }}-${{ github.run_attempt }}
+        path: ci-diagnostics/
+        if-no-files-found: error
+        retention-days: 14
+    - env:
+        LANE: ${{ inputs.lane }}
+      shell: bash
+      run: |
+        python3 tools/ci_stage.py record "$LANE" --output "$RUNNER_TEMP/compose-receipt"
+        case "$LANE" in
+          stack|write-[123])
+            mkdir -p "$RUNNER_TEMP/compose-receipt/write"
+            cp ci-diagnostics/write/summary.json "$RUNNER_TEMP/compose-receipt/write/$LANE.json"
+            ;;
+        esac
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: compose-receipt-${{ inputs.lane }}-${{ github.sha }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/compose-receipt/
+        if-no-files-found: error
+        retention-days: 14
