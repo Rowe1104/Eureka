@@ -642,6 +642,7 @@ test("keeps Orca reservations, confirmed submissions and whole-turn usage distin
   );
   const answer = boundedStudyFor(data.records.get("answer"));
   assert.equal(answer.orca.turn.confirmed_submissions, 1);
+  assert.equal(Object.hasOwn(answer.orca.turn.source, "account_ref"), false);
   assert.equal(answer.orca.turn.source.orca_session_ref, "example-session");
   assert.equal(answer.orca.turn.source.turn_ref, "example-turn");
   assert.equal(answer.orca.turn.source.response_sha256, "b".repeat(64));

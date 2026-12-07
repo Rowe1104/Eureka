@@ -103,7 +103,6 @@ function turnReceipt(value: unknown) {
     ended_at: string(turn.ended_at),
     source: {
       request_ref: string(turn.request_ref),
-      account_ref: string(turn.account_ref),
       coverage_ref: string(turn.coverage_ref),
       actual_model: string(turn.actual_model),
       orca_session_ref: string(turn.orca_session_ref),
