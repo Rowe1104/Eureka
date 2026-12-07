@@ -1,10 +1,11 @@
 """Pure, offline proposal port. No database, executor, scorer key or hidden world input."""
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal
 from uuid import UUID
 
 from eureka.dare.domain.research import Explanation, Proposal, Step
+from eureka.proposer import ResearchProposer as ProposalPort
 from eureka.research_sdk.private_method import CONFIGURATION_PROTOCOL, CONFIGURATION_TASK
 
 VERSION = "paired-observation-rule@1"
@@ -30,10 +31,7 @@ class ResearchContext:
     configuration_lab: bool = False
 
 
-class ResearchProposer(Protocol):
-    version: str
-
-    def propose(self, context: ResearchContext) -> Proposal: ...
+type ResearchProposer = ProposalPort[ResearchContext, Proposal]
 
 
 class SyntheticProposer:
