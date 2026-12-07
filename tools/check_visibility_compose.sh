@@ -2,18 +2,20 @@
 # Start one private, synthetic deployment. The application owns all research writes.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source tools/ci_compose_resources.sh
 scenario=${2:-complete}
 case "$scenario" in complete|timeout|failed) ;; *) exit 2 ;; esac
 project="eureka-visibility-$scenario-${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml --profile study -p "$project")
 pg() { "${stack[@]}" exec -T postgres sh -ec 'psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<< "$1"; }
 cleanup() {
-  local status=$?
+  local status=${1:-0} cleanup_status=0
   if ((status)); then "${stack[@]}" logs --tail=20 private-study worker recovery; fi
-  "${stack[@]}" down --timeout 5
-  return "$status"
+  dispose_project "$project" "${stack[@]}" || cleanup_status=$?
+  return "$((status != 0 ? status : cleanup_status))"
 }
-trap cleanup EXIT
+require_fresh_project "$project"
+trap 'status=$?; trap - EXIT; set +e; cleanup "$status"; exit $?' EXIT
 if [[ -n ${1:-} ]]; then docker image tag "$1" "$project-python:dev"; else "${stack[@]}" build migrate; fi
 "${stack[@]}" up -d --wait postgres objects deny-vault
 "${stack[@]}" run --rm --no-deps migrate
