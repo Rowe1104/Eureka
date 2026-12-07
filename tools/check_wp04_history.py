@@ -78,6 +78,9 @@ class Snapshot(BaseModel):
             by_parent[study.previous_version_ref] = row
         ordered: list[Record] = []
         first_parent = None
+        product_run = uuid5(self.goal_ref, "C1-130-e1529")
+        if self.run_ref == product_run and self.predecessor is None:
+            raise ValueError("missing previous-run authority anchor")
         if self.predecessor is not None:
             anchor = self.predecessor
             old = anchor.bounded_study
@@ -86,7 +89,7 @@ class Snapshot(BaseModel):
                 or old.run_ref != uuid5(self.goal_ref, "bounded-study@1/product")
                 or not isinstance(old.detail, Waiting)
                 or old.permission.status != "blocked"
-                or self.run_ref != uuid5(self.goal_ref, "C1-130-e1529")
+                or self.run_ref != product_run
                 or anchor.version_ref in rows
             ):
                 raise ValueError("invalid previous-run authority anchor")
@@ -133,7 +136,7 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                     prior.state in {"send_unknown", "submitted", "answered"}
                     and turn.state == "reserved"
                 )
-                or (prior.state == "answered" and turn.state != "answered")
+                or (prior.state == "answered" and turn != prior)
                 or (
                     prior.response_sha256 is not None
                     and prior.response_sha256 != turn.response_sha256

@@ -322,7 +322,9 @@ def test_unknown_send_consumes_only_slot_and_never_implies_a_confirmed_submissio
         reconcile(bad, bad)
 
 
-@pytest.mark.parametrize("problem", [None, "omitted", "wrong_id", "other_goal", "wrong_parent"])
+@pytest.mark.parametrize(
+    "problem", [None, "omitted", "false_root", "wrong_id", "other_goal", "wrong_parent"]
+)
 def test_v2_root_uses_previous_exact_project_goal_wait(problem: str | None) -> None:
     data, _ = orca_history()
     goal = UUID(data["goal_ref"])
@@ -336,8 +338,10 @@ def test_v2_root_uses_previous_exact_project_goal_wait(problem: str | None) -> N
     anchor["bounded_study"]["permission"]["status"] = "blocked"
     data["records"][0]["bounded_study"]["previous_version_ref"] = anchor["version_ref"]
     data["predecessor"] = anchor
-    if problem == "omitted":
+    if problem in {"omitted", "false_root"}:
         del data["predecessor"]
+        if problem == "false_root":
+            data["records"][0]["bounded_study"]["previous_version_ref"] = None
     elif problem == "wrong_id":
         anchor["version_ref"] = ref(21)
     elif problem == "other_goal":
@@ -350,3 +354,13 @@ def test_v2_root_uses_previous_exact_project_goal_wait(problem: str | None) -> N
     else:
         snapshot = Snapshot.model_validate(data)
         assert reconcile(snapshot, snapshot)["slots_consumed"] == 1
+
+
+def test_late_completion_cannot_replace_the_answer_that_authorized_intervention() -> None:
+    data, evidence = orca_history()
+    late = "2026-01-01T00:31:00Z"
+    data["records"][-1]["bounded_study"]["turn"]["ended_at"] = late
+    evidence["ended_at"] = late
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="replaced"):
+        reconcile(pg, pg, TransportEvidence.model_validate(evidence))
