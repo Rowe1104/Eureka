@@ -356,8 +356,8 @@ def isolation(current: Path, control: Path) -> dict[str, Any]:
         ]
         if not all(resources) or resources[0] & resources[1]:
             raise ValueError(f"Preview shares {kind} resources with the control")
-    stack(control, "up", "--no-build", "-d", "--wait", "api")
     try:
+        stack(control, "up", "--no-build", "-d", "--wait", "api")
         ids = [
             stack(
                 s,

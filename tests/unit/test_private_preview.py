@@ -174,3 +174,26 @@ def test_unreferenced_failed_slot_is_reclaimed_without_touching_history(
     assert calls == [("failed", ("--profile", "*", "down", "--volumes"))]
     assert not (tmp_path / "failed").exists()
     assert (tmp_path / "good").is_dir() and (tmp_path / "older").is_dir()
+
+
+def test_isolation_stops_only_control_after_partial_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    current, control = tmp_path / "current", tmp_path / "control"
+    for slot in (current, control):
+        slot.mkdir()
+        (slot / "owner.json").write_text(json.dumps({"project": slot.name}))
+    monkeypatch.setattr(preview, "run", lambda *args, **kwargs: args[-1])
+    calls = []
+
+    def stack(slot: Path, command: str, *args: str) -> None:
+        calls.append((slot, command))
+        if command == "up":
+            raise RuntimeError("partial startup")
+
+    monkeypatch.setattr(preview, "stack", stack)
+    with pytest.raises(RuntimeError, match="partial startup"):
+        preview.isolation(current, control)
+    assert calls == [(control, "up"), (control, "stop")]

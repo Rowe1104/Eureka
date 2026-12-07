@@ -106,6 +106,7 @@ function Studio({
 }) {
   const { t } = useEssence(),
     [screen, setScreen] = useState(session.landing),
+    [preview, setPreview] = useState(session.preview),
     [positions, setPositions] = useState<Partial<Record<Screen, Position>>>({}),
     [draft, setDraft] = useState(initialDraft);
   const move = useCallback(
@@ -141,8 +142,11 @@ function Studio({
             (entry.can_manage_executors === true) !== session.manageExecutors ||
             views.size !== session.views.size ||
             [...views].some((view) => !session.views.has(view)))
-        )
+        ) {
           leave(new WorkspaceError("REVOKED"));
+        } else if (!signal.aborted) {
+          setPreview(isRow(entry.preview) ? entry.preview : null);
+        }
       } catch (e) {
         const err = failure(e);
         if (
@@ -225,12 +229,12 @@ function Studio({
           </button>
         </span>
       </div>
-      {session.preview && (
+      {preview && (
         <details className="preview-build" open>
           <summary>
             {t("Private preview", "私有预览")} ·{" "}
-            {String(session.preview.work_package)} · PR #
-            {String(session.preview.pr)} · {String(session.preview.data_type)}
+            {String(preview.work_package)} · PR #
+            {String(preview.pr)} · {String(preview.data_type)}
           </summary>
           <dl>
             {[
@@ -248,7 +252,7 @@ function Studio({
               <div key={field}>
                 <dt>{label}</dt>
                 <dd>
-                  <code>{String(session.preview?.[field])}</code>
+                  <code>{String(preview[field])}</code>
                 </dd>
               </div>
             ))}
