@@ -8,7 +8,7 @@ from psycopg.types.json import Jsonb
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.materials import MaterialObject
 from eureka.dare.foundation_evidence import check_frozen_criteria
-from eureka.dare.foundation_refs import ancestors, checked_sources, validate_draft
+from eureka.dare.foundation_refs import checked_sources, validate_draft, version_ancestry
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import (
     Grant,
@@ -94,7 +94,7 @@ class PostgresResearchFoundation(PostgresAuthority):
         with self._authorized(ctx, Scope.ADMIN) as (db, _, grant):
             request = _request(ctx, "freeze_research_manifest", draft.model_dump(mode="json"))
             if prior := _prior(db, ctx, request, grant):
-                withdrawn, sources = ancestors(db, ctx.project, prior)
+                withdrawn, sources = version_ancestry(db, ctx, prior)
                 checked_sources(db, ctx, sources)
                 if withdrawn:
                     raise Rejected("withdrawn_reference")
@@ -125,7 +125,7 @@ class PostgresResearchFoundation(PostgresAuthority):
         payload = draft.payload
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, _, grant):
             if prior := _prior(db, ctx, request, grant):
-                withdrawn, source_ids = ancestors(db, ctx.project, prior)
+                withdrawn, source_ids = version_ancestry(db, ctx, prior)
                 checked_sources(db, ctx, source_ids)
                 if withdrawn:
                     raise Rejected("withdrawn_reference")
@@ -142,7 +142,7 @@ class PostgresResearchFoundation(PostgresAuthority):
             ):
                 raise Rejected("version_conflict")
             if previous:
-                withdrawn, source_ids = ancestors(db, ctx.project, previous[2])
+                withdrawn, source_ids = version_ancestry(db, ctx, previous[2])
                 checked_sources(db, ctx, source_ids)
                 if withdrawn:
                     raise Rejected("withdrawn_reference")
@@ -250,7 +250,7 @@ class PostgresResearchFoundation(PostgresAuthority):
                     (ctx.project, version),
                 )
             )
-            withdrawn, inherited = ancestors(db, ctx.project, version)
+            withdrawn, inherited = version_ancestry(db, ctx, version)
             sources = checked_sources(
                 db, ctx, [*inherited, *(receipt.source_refs if receipt else ())]
             )

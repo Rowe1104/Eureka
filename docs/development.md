@@ -181,6 +181,19 @@ python3 tools/private_preview.py clean --pr "$PR"  # 已关闭的 PR
 
 每个候选使用新的 Compose project、私有配置、数据库和独占的对象/拒绝账本卷。引导程序生成独立项目、预算、身份与浏览器会话。部署配置与凭据位于操作者的 `~/.local/state/eureka/preview/<PR>/`，合成预置命令读取只读构建清单，并核对本实例的项目与候选。Development 沿用开发者自选项目和开发 env；Research 使用负责人另行批准的固定版本、专用身份及私有卷，预览工具的资源选择器只接受自己创建的 Preview。Studio 在预览中只读。更新先完成新隔离栈的引导，再切换 Web 并核对授权读模型；失败时恢复前一实例。回退复用原来验证过的镜像、配置与数据卷。watch 每分钟核对选定 PR 的状态、标记过期候选并仅在新候选通过 Gate 后替换，PR 关闭后清理本 PR 的卷与凭据。中止 watch 后应手动执行 sync 或 clean。停止回退后的实例或 watch 可避免自动返回较新候选。
 
+## WP-02 离线发现
+
+在指定候选的私有合成 Preview 执行下列命令。第二条命令读取该实例的授权观测材料，返回同一 Goal 下首次候选、重复研究拒绝、缺方法等待、未知费用等待的四个上下文版本 UUID。操作者可用 `contexts["unknown-cost"]` 定位费用待对账的记录。其 `discovery.status` 为 `waiting`，`actual_cost` 为空值，Barrier 保存原因和重启条件。Studio 通过 `research_foundation` 逐页读取，沿 `links[].version_ref` 定位问题、竞争预测和审查。重复执行返回原版本。
+
+```sh
+python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --port "$PORT" --work-package WP-02
+python3 tools/private_preview.py discover --pr "$PR"
+```
+
+普通私有合成开发宿主支持 `python -m eureka.private_discovery "$PROJECT" --run-id "$UUID" < request.json`。请求给出 `goal`、绑定到该目标的观测版本 UUID 数组 `sources`、获准试验方法 `method_ref`、公开条件 `conditions`。可选 `event_ref` 指向目标创建或同目标提案事件，`knowledge_versions` 指向授权项目内的公开知识修订，`counterexample_refs` 取自同次来源。运行键、查询、输入版本及条件共同约束重放。新建 Program 绑定 Goal 创建事件，轮次材料记录在 Unit 和 Context。存在这种 Program 或非空知识依赖时，m020 拒绝降级，应恢复匹配的应用和私有数据快照。
+
+生成侧纯函数为 `eureka.hypothesis_engine.discover(DiscoveryInput)`。观测使用 `{"schema_version":"wp02.observations.v1","outcome":"score","rows":[{"features":{"x":0},"value":2},{"features":{"x":1},"value":4}]}`。查询 `[{"id":"q1","features":{"x":2}}]` 的线性候选输出 6，零效应竞争预测 2，受容量限制的竞争预测 4。返回的 `candidate` 包含 WP-01 假设、精确来源、按查询 ID 的整数预测、依次对应竞争解释的预测和反驳值。效应比较始终以同一规则在首条观测输入上的预测为对照。每种竞争解释都须与主预测在至少一个给定查询上可区分。缺少所需特征或结果为非整数时保留缺失。研究范围为有界离线整数观测，模型调用次数和实际费用为零，未知费用单独记为空值。
+
 ## PR 的验证范围
 
 普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
