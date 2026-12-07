@@ -1,6 +1,7 @@
 import { WorkspaceError } from "./messages";
 export const screens = {
   goals: "研究目标",
+  research_foundation: "科研基础",
   timeline: "科研时间线",
   events: "科研事件",
   decisions: "科研决策",

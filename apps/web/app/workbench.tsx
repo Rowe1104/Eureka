@@ -13,10 +13,12 @@ import { ResearchEvents } from "./events";
 import Governance, { initialDraft } from "./governance";
 import { failure, message, WorkspaceError } from "./messages";
 import { ResearchPage, type Position } from "./research-page";
+import { ResearchFoundation } from "./research-foundation";
 import { ExecutorResources } from "./executor-resources";
 
 const titles: Record<Screen, string> = {
   goals: "Research goals",
+  research_foundation: "Research foundation",
   timeline: "Research timeline",
   events: "Research events",
   decisions: "Research decisions",
@@ -39,6 +41,7 @@ const groups = [
       "timeline",
       "events",
       "goals",
+      "research_foundation",
       "decisions",
       "decision_rounds",
       "evidence",
@@ -74,7 +77,10 @@ function sessionViews(entry: Row): Set<Screen> {
   if (entry.can_read_research === true)
     for (const view of ["timeline", "evidence", "coverage"] as const)
       views.add(view);
-  if (entry.can_read_goals === true) views.add("goals");
+  if (entry.can_read_goals === true) {
+    views.add("goals");
+    views.add("research_foundation");
+  }
   if (typeof entry.event_authorization === "string") views.add("events");
   if (entry.can_read_knowledge === true) views.add("knowledge");
   if (entry.can_read_methods === true) views.add("methods");
@@ -307,6 +313,8 @@ function Studio({
           request={request}
           leave={leave}
         />
+      ) : screen === "research_foundation" ? (
+        <ResearchFoundation project={session.project} request={request} />
       ) : screen === "executors" ? (
         <ExecutorResources
           request={request}
