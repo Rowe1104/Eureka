@@ -35,7 +35,8 @@ def test_component_cleanup_exit_is_visible(
     assert json.loads((out / "cleanup.json").read_text())["cleanup_exit"] == cleanup
 
 
-def test_bounded_failure_retains_redacted_summary(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing_protocol", [False, True])
+def test_bounded_failure_retains_redacted_summary(tmp_path: Path, missing_protocol: bool) -> None:
     tools = tmp_path / "tools"
     tools.mkdir()
     script(
@@ -45,16 +46,24 @@ def test_bounded_failure_retains_redacted_summary(tmp_path: Path) -> None:
     script(tools / "git", "echo fixture")
     docs = tmp_path / "docs/research-protocols"
     docs.mkdir(parents=True)
-    (docs / "synthetic.json").write_text("{}")
+    for frozen in (ROOT / "docs/research-protocols").glob("*.md.frozen"):
+        shutil.copy(frozen, docs)
+    if missing_protocol:
+        (docs / "失败记录可见性-1.0.0.md.frozen").unlink()
     out = tmp_path / "evidence"
     env = dict(os.environ, EUREKA_CI_DIAGNOSTICS=str(out), PATH=f"{tools}:{os.environ['PATH']}")
     result = subprocess.run(
         ["bash", str(ROOT / "tools/ci_bounded_study.sh")], cwd=tmp_path, env=env
     )
-    assert result.returncode == 7
-    assert json.loads((out / "study.json").read_text())["exit"] == 7
+    expected = 1 if missing_protocol else 7
+    assert result.returncode == expected
+    assert json.loads((out / "study.json").read_text())["exit"] == expected
     summary = (out / "scenarios.txt").read_text()
-    assert "condition_timeout" in summary and "PRIVATE" not in summary
+    if missing_protocol:
+        assert summary == "frozen_protocol_unavailable\n"
+    else:
+        assert "condition_timeout" in summary and "PRIVATE" not in summary
+        assert len((out / "protocols.txt").read_text().splitlines()) == 2
 
 
 @pytest.mark.parametrize(
