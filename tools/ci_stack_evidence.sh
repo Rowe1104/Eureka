@@ -2,6 +2,8 @@
 # Persist only allowlisted container metadata and PostgreSQL error categories.
 set -euo pipefail
 out=$1 project=$2 env_file=$3
+# An explicit empty list means the lane failed before its images were ready.
+read -ra images <<< "${4-python:dev web:dev verify:latest}"
 mkdir -p "$out"
 stack=(docker compose --env-file "$env_file" -p "$project" -f compose.yaml)
 {
@@ -9,7 +11,7 @@ stack=(docker compose --env-file "$env_file" -p "$project" -f compose.yaml)
   base=${CI_BASE:-$(git rev-parse --verify HEAD^1 2>/dev/null || git rev-parse HEAD)}
   source=${CI_SOURCE_HEAD:-$candidate}
   event=${GITHUB_EVENT_NAME:-local}
-  for image in python:dev web:dev verify:latest; do
+  for image in "${images[@]}"; do
     if id=$(docker image inspect --format '{{.Id}}' "$project-$image" 2>/dev/null); then
       ref="eureka-ci/$source/$base/$candidate/${image%:*}:$event"
       docker image tag "$id" "$ref"
