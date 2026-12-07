@@ -278,11 +278,14 @@ try {
       ),
     "logout",
   );
+  const signedOutDocument = await inspect("performance.timeOrigin");
   await send("Page.reload");
   await until(
     () =>
       inspect(
-        '!document.querySelector(".studio") && !!document.querySelector("input[name=access]")',
+        "performance.timeOrigin > " +
+          JSON.stringify(signedOutDocument) +
+          ' && document.readyState === "complete" && !document.querySelector(".studio") && !!document.querySelector("input[name=access]")',
       ),
     "signed-out reload",
   );

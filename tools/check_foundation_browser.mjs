@@ -119,9 +119,17 @@ export async function checkFoundation({
   }
 
   async function screenshot(name) {
+    const { cssContentSize } = await send("Page.getLayoutMetrics");
     const { data } = await send("Page.captureScreenshot", {
       format: "png",
-      captureBeyondViewport: false,
+      captureBeyondViewport: true,
+      clip: {
+        x: 0,
+        y: 0,
+        width: cssContentSize.width,
+        height: cssContentSize.height,
+        scale: 1,
+      },
     });
     const bytes = Buffer.from(data, "base64");
     const file = "foundation-" + name + ".png";
