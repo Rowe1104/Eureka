@@ -35,6 +35,7 @@ def restrictions(db: Connection) -> str:
     """A restriction outside the journal's supported commands requires manual reconciliation."""
     rows = db.execute("""SELECT to_jsonb(k)::text FROM knowledge_retraction k
         UNION ALL SELECT to_jsonb(w)::text FROM confirmation_withdrawal w
+        UNION ALL SELECT to_jsonb(a)::text FROM research_append a WHERE operation='withdraw'
         UNION ALL SELECT to_jsonb(h)::text FROM method_history h WHERE state IN ('REVOKED','REJECTED')
         UNION ALL SELECT to_jsonb(r)::text FROM publication_release r WHERE replaces IS NOT NULL
         UNION ALL SELECT to_jsonb(l)::text FROM budget_ledger l

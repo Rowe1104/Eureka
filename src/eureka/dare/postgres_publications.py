@@ -100,8 +100,13 @@ def _independent(db: Connection, project: UUID, judgment: UUID, team: UUID) -> N
       SELECT %(judgment)s::uuid UNION
       SELECT pe.to_version_id FROM sources s JOIN provenance_edge pe ON pe.from_version_id=s.id
         WHERE pe.project_id=%(project)s
+    ), research_versions(id) AS (
+      SELECT r.manifest_ref FROM sources s JOIN research_support r ON (r.project_id,r.judgment_ref)=(%(project)s,s.id)
+      UNION SELECT (l->>'version_ref')::uuid FROM research_versions s JOIN research_version v
+        ON (v.project_id,v.version_ref)=(%(project)s,s.id) CROSS JOIN LATERAL jsonb_array_elements(v.links) l
     ), contributors(actor_id) AS (
-      SELECT e.owner_actor_id FROM sources s JOIN entity_version e ON e.id=s.id AND e.project_id=%(project)s
+      SELECT v.actor_ref FROM research_versions r JOIN research_version v ON (v.project_id,v.version_ref)=(%(project)s,r.id)
+      UNION SELECT e.owner_actor_id FROM sources s JOIN entity_version e ON e.id=s.id AND e.project_id=%(project)s
       UNION SELECT c.recorded_by FROM claim_revision c JOIN evidence_judgment j
         ON (c.project_id,c.lead_id)=(j.project_id,j.claim_id) AND c.rev<=j.claim_rev
         WHERE j.id=%(judgment)s AND j.project_id=%(project)s

@@ -15,6 +15,7 @@ from eureka.dare.arp_access import Fields, digest
 from eureka.dare.arp_tasks import page
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.executor_resources import ResourceChange, configure, profiles
+from eureka.dare.foundation_views import foundation_page
 from eureka.dare.method_views import catalog
 from eureka.dare.postgres import _authorize, _clock, _global, _grants, _project, _retry_contention
 from eureka.dare.research_views import (
@@ -115,6 +116,19 @@ class ResearchReads(OfflineEvidence):
             )
         )
 
+    def research_foundation(self, bearer: str, cursor: str, ref: UUID | None) -> Fields:
+        return self._read(
+            Call(
+                "research_foundation",
+                str(self.project),
+                "",
+                bearer,
+                "",
+                {"ref": str(ref) if ref else ""},
+                {"cursor": cursor},
+            )
+        )
+
     def browser_events(self, bearer: str, cursor: str) -> Fields:
         return self._read(Call("events", str(self.project), "", bearer, "", {}, {"cursor": cursor}))
 
@@ -190,7 +204,15 @@ class ResearchReads(OfflineEvidence):
             _authorize(db, ctx, grant, scope)
             if (
                 call.op
-                in ("goals", "decisions", "decision_rounds", "methods", "knowledge", "events")
+                in (
+                    "goals",
+                    "decisions",
+                    "decision_rounds",
+                    "methods",
+                    "knowledge",
+                    "events",
+                    "research_foundation",
+                )
                 and role != "staff"
             ):
                 raise Rejected("scope_denied")
@@ -230,6 +252,19 @@ class ResearchReads(OfflineEvidence):
                     project_id=str(ctx.project),
                     as_of=as_of.isoformat(),
                     event_authorization=authorization,
+                )
+            elif call.op == "research_foundation":
+                ref = call.body["ref"]
+                result = foundation_page(
+                    db,
+                    ctx,
+                    UUID(ref) if ref else None,
+                    call.query,
+                    partition,
+                    self._key,
+                    self._staff[digest(call.bearer)].budget_scope_refs
+                    if Scope.OPERATIONS_READ in scopes
+                    else frozenset(),
                 )
             elif call.op == "knowledge":
                 record = knowledge_record(db, ctx.project, call.body["ref"])
