@@ -71,10 +71,30 @@ function RecordPayload({
           />
         )}
         {panel && (
-          <Fields
-            row={panel}
-            caption={t("Frozen counter panel", "冻结计数实验面板")}
-          />
+          <>
+            <Fields
+              row={panel.fields}
+              caption={t("Frozen counter panel", "冻结计数实验面板")}
+            />
+            <details>
+              <summary>
+                {t("Frozen assignments and predictions", "冻结分配与预测")} ·{" "}
+                {panel.assignments.length}
+              </summary>
+              <Grid
+                rows={panel.assignments}
+                keys={[
+                  "unit",
+                  "cohort",
+                  "length",
+                  "order",
+                  "primary_prediction",
+                  "competing_predictions",
+                ]}
+                caption={t("Assignments and predictions", "分配与预测")}
+              />
+            </details>
+          </>
         )}
       </>
     );
@@ -131,14 +151,44 @@ function RunReceipt({ receipt }: { receipt: Receipt }) {
   const result = counterResultFor(receipt);
   const execution = { ...payload };
   delete execution.counter_result;
+  const cohort = result?.fields.cohort;
+  const label =
+    cohort === "primary"
+      ? t("Primary run", "主试")
+      : cohort === "replication"
+        ? t("Replication run", "复验")
+        : t("Receipt", "回执");
   return (
-    <>
-      <Fields row={identity} caption={t("Receipt", "回执")} />
+    <section aria-label={`${t("Receipt", "回执")} ${receipt.receipt_ref}`}>
+      <Fields row={identity} caption={label} />
       <Fields row={execution} caption={t("Execution", "执行记录")} />
       {result && (
-        <Fields row={result} caption={t("Counter results", "计数实验结果")} />
+        <>
+          <Fields
+            row={result.fields}
+            caption={t(
+              "Counter results and independent judgment",
+              "计数实验结果与独立判断",
+            )}
+          />
+          {result.observations.length ? (
+            <details>
+              <summary>
+                {t("Raw observations", "原始观测")} ·{" "}
+                {result.observations.length}
+              </summary>
+              <Grid
+                rows={result.observations}
+                keys={["unit", "arm", "value", "ticks"]}
+                caption={t("Observed arm values", "各实验臂观测值")}
+              />
+            </details>
+          ) : (
+            <p>{t("No observations were recorded.", "暂无原始观测。")}</p>
+          )}
+        </>
       )}
-    </>
+    </section>
   );
 }
 

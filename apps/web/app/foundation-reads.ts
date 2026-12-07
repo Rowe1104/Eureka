@@ -88,12 +88,19 @@ function optionalDetails(value: unknown): Row | undefined {
 }
 
 export function counterPanelFor(record: Version) {
-  if (record.kind === "experiment_plan")
-    return optionalDetails(record.payload.counter_panel);
+  if (record.kind !== "experiment_plan") return;
+  const panel = optionalDetails(record.payload.counter_panel);
+  if (!panel) return;
+  const { assignments, ...fields } = panel;
+  return { fields, assignments: rows(assignments, isRow) };
 }
 
 export function counterResultFor(receipt: Receipt) {
-  return optionalDetails(receipt.payload.counter_result);
+  const result = optionalDetails(receipt.payload.counter_result);
+  if (!result) return;
+  const { observations, ...fields } = result;
+  if (result.manifest_ref !== receipt.manifest_version_ref) invalid();
+  return { fields, observations: rows(observations, isRow) };
 }
 
 function isVersion(row: unknown): row is Version {

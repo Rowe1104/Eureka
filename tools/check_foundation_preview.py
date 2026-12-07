@@ -102,6 +102,7 @@ def main() -> None:
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--expected", type=Path, required=True)
+    parser.add_argument("--work-package", choices=("WP-01", "WP-03"), default="WP-01")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("Expected an unprivileged loopback port")
@@ -147,11 +148,11 @@ def main() -> None:
             result["tested_candidate_sha"] == export["tested_candidate_sha"]
             and result["project"] == export["project_id"]
             and result["url"] == f"http://127.0.0.1:{args.port}/studio"
-            and result["work_package"] == "WP-01"
+            and result["work_package"] == args.work_package
             and result["freshness"] == "current"
             and result["data_type"] == "synthetic"
         ):
-            raise ValueError("Operator status differs from the selected WP-01 export")
+            raise ValueError("Operator status differs from the selected research export")
         return result
 
     initial = status()

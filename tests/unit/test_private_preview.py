@@ -33,7 +33,9 @@ def test_wp03_bootstrap_reuses_public_observations(monkeypatch: pytest.MonkeyPat
     }
 
 
-@pytest.mark.parametrize("fault", [None, "wrong_wp", "stale", "wrong_project", "pr_changed"])
+@pytest.mark.parametrize(
+    "fault", [None, "wrong_wp", "stale", "wrong_project", "wrong_candidate", "pr_changed"]
+)
 def test_mechanism_preview_binds_command_to_verified_slot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -63,10 +65,15 @@ def test_mechanism_preview_binds_command_to_verified_slot(
     monkeypatch.setattr(preview, "identity", lambda pr: pr)
     monkeypatch.setattr(preview, "inspect_live", lambda _slot: {"project": "project"})
     calls = []
-    receipt = {**ids, "project_id": "other" if fault == "wrong_project" else "project"}
+    receipt = {
+        "tested_candidate_sha": "5" * 40
+        if fault == "wrong_candidate"
+        else ids["tested_candidate_sha"],
+        "project_id": "other" if fault == "wrong_project" else "project",
+    }
 
-    def stack(*args: str, capture: bool) -> str:
-        calls.append((args, capture))
+    def stack(slot: Path, *args: str, capture: bool) -> str:
+        calls.append(((slot, *args), capture))
         return json.dumps(receipt)
 
     monkeypatch.setattr(preview, "stack", stack)
