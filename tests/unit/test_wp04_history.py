@@ -285,7 +285,8 @@ def test_independent_turn_audit_detects_divergence(failure: str) -> None:
     if failure == "resend":
         evidence["submit_attempts"] *= 2
     elif failure == "late":
-        data["records"][2]["recorded_at"] = "2026-01-01T00:30:00Z"
+        for row in data["records"][2:]:
+            row["recorded_at"] = "2026-01-01T00:30:00Z"
     elif failure == "meter":
         evidence["usage"] = {**evidence["usage"], "output_tokens": 6}
     elif failure == "answer":
@@ -444,3 +445,37 @@ def test_proposed_experiment_must_add_a_new_condition(single_turn: bool) -> None
     snapshot = Snapshot.model_validate(data)
     with pytest.raises(ValueError, match="already observed"):
         reconcile(snapshot, snapshot)
+
+
+@pytest.mark.parametrize("index", [1, 2])
+def test_exact_versions_cannot_place_measurement_or_judgment_before_freeze(index: int) -> None:
+    data, evidence = orca_history()
+    data["records"][index]["recorded_at"] = "2026-01-01T00:20:00Z"
+    with pytest.raises(ValueError, match="chronolog"):
+        pg = Snapshot.model_validate(data)
+        reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+
+
+def test_unknown_shared_request_prevents_another_dispatch_before_reconciliation() -> None:
+    data = history()
+    proposed = data["records"][1]["bounded_study"]
+    unknown = {
+        **proposed["detail"]["receipt"],
+        "request_ref": ref(77),
+        "disposition": "unknown",
+        "incremental_cost": None,
+    }
+    waiting = {
+        **proposed,
+        "detail": {
+            "event": "waiting",
+            "reason": "send_outcome_unknown",
+            "restart_condition": "reconcile the original request",
+            "receipt": unknown,
+        },
+    }
+    proposed["previous_version_ref"] = ref(30)
+    data["records"].insert(1, {"version_ref": ref(30), "bounded_study": waiting})
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="unreconciled"):
+        reconcile(pg, pg)

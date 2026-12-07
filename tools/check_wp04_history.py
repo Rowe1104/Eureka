@@ -105,6 +105,16 @@ class Snapshot(BaseModel):
             current = by_parent.get(current.version_ref)
         if len(ordered) != len(rows):
             raise ValueError("missing predecessor or disconnected cycle")
+        last_time = self.predecessor.recorded_at if self.predecessor else None
+        for record in ordered:
+            timestamp = record.recorded_at
+            if timestamp is None:
+                if self.run_ref == product_run:
+                    raise ValueError("missing chronology for product run")
+                continue
+            if last_time is not None and timestamp < last_time:
+                raise ValueError("version chronology disagrees with its predecessor")
+            last_time = timestamp
         self.records = ordered
         return self
 
@@ -258,6 +268,7 @@ def reconcile(
         product_gpt_reconciled=0,
     )
     requests: dict[UUID, UsageReceipt] = {}
+    pending: UUID | None = None
     observed_trials: set[Trial] = set()
     for index, record in enumerate(pg.records):
         study = record.bounded_study
@@ -300,6 +311,12 @@ def reconcile(
             else:
                 totals["waits"] += 1
             if receipt is not None and isinstance(study, BoundedStudy):
+                if (
+                    pending is not None
+                    and receipt.disposition != "not_sent"
+                    and receipt.request_ref != pending
+                ):
+                    raise ValueError("another request remains unreconciled")
                 prior = requests.get(receipt.request_ref)
                 if prior is not None:
                     if (
@@ -319,6 +336,10 @@ def reconcile(
                     if study.permission.status != "covered":
                         raise ValueError("product dispatch without recorded coverage")
                 requests[receipt.request_ref] = receipt
+                if receipt.disposition == "unknown":
+                    pending = receipt.request_ref
+                elif receipt.disposition == "settled":
+                    pending = None
                 totals[f"{receipt.channel}_{receipt.disposition}"] += 1
     if isinstance(pg.records[0].bounded_study, OrcaStudy):
         # The same whole-turn receipt can appear on many scientific records.
