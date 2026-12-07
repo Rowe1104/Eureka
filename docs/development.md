@@ -147,7 +147,7 @@ node='tests/integration/test_migration_heads.py'
 
 ## WP-X 预览交付要求（由 WP-00 建立，后续工作包复用）
 
-Development、Preview、Research 使用独立 Compose 项目、环境、身份、数据库/对象/拒绝账本及预算；禁止共享可写研究卷。固定私有 Preview 地址默认 http://127.0.0.1:3000/studio，可配置端口；保留现有认证、HTTPS 与同源代理。WP-00 必须交付可复用的启动/更新/停止/回退方式、就绪检查、三环境隔离及本包浏览器验收；WP-01 和后续工作包复用该基础设施，只交付各自功能的页面和浏览器验收，不得将预览基础设施推迟到 WP-01。每次更新须展示实际构建 SHA、工作包、迁移/协议、合成/真实类型；正常研究环境不得随开发自动更新。预览浏览器步骤、真实截图及状态/等价表对账见各包验收；无真实授权的合成预览不能冒充科研有效性。
+Development、Preview、Research 使用独立 Compose 项目、环境、身份、数据库/对象/拒绝账本及预算；禁止共享可写研究卷。固定私有 Preview 地址默认 http://127.0.0.1:3000/studio，可配置端口；保留现有认证、HTTPS 与同源代理。WP-00 必须交付可复用的启动/更新/停止/回退方式、就绪检查、三环境隔离及本包浏览器验收；WP-01 和后续工作包复用该基础设施，只交付各自功能的页面和浏览器验收，不得将预览基础设施推迟到 WP-01。每次更新在操作者状态中核对实际构建 SHA、工作包和迁移/协议，在研究界面核对项目和数据类型；正常研究环境不得随开发自动更新。预览浏览器步骤、真实截图及状态/等价表对账见各包验收；无真实授权的合成预览不能冒充科研有效性。
 
 ## WP-00 CI 与研发预览规范
 
@@ -166,10 +166,10 @@ python3 tools/private_preview.py watch --pr "$PR"  # 仅跟踪已启动的这个
 
 当 Docker 默认地址池不足以同时容纳两个候选时，操作者可在私有主机设置 `EUREKA_PREVIEW_IPV4_POOL`，指定已确认可用于 Preview 的 RFC 1918 IPv4 网段（/16 至 /24）。已有实例保留原网络。每个新实例选择没有主机路由冲突的 /24，先用同一 Docker 守护进程上的具名空卷原子预留该网段，再为五个既有网络分别分配 /27，隔离、出口及 Compose 项目归属沿用原配置。预留覆盖候选构建期间，清理实例时按所有者释放。运行 watch 的进程也需获得此变量。
 
-在 Studio 输入本次访问码，打开“运行 / 运行看板”，核对实际项目、投影水位、任务数及展开的构建详情。详情包含源、基线、实测候选、实查的运行/Web 镜像配置摘要、迁移头、ARP 版本、合成类型、服务就绪和更新时间。退出、刷新后验证需要重新登录。自动浏览器验收从标准输入读取访问码，截图和仅含合成状态的报告写入指定目录。
+在 Studio 输入本次访问码，打开“运行 / 运行看板”，核对实际项目、合成标识、投影水位和任务数。研究版本史沿问题、竞争假设与修订、科研 Git 或内容寻址快照、冻结实验、证据及结论追溯。平台 PR、三个 SHA、CI run、实际镜像、迁移头、ARP 版本与候选新鲜度只在操作者 status 和工程验收报告核对。退出、刷新后验证需要重新登录。自动浏览器验收从标准输入读取访问码，截图和仅含合成状态的报告写入指定目录。
 
 ```bash
-python3 tools/private_preview.py code --pr "$PR" | node tools/check_studio_browser.mjs http://127.0.0.1:3000/studio "$OUT" "$CANDIDATE"
+python3 tools/private_preview.py code --pr "$PR" | node tools/check_studio_browser.mjs http://127.0.0.1:3000/studio "$OUT" "$CANDIDATE" "$PR"
 python3 tools/private_preview.py rollback --pr "$PR"
 python3 tools/private_preview.py check-isolation --pr "$PR"
 python3 tools/private_preview.py stop --pr "$PR"
@@ -179,7 +179,7 @@ python3 tools/private_preview.py clean --pr "$PR"  # 已关闭的 PR
 
 隔离演练需要两个已通过 Gate 的合成版本。它临时启动前一个版本作为外部环境对照，实查两个 Compose 项目的数据库项目 ID、网络和卷，并验证外部版本的数据库密码、S3 身份与浏览器码均被当前实例拒绝。演练结束重新停止对照实例。真实 Research 不参与该验证。
 
-每个候选使用新的 Compose project、私有配置、数据库和独占的对象/拒绝账本卷。引导程序生成独立项目、预算、身份与浏览器会话。部署配置与凭据位于操作者的 `~/.local/state/eureka/preview/<PR>/`，工作区服务只挂载公开构建信息和本实例的私有配置。Development 沿用开发者自选项目和开发 env；Research 使用负责人另行批准的固定版本、专用身份及私有卷，预览工具的资源选择器只接受自己创建的 Preview。Studio 在预览中只读。更新先完成新隔离栈的引导，再切换 Web 并核对授权读模型；失败时恢复前一实例。回退复用原来验证过的镜像、配置与数据卷。watch 每分钟核对选定 PR 的状态、标记过期候选并仅在新候选通过 Gate 后替换，PR 关闭后清理本 PR 的卷与凭据。中止 watch 后应手动执行 sync 或 clean。停止回退后的实例或 watch 可避免自动返回较新候选。
+每个候选使用新的 Compose project、私有配置、数据库和独占的对象/拒绝账本卷。引导程序生成独立项目、预算、身份与浏览器会话。部署配置与凭据位于操作者的 `~/.local/state/eureka/preview/<PR>/`，合成预置命令读取只读构建清单，并核对本实例的项目与候选。Development 沿用开发者自选项目和开发 env；Research 使用负责人另行批准的固定版本、专用身份及私有卷，预览工具的资源选择器只接受自己创建的 Preview。Studio 在预览中只读。更新先完成新隔离栈的引导，再切换 Web 并核对授权读模型；失败时恢复前一实例。回退复用原来验证过的镜像、配置与数据卷。watch 每分钟核对选定 PR 的状态、标记过期候选并仅在新候选通过 Gate 后替换，PR 关闭后清理本 PR 的卷与凭据。中止 watch 后应手动执行 sync 或 clean。停止回退后的实例或 watch 可避免自动返回较新候选。
 
 ## WP-02 离线发现
 

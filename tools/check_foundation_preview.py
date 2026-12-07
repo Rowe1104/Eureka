@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from http.client import HTTPConnection
@@ -54,22 +55,19 @@ def compare(expected: list[Row], actual: list[Row], key: str) -> None:
             raise ValueError(f"Persisted fields differ for {key} {ref}")
 
 
-def check_entry(entry: Row, project: str, candidate: str) -> None:
-    preview = entry["preview"]
+def check_entry(entry: Row, project: str) -> None:
     if not (
         entry["project_id"] == project
         and entry["can_read_goals"] is True
-        and preview["work_package"] == "WP-01"
-        and preview["data_type"] == "synthetic"
-        and preview["freshness"] == "current"
-        and preview["tested_candidate_sha"] == candidate
+        and entry.get("data_type") == "synthetic"
+        and "preview" not in entry
     ):
-        raise ValueError("Entry differs from the expected WP-01 synthetic candidate/project")
+        raise ValueError("Expected an authorized synthetic research project without build details")
 
 
 def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
     project, candidate = export["project_id"], export["tested_candidate_sha"]
-    check_entry(read({"view": "entry"}), project, candidate)
+    check_entry(read({"view": "entry"}), project)
     goals = export["goals"]
     if not goals or not any(goal["records"] for goal in goals):
         raise ValueError("Expected at least one seeded research version")
@@ -89,7 +87,7 @@ def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
         compare(goal["receipts"], receipts, "receipt_ref")
         version_count += len(records)
         receipt_count += len(receipts)
-    check_entry(read({"view": "entry"}), project, candidate)
+    check_entry(read({"view": "entry"}), project)
     return {
         "tested_candidate_sha": candidate,
         "project_id": project,
@@ -101,6 +99,7 @@ def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--expected", type=Path, required=True)
     args = parser.parse_args()
@@ -130,7 +129,36 @@ def main() -> None:
         finally:
             conn.close()
 
-    print(json.dumps(reconcile(read, json.loads(args.expected.read_bytes())), indent=2))
+    export = json.loads(args.expected.read_bytes())
+
+    def status() -> Row:
+        result: Row = json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("private_preview.py")),
+                    "status",
+                    "--pr",
+                    str(args.pr),
+                ]
+            )
+        )
+        if not (
+            result["tested_candidate_sha"] == export["tested_candidate_sha"]
+            and result["project"] == export["project_id"]
+            and result["url"] == f"http://127.0.0.1:{args.port}/studio"
+            and result["work_package"] == "WP-01"
+            and result["freshness"] == "current"
+            and result["data_type"] == "synthetic"
+        ):
+            raise ValueError("Operator status differs from the selected WP-01 export")
+        return result
+
+    initial = status()
+    report = reconcile(read, export)
+    if status() != initial:
+        raise ValueError("Preview changed during reconciliation")
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

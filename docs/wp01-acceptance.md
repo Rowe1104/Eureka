@@ -61,9 +61,9 @@ python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --port "$PORT" --w
 python3 tools/private_preview.py status --pr "$PR"
 python3 tools/private_preview.py seed-foundation --pr "$PR" > "$EXPECTED"
 python3 tools/private_preview.py code --pr "$PR" |
-  python3 tools/check_foundation_preview.py --port "$PORT" --expected "$EXPECTED"
+  python3 tools/check_foundation_preview.py --pr "$PR" --port "$PORT" --expected "$EXPECTED"
 python3 tools/private_preview.py code --pr "$PR" |
-  node tools/check_studio_browser.mjs "http://127.0.0.1:$PORT/studio" "$OUT" "$CANDIDATE" --foundation "$EXPECTED"
+  node tools/check_studio_browser.mjs "http://127.0.0.1:$PORT/studio" "$OUT" "$CANDIDATE" "$PR" --foundation "$EXPECTED"
 ```
 
 前一已验证 slot 存在时执行 `python3 tools/private_preview.py rollback --pr "$PR"` 并用 `status` 核对。首版只有一个 slot 时可执行 `stop --pr "$PR"` 停机，然后以原候选 `sync` 恢复。迁移退版在隔离副本演练。单包截图、PG 摘要和 S3 digest 仅取自当前合成实例。

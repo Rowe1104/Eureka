@@ -1,6 +1,5 @@
 """Opt-in private browser presentation adapter over enrolled ARP and staff services."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Literal
 from uuid import UUID
@@ -121,7 +120,7 @@ def create_workspace(
     identities: tuple[BrowserIdentity, ...],
     *,
     participation_url: str | None = None,
-    preview_status: Callable[[], Fields] | None = None,
+    synthetic_preview: bool = False,
 ) -> FastAPI:
     project = reads.project
     roster = {identity.access_digest: identity for identity in identities}
@@ -138,7 +137,7 @@ def create_workspace(
 
     def render(screen: Screen | ExecutorEdit, identity: BrowserIdentity) -> Fields:
         view, token = screen.view, identity.bearer
-        if preview_status is not None and (
+        if synthetic_preview and (
             isinstance(screen, ExecutorEdit) or view in {"review", "publish"}
         ):
             raise Rejected("scope_denied")
@@ -148,10 +147,13 @@ def create_workspace(
             return reads.executor_resources(token, cursor=screen.cursor)
         if view == "entry":
             result = dict(identity=identity.name, **reads.browser_entry(token))
-            if preview_status is not None:
-                result.update(can_manage_executors=False, can_review=False, can_publish=False)
-                if result.get("can_read_operations") is True:
-                    result["preview"] = preview_status()
+            if synthetic_preview:
+                result.update(
+                    data_type="synthetic",
+                    can_manage_executors=False,
+                    can_review=False,
+                    can_publish=False,
+                )
             if participation_url is not None:
                 result["participation_url"] = participation_url
             return result

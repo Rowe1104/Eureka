@@ -302,3 +302,51 @@ def test_watch_restores_interrupted_rollback_before_polling_github(
     assert json.loads((active / "build.json").read_text())["freshness"] == (
         "current" if candidate else "stale"
     )
+
+
+@pytest.mark.parametrize("fault", ["none", "image", "label", "project"])
+def test_operator_binds_running_images_and_research_project(
+    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    slot = tmp_path / "42" / "slot"
+    (slot / "public").mkdir(parents=True)
+    ids = dict(source_head_sha="1" * 40, base_sha="2" * 40, tested_candidate_sha="3" * 40)
+    facts = dict(pr=42, **ids, runtime_image="runtime", web_image="web", data_type="synthetic")
+    owner = dict(port=3042, candidate=ids["tested_candidate_sha"], run_id=123)
+    (slot / "owner.json").write_text(json.dumps(owner))
+    (slot / "public/build.json").write_text(json.dumps(facts))
+
+    def stack(_slot: Path, action: str, *args: str, capture: bool) -> str:
+        assert _slot == slot and capture
+        if action == "ps":
+            return args[-1]
+        if action == "port":
+            return "127.0.0.1:3042"
+        assert action == "exec"
+        return json.dumps({"project": "expected", "migration": "m018", "protocol": "ARP 1.0"})
+
+    def docker(*args: str, capture: bool) -> str:
+        assert capture
+        if args[-2] == "{{.Image}}":
+            return "foreign" if fault == "image" else ("web" if args[-1] == "web" else "runtime")
+        labels = {"eureka." + k: v for k, v in ids.items()}
+        if fault == "label":
+            labels["eureka.base_sha"] = "old"
+        return json.dumps(labels)
+
+    monkeypatch.setattr(preview, "stack", stack)
+    monkeypatch.setattr(preview, "run", docker)
+    monkeypatch.setattr(preview, "browser_code", lambda _: "fixture-code")
+    entry = {"project_id": "other" if fault == "project" else "expected", "data_type": "synthetic"}
+    monkeypatch.setattr(
+        preview.urllib.request, "urlopen", lambda *_a, **_kw: io.StringIO(json.dumps(entry))
+    )
+    if fault == "none":
+        status = preview.inspect_live(slot)
+        assert status["tested_candidate_sha"] == ids["tested_candidate_sha"]
+        assert (status["project"], status["run_id"]) == ("expected", 123)
+    else:
+        with pytest.raises(ValueError):
+            preview.inspect_live(slot)
