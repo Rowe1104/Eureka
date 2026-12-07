@@ -92,7 +92,10 @@ def test_discovery_records_and_replay(database: str, objects: tuple[S3Client, S3
         host.run(ctx, spec.model_copy(update={"method_ref": None}))
     repeated = host.run(next_command(ctx, 0), spec)
     gap = host.run(next_command(ctx, 0), spec.model_copy(update={"method_ref": None}))
-    unknown = host.run(next_command(ctx, 0), spec.model_copy(update={"cost_state": "unknown"}))
+    unknown_ctx = next_command(ctx, 0)
+    uncertain = spec.model_copy(update={"cost_state": "unknown"})
+    unknown = host.run(unknown_ctx, uncertain)
+    assert host.run(unknown_ctx, uncertain) == unknown
     token = uuid4().hex
     reads = ResearchReads(
         database, ctx.project, uuid4().hex, (credential(ctx, token, (Scope.RESEARCH_READ,)),)
@@ -106,7 +109,18 @@ def test_discovery_records_and_replay(database: str, objects: tuple[S3Client, S3
     assert metadata(manifest)["status"] == "candidate" and metadata(manifest)["actual_cost"] == 0
     assert metadata(repeated)["barrier"]["category"] == "existing_research"
     assert metadata(gap)["status"] == "waiting" and metadata(gap)["barrier"]["restart_condition"]
-    assert metadata(unknown)["actual_cost"] is None
+    assert metadata(unknown)["status"] == "waiting" and metadata(unknown)["actual_cost"] is None
+    assert metadata(unknown)["barrier"] == {
+        "category": "resource_authorization",
+        "reason": "Actual cost is unknown",
+        "restart_condition": "Reconcile the cost receipt before starting a new discovery run",
+    }
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            """SELECT (SELECT count(*) FROM run WHERE project_id=%s),
+            (SELECT count(*) FROM budget_ledger WHERE project_id=%s)""",
+            (ctx.project, ctx.project),
+        ).fetchone() == (0, 0)
     proposals = [
         r
         for r in rows
@@ -546,7 +560,7 @@ def test_research_chain_and_protective_rollback(
         == code_bytes
     )
 
-    exercise_formal_support(database, case, kernel, claim, unit, hypothesis, code)
+    exercise_formal_support(database, case, kernel, claim, unit, hypothesis, code, selected)
     for i in range(11):
         add(ResearchUnit(question=f"Question {i}", phenomenon="synthetic"), program)
     first = view()

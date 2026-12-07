@@ -183,7 +183,7 @@ python3 tools/private_preview.py clean --pr "$PR"  # 已关闭的 PR
 
 ## WP-02 离线发现
 
-在指定候选的私有合成 Preview 执行下列命令。第二条命令从该实例的已授权观测对象读取两个公开输入及其测量值，并将首次候选、重复研究拒绝、缺方法等待分别写成同一 Goal 的独立上下文版本。输出中的 `contexts` 给出三个版本 UUID。Studio 可通过 `research_foundation` 逐页读取，沿 `links[].version_ref` 定位对应问题、竞争预测和审查。重复执行返回原版本。
+在指定候选的私有合成 Preview 执行下列命令。第二条命令读取该实例的授权观测材料，返回同一 Goal 下首次候选、重复研究拒绝、缺方法等待、未知费用等待的四个上下文版本 UUID。操作者可用 `contexts["unknown-cost"]` 定位费用待对账的记录。其 `discovery.status` 为 `waiting`，`actual_cost` 为空值，Barrier 保存原因和重启条件。Studio 通过 `research_foundation` 逐页读取，沿 `links[].version_ref` 定位问题、竞争预测和审查。重复执行返回原版本。
 
 ```sh
 python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --port "$PORT" --work-package WP-02

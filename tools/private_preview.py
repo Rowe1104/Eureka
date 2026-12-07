@@ -352,6 +352,16 @@ def prepare(
                 previous_config="synthetic",
                 current_config="synthetic",
             )
+            if work_package == "WP-02":
+                # Measure a small public program; only its input sizes and outputs enter discovery.
+                samples = (("a",), ("a", "b"))
+                counts = [sum(2 for _ in sample) for sample in samples]
+                observation.update(
+                    previous=len(samples[0]),
+                    current=len(samples[1]),
+                    previous_score=counts[0],
+                    current_score=counts[1],
+                )
             stack(
                 slot,
                 "run",

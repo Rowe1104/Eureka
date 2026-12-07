@@ -258,12 +258,20 @@ def discover(context: DiscoveryInput, proposer: ResearchProposer | None = None) 
     def waiting(problem: DiscoveryBarrier) -> Result:
         return Result(question=question, status="waiting", barrier=problem)
 
-    if not ctx.known_cost or len(obs.rows) > ctx.max_rows:
+    if not ctx.known_cost:
         return waiting(
             barrier(
                 "resource_authorization",
-                "Unknown cost or exposure exceeds cap",
-                "Reconcile cost and approve sufficient exposure",
+                "Actual cost is unknown",
+                "Reconcile the cost receipt before starting a new discovery run",
+            )
+        )
+    if len(obs.rows) > ctx.max_rows:
+        return waiting(
+            barrier(
+                "resource_authorization",
+                "Visible observation count exceeds the authorized limit",
+                "Select fewer observations or approve sufficient exposure",
             )
         )
     if ctx.method is None:
@@ -330,7 +338,7 @@ def discover(context: DiscoveryInput, proposer: ResearchProposer | None = None) 
                 r for r in exact if r not in (rule, null) and len(r.terms) <= len(rule.terms)
             )
         candidate = make_candidate(ctx, rule, competitors[:8])
-        problem = challenge(ctx, rule, candidate, exact)
+        problem = challenge(ctx, rule, candidate)
         revise = problem is not None and bool(exact) and rule != exact[0]
         duplicate = candidate.payload.mechanism in ctx.prior_rules or any(
             item.scope == candidate.payload.scope and item.summary == candidate.payload.mechanism

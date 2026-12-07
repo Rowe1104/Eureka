@@ -8,17 +8,12 @@ branch_labels = None
 depends_on = None
 
 
-def _view(knowledge: str) -> None:
-    # CREATE OR REPLACE retains the existing kernel role's SELECT grant.
-    op.execute(f"""
-        CREATE OR REPLACE VIEW publication_blocked WITH (security_invoker=true) AS
-        WITH RECURSIVE dependencies(project_id,consumer,source) AS (
+LEGACY_EDGES = """
             SELECT v.project_id,v.version_ref,(l->>'version_ref')::uuid FROM research_version v
               CROSS JOIN LATERAL jsonb_array_elements(v.links) l
             UNION ALL SELECT v.project_id,v.version_ref,(v.payload->>f)::uuid FROM research_version v
               CROSS JOIN unnest(ARRAY['knowledge_version_ref','claim_version_ref','analysis_ref','snapshot_ref']) f
               WHERE v.payload->>f IS NOT NULL
-            {knowledge}
             UNION ALL SELECT v.project_id,v.version_ref,(s->>'id')::uuid FROM research_version v
               CROSS JOIN LATERAL jsonb_array_elements(v.source_refs) s
             UNION ALL SELECT v.project_id,v.version_ref,p.judgment_id FROM research_version v
@@ -28,6 +23,15 @@ def _view(knowledge: str) -> None:
               WHERE kind NOT IN ('supersedes','reopens')
             UNION ALL SELECT j.project_id,c.version_ref,j.id FROM evidence_judgment j JOIN claim_revision c
               ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+"""
+
+
+def _view(edges: str) -> None:
+    # CREATE OR REPLACE retains the existing kernel role's SELECT grant.
+    op.execute(f"""
+        CREATE OR REPLACE VIEW publication_blocked WITH (security_invoker=true) AS
+        WITH RECURSIVE dependencies(project_id,consumer,source) AS (
+            {edges}
         ), impacted(project_id,id) AS (
             (SELECT project_id,version_ref FROM research_append WHERE operation='withdraw'
              UNION SELECT * FROM publication_legacy_blocked)
@@ -38,9 +42,15 @@ def _view(knowledge: str) -> None:
 
 
 def upgrade() -> None:
-    _view("""UNION ALL SELECT v.project_id,v.version_ref,k.ref::uuid FROM research_version v
+    knowledge = """UNION ALL SELECT v.project_id,v.version_ref,k.ref::uuid FROM research_version v
              CROSS JOIN LATERAL jsonb_array_elements_text(v.payload#>'{discovery,knowledge_versions}') k(ref)
-             WHERE v.kind='context_manifest'""")
+             WHERE v.kind='context_manifest'"""
+    op.execute(f"""CREATE VIEW research_dependency(project_id,consumer,source)
+        WITH (security_invoker=true) AS {LEGACY_EDGES} {knowledge};
+        DO $$ BEGIN EXECUTE 'GRANT SELECT ON research_dependency TO ' ||
+            quote_ident('eureka_kernel_'||(SELECT oid FROM pg_database WHERE datname=current_database()));
+        END $$;""")
+    _view("SELECT project_id,consumer,source FROM research_dependency")
 
 
 def downgrade() -> None:
@@ -53,4 +63,5 @@ def downgrade() -> None:
             END IF;
         END $$;
     """)
-    _view("")
+    _view(LEGACY_EDGES)
+    op.execute("DROP VIEW research_dependency")

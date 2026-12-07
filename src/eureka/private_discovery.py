@@ -55,6 +55,7 @@ def main() -> None:
         ("proposal", spec),
         ("repeat-search", spec),
         ("method-gap", spec.model_copy(update={"method_ref": None})),
+        ("unknown-cost", spec.model_copy(update={"cost_state": "unknown"})),
     ):
         ctx = config.context("manager", "wp02/" + label)
         results[label] = str(engine.run(ctx, request))

@@ -95,7 +95,21 @@ def discovery_knowledge(
     ).fetchall()
     if len(rows) != len(refs):
         raise Rejected("material_scope")
-    sources = _entity_sources(db, ctx.project, list(refs))
+    # A judgment's bound research manifest and the manifest's sources are separate from provenance_edge.
+    closure = db.execute(
+        """WITH RECURSIVE origins(id) AS (
+            SELECT unnest(%(refs)s::uuid[]) UNION
+            SELECT d.source FROM origins o JOIN research_dependency d
+            ON (d.project_id,d.consumer)=(%(project)s,o.id))
+        SELECT a.id,v.visibility FROM origins o
+        LEFT JOIN artifact_version a ON (a.project_id,a.id)=(%(project)s,o.id)
+        LEFT JOIN entity_version v ON (v.project_id,v.id)=(%(project)s,o.id)
+        ORDER BY o.id""",
+        dict(project=ctx.project, refs=list(refs)),
+    ).fetchall()
+    if any(visibility == "hidden" for _, visibility in closure):
+        raise Rejected("material_scope")
+    sources = [artifact for artifact, _ in closure if artifact is not None]
     checked_sources(db, ctx, sources)
     return [
         KnowledgeInput(revision_ref=ref, scope=scope, summary=summary)
