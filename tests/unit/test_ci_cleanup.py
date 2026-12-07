@@ -55,3 +55,34 @@ def test_bounded_failure_retains_redacted_summary(tmp_path: Path) -> None:
     assert json.loads((out / "study.json").read_text())["exit"] == 7
     summary = (out / "scenarios.txt").read_text()
     assert "condition_timeout" in summary and "PRIVATE" not in summary
+
+
+@pytest.mark.parametrize(
+    ("occupied", "down_exit", "expected"), [(True, 0, 1), (False, 8, 1), (False, 0, 0)]
+)
+def test_compose_cleanup_refuses_foreign_volumes_and_propagates_failure(
+    tmp_path: Path, occupied: bool, down_exit: int, expected: int
+) -> None:
+    log = tmp_path / "commands"
+    script(
+        tmp_path / "docker",
+        'echo "$*" >> "$COMMAND_LOG"\n'
+        'case "$1 $2" in "volume ls") echo "$EXISTING_VOLUME";; esac\n'
+        f'case " $* " in *" down "*) exit {down_exit};; esac',
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-ec",
+            "source tools/ci_compose_resources.sh; require_fresh_project drill; dispose_project drill docker compose -p drill",
+        ],
+        cwd=ROOT,
+        env=dict(
+            os.environ,
+            PATH=f"{tmp_path}:{os.environ['PATH']}",
+            COMMAND_LOG=str(log),
+            EXISTING_VOLUME="drill_postgres" if occupied else "research_postgres",
+        ),
+    )
+    assert result.returncode == expected
+    assert ("--profile * down --volumes" in log.read_text()) is (not occupied)

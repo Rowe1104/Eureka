@@ -29,7 +29,7 @@
 |---|---|
 |L0|validate 运行契约和文档链接检查；S0 Python 运行格式、Lint、mypy、unit、architecture、发行包构建；S0 Web 运行格式、Lint、类型检查、构建及 Web 入口测试。|
 |L1|[主组映射](../tools/ci_groups.py) 将每个集成文件分配给唯一主组。每个适用组件在独立 Compose 项目内运行 PostgreSQL、S3 和 verify。命令示例为 `EUREKA_CI_DIAGNOSTICS=/tmp/wp00-web bash tools/ci_component.sh l1-web-workspace`。|
-|L2|S0 Compose 使用原完整 `bash tools/check_compose.sh`，覆盖私有宿主、三阶段、持久化和恢复。docs-only 的 S0 Compose 保留检查名，计划中对应系统验收具有明确的不适用理由。|
+|L2|两个 ubuntu-24.04 runner 签出同一候选。`bash tools/check_compose.sh science` 执行 M2 五种场景、方法试点和三种可见性场景。`bash tools/check_compose.sh phases` 依次执行 write、empty、persisted，保留四路 PostgreSQL 锁采样、M1/M4 私有宿主及回退验收。S0 Compose 核对两份回执的候选、源、基线及事件；docs-only 由计划记录系统验收不适用。|
 |L3|通过 `bash tools/ci_component.sh l3-scientific-validation` 执行现有 ABCD 四类、正常和重连两种条件下的确定性合成盲测。隐藏科研基准为 NOT_IMPLEMENTED，由 WP-02/03 交付。|
 |L4|在 main 手动运行 Engineering quality 并选择 bounded_synthetic，以该 SHA、冻结的协议和合成数据运行既有 M2 五种有界场景，记录协议摘要与结果。真实模型预算 0。|
 

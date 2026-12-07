@@ -2,6 +2,7 @@
 # The harness only supplies the initial public data, changes availability, stops or replays.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source tools/ci_compose_resources.sh
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 pg() { "${stack[@]}" exec -T postgres sh -ec 'psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<< "$1"; }
 await_fact() {
@@ -36,12 +37,12 @@ snapshot() {
     (SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM budget_account b))"
 }
 cleanup() {
-  local status=$?
+  local status=${1:-0} cleanup_status=0
   if ((status!=0)); then
     "${stack[@]}" logs --no-color --tail=35 private-study recovery worker private-workspace web api
   fi
-  "${stack[@]}" down --timeout 5
-  return "$status"
+  dispose_project "eureka-m2-$scenario-$suffix" "${stack[@]}" || cleanup_status=$?
+  return "$((status != 0 ? status : cleanup_status))"
 }
 runtime_image=${1:-}
 web_image=${2:-}
@@ -53,7 +54,8 @@ for scenario in "${scenarios[@]}"; do
   unset observation_end
   stack=(docker compose --env-file .env.example -f compose.yaml -f compose.private.yaml
          --profile study -p "eureka-m2-$scenario-$suffix")
-  trap cleanup EXIT
+  require_fresh_project "eureka-m2-$scenario-$suffix"
+  trap 'status=$?; trap - EXIT; set +e; cleanup "$status"; exit $?' EXIT
   echo "M2 study scenario=$scenario"
   "${stack[@]}" up --detach --wait postgres objects deny-vault
   if [[ -z $runtime_image ]]; then
