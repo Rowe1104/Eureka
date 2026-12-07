@@ -19,14 +19,16 @@ import urllib.request
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 REPO = "Rowe1104/Eureka"
 SHA = re.compile(r"[0-9a-f]{40}")
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 
 
-def run(*args: str, capture: bool = False, cwd: Path | None = None) -> str:
+def run(
+    *args: str, capture: bool = False, cwd: Path | None = None, stdin: IO[bytes] | None = None
+) -> str:
     # Compose must not inherit credentials, paths, profiles or image overrides from another stack.
     env = {
         k: os.environ[k]
@@ -34,7 +36,13 @@ def run(*args: str, capture: bool = False, cwd: Path | None = None) -> str:
         if k in os.environ
     }
     result = subprocess.run(
-        args, env=env, cwd=cwd, stdout=subprocess.PIPE if capture else None, text=True, check=True
+        args,
+        env=env,
+        cwd=cwd,
+        stdin=stdin,
+        stdout=subprocess.PIPE if capture else None,
+        text=True,
+        check=True,
     )
     return result.stdout.strip() if capture else ""
 
@@ -192,20 +200,39 @@ def prepare(
     ):
         tag = f"{project}-{component}:{ids['tested_candidate_sha']}"
         labels = [arg for key, value in ids.items() for arg in ("--label", f"eureka.{key}={value}")]
-        run(
-            *DOCKER,
-            "build",
-            *options,
-            *labels,
-            "--label",
-            "eureka.event=pull_request",
-            "-t",
-            tag,
-            str(context),
-        )
+        # Send the checked-out modes and bytes explicitly, including after a failed deployment.
+        with tempfile.TemporaryFile() as build_input:
+            with tarfile.open(fileobj=build_input, mode="w") as archive:
+                archive.add(context, arcname=".")
+            build_input.seek(0)
+            run(
+                *DOCKER,
+                "build",
+                *options,
+                *labels,
+                "--label",
+                "eureka.event=pull_request",
+                "-t",
+                tag,
+                "-",
+                stdin=build_input,
+            )
         images[component + "_image"] = run(
             *DOCKER, "image", "inspect", "--format", "{{.Id}}", tag, capture=True
         )
+    heads = run(
+        *DOCKER,
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        images["runtime_image"],
+        "alembic",
+        "heads",
+        capture=True,
+    )
+    if not heads or not all(line.endswith("(head)") for line in heads.splitlines()):
+        raise ValueError("Runtime user cannot read the candidate migration graph")
     public = slot / "public"
     public.mkdir(mode=0o755)
     public.chmod(
