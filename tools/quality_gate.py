@@ -248,8 +248,11 @@ def evaluate_gate(
         components_required = any(
             row["planned"] == "REQUIRED" and row["level"] in {"L1", "L3", "L4"} for row in statuses
         )
+        requirements = {row["job"]: row["planned"] for row in statuses}
         for name in ("plan", "contracts", "python", "web", "components", "compose"):
             expected = "skipped" if name == "components" and not components_required else "success"
+            if name in {"python", "web"} and requirements.get("l0-" + name) == "NOT_APPLICABLE":
+                expected = "skipped"
             observed_status = actions_needs.get(name, {}).get("result")
             if observed_status != expected:
                 failures.append(

@@ -10,6 +10,77 @@ import pytest
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 
+# Exact path set of PR #66, whose original run started both full Compose lanes.
+DOCS_66 = [
+    "docs/04-证据与历史索引.md",
+    "docs/wp00-acceptance.md",
+    "docs/evidence/wp00/preview-7b17805b.png",
+    "docs/evidence/wp00/preview-8ba0f9ab.png",
+    "docs/evidence/wp00/preview-941c059b-current.png",
+    "docs/evidence/wp00/preview-941c059b-stale.png",
+]
+
+
+@pytest.mark.parametrize(
+    ("paths", "static", "python", "web", "lanes"),
+    [
+        (DOCS_66, True, False, False, []),
+        (["docs/standards/contracts/README.md"], True, False, False, []),
+        (["docs/standards/15-开发任务计划.md"], False, False, False, []),
+        (["apps/web/tests/web.test.mjs"], False, False, True, []),
+        (["apps/web/app/presentation.tsx"], False, False, True, ["web-smoke"]),
+        (
+            DOCS_66 + ["apps/web/app/workspace.css", "tests/unit/test_budget.py"],
+            False,
+            True,
+            True,
+            ["web-smoke"],
+        ),
+        (
+            ["apps/web/app/observatory.css", "migrations/env.py"],
+            False,
+            True,
+            True,
+            ["phases", "science"],
+        ),
+        (["src/eureka/governance.py"], False, True, True, ["phases", "science"]),
+        ([".github/workflows/quality.yml"], False, True, True, ["phases", "science"]),
+        (["unknown.file"], False, True, True, ["phases", "science"]),
+    ],
+)
+def test_plan_outputs_match_applicable_executors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    paths: list[str],
+    static: bool,
+    python: bool,
+    web: bool,
+    lanes: list[str],
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    stage = importlib.import_module("ci_stage")
+    monkeypatch.setattr(
+        stage,
+        "identity",
+        lambda: dict(
+            event_name="pull_request",
+            source_head_sha="head",
+            base_sha="base",
+            tested_candidate_sha="merge",
+        ),
+    )
+    monkeypatch.setattr(stage, "git_changed_files", lambda *_: paths)
+    output = tmp_path / "outputs"
+    stage.plan_candidate(tmp_path / "plan", output, False)
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(values["static_only"]) is static
+    assert json.loads(values["run_python"]) is python
+    assert json.loads(values["run_web"]) is web
+    assert json.loads(values["compose_lanes"]) == lanes
+    if paths == DOCS_66:
+        assert values["doc_image"] == "true"
+        assert values["run_components"] == values["run_l2"] == "false"
+
 
 def test_ci_plan_emits_na_receipts_and_requires_actual_merge_parents(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -44,11 +115,30 @@ def test_ci_plan_emits_na_receipts_and_requires_actual_merge_parents(
         stage.identity()
 
 
-@pytest.mark.parametrize(
-    ("mode", "lanes"), [("parallel", ["science", "phases"]), ("serial", ["all"])]
-)
+def test_doc_links_require_referenced_files_in_both_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    check = importlib.import_module("check_doc_links").check_doc_links
+    checkout, image = tmp_path / "checkout", tmp_path / "image"
+    for root in (checkout, image):
+        (root / "docs").mkdir(parents=True)
+        (root / "AGENTS.md").touch()
+        (root / "README.md").write_text("[page](docs/page.md)")
+        (root / "docs/page.md").write_text("![preview](screen.png)")
+        (root / "docs/screen.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    assert check(checkout, image) == 2
+    (image / "docs/screen.png").write_bytes(b"")
+    with pytest.raises(ValueError, match="Invalid PNG"):
+        check(checkout, image)
+    (image / "docs/screen.png").unlink()
+    with pytest.raises(ValueError, match="Missing"):
+        check(checkout, image)
+
+
+@pytest.mark.parametrize("lanes", [["science", "phases"], ["all"], ["web-smoke"], ["phases"]])
 def test_compose_join_requires_each_lane_on_same_candidate(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, lanes: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lanes: list[str]
 ) -> None:
     monkeypatch.syspath_prepend(str(TOOLS))
     stage = importlib.import_module("ci_stage")
@@ -59,9 +149,10 @@ def test_compose_join_requires_each_lane_on_same_candidate(
         base_sha="base",
     )
     monkeypatch.setenv("PLAN_RESULT", "success")
+    monkeypatch.setenv("DOC_IMAGE", "false")
     monkeypatch.setenv("PARTS_RESULT", "success")
     monkeypatch.setenv("RUN_L2", "true")
-    monkeypatch.setenv("COMPOSE_MODE", mode)
+    monkeypatch.setenv("COMPOSE_LANES", json.dumps(lanes))
     for lane in lanes:
         with pytest.raises(ValueError, match="Missing"):
             stage.verify_compose(tmp_path, ids)
@@ -76,6 +167,13 @@ def test_compose_join_requires_each_lane_on_same_candidate(
         with pytest.raises(ValueError, match="Missing"):
             stage.verify_compose(tmp_path, ids)
     monkeypatch.setenv("RUN_L2", "false")
+    stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("DOC_IMAGE", "true")
+    for result in ("failure", "cancelled", "skipped"):
+        monkeypatch.setenv("VALIDATE_RESULT", result)
+        with pytest.raises(ValueError, match="image path"):
+            stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("VALIDATE_RESULT", "success")
     stage.verify_compose(tmp_path, ids)
     monkeypatch.setenv("PLAN_RESULT", "failure")
     with pytest.raises(ValueError, match="plan"):

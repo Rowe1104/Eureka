@@ -7,12 +7,14 @@ RUN mkdir -p /client/bin /client/lib && \
 
 FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS python-base
 
-FROM python-base AS build
-COPY --from=uv /uv /bin/uv
-ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
+FROM python-base AS source
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY src ./src
+
+FROM source AS build
+COPY --from=uv /uv /bin/uv
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 
 FROM build AS runtime-dependencies
 RUN uv sync --locked --no-default-groups --no-editable
@@ -33,13 +35,20 @@ USER 65532:65532
 FROM runtime AS disaster-recovery
 COPY --from=pg-client /client /opt/eureka-pg
 
-FROM build AS verify
-COPY --from=pg-client /client /opt/eureka-pg
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+FROM build AS verify-dependencies
 RUN uv sync --locked --no-editable --group contracts --group integration
+
+# Both the document check and verify see exactly these repository files.
+FROM source AS verify-files
 COPY alembic.ini AGENTS.md README.md ./
 COPY migrations ./migrations
 COPY docs ./docs
-COPY tools/change_impact.py tools/check_contracts.py tools/ci_groups.py tools/enable_dev_worker.py tools/measure_pg_locks.py tools/quality_gate.py tools/run_integration.py tools/serve_arp_fixture.py ./tools/
+COPY tools/change_impact.py tools/check_doc_links.py tools/check_contracts.py tools/ci_groups.py tools/enable_dev_worker.py tools/measure_pg_locks.py tools/quality_gate.py tools/run_integration.py tools/serve_arp_fixture.py ./tools/
 COPY tests ./tests
+
+FROM verify-files AS verify
+COPY --from=uv /uv /bin/uv
+COPY --from=verify-dependencies /app/.venv ./.venv
+COPY --from=pg-client /client /opt/eureka-pg
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 USER 65532:65532

@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
 lane=${1:-all}
-case "$lane" in science|phases|all) ;; *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;; esac
+case "$lane" in web-smoke|science|phases|all) ;; *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;; esac
 source tools/ci_compose_resources.sh
 script_started=$SECONDS
 test_project="eureka-s0-test-$suffix"
@@ -82,6 +82,30 @@ require_fresh_project "$test_project"
 require_fresh_project "$dev_project"
 trap cleanup EXIT
 
+check_studio_assets() {
+  "${test_stack[@]}" exec -T web node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+const origin = "http://127.0.0.1:3000";
+const page = await fetch(origin + "/studio", {signal: AbortSignal.timeout(5000)});
+assert.equal(page.status, 200);
+const styles = [...(await page.text()).matchAll(/href="(\/_next\/static\/[^"]+\.css(?:\?[^"]*)?)"/g)];
+assert.ok(styles.length, "Studio returned no stylesheet");
+for (const url of new Set(styles.map(match => match[1]))) {
+  const response = await fetch(origin + url, {signal: AbortSignal.timeout(5000)});
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/css/);
+  assert.ok((await response.text()).trim().length);
+}
+console.log("Studio HTTP 200; served", styles.length, "stylesheet references");
+JS
+}
+
+if [[ $lane == web-smoke ]]; then
+  "${test_stack[@]}" up --build --detach --no-deps --wait --wait-timeout 120 web
+  check_studio_assets
+  exit 0
+fi
+
 docker version --format 'Docker {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})'
 docker compose version
 echo "Available CPUs: $(getconf _NPROCESSORS_ONLN)"
@@ -132,6 +156,7 @@ if [[ $lane == science ]]; then exit 0; fi
 echo "Start the isolated test stack and verify its services"
 write_started=$SECONDS
 "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
+check_studio_assets
 for service in api web postgres objects; do
   container=$("${test_stack[@]}" ps --quiet "$service")
   [[ -n "$container" ]]

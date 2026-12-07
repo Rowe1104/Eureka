@@ -180,3 +180,9 @@ python3 tools/private_preview.py clean --pr "$PR"  # 已关闭的 PR
 隔离演练需要两个已通过 Gate 的合成版本。它临时启动前一个版本作为外部环境对照，实查两个 Compose 项目的数据库项目 ID、网络和卷，并验证外部版本的数据库密码、S3 身份与浏览器码均被当前实例拒绝。演练结束重新停止对照实例。真实 Research 不参与该验证。
 
 每个候选使用新的 Compose project、私有配置、数据库和独占的对象/拒绝账本卷。引导程序生成独立项目、预算、身份与浏览器会话。部署配置与凭据位于操作者的 `~/.local/state/eureka/preview/<PR>/`，工作区服务只挂载公开构建信息和本实例的私有配置。Development 沿用开发者自选项目和开发 env；Research 使用负责人另行批准的固定版本、专用身份及私有卷，预览工具的资源选择器只接受自己创建的 Preview。Studio 在预览中只读。更新先完成新隔离栈的引导，再切换 Web 并核对授权读模型；失败时恢复前一实例。回退复用原来验证过的镜像、配置与数据卷。watch 每分钟核对选定 PR 的状态、标记过期候选并仅在新候选通过 Gate 后替换，PR 关闭后清理本 PR 的卷与凭据。中止 watch 后应手动执行 sync 或 clean。停止回退后的实例或 watch 可避免自动返回较新候选。
+
+## PR 的验证范围
+
+普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
+
+Web 入口测试文件单独修改时运行 Web 组件检查。已列入影响表的 Studio 展示文件运行 Web 检查、真实数据库的 Web workspace L1，以及只启动 Web 容器的 `bash tools/check_compose.sh web-smoke`。该冒烟访问 `/studio` 并读取实际返回的样式表。混合变更叠加相应检查。未知路径、共享运行时、迁移、权限或 CI 编排改动保留完整三阶段和适用科研场景。发布候选标签、常规手动运行与本地 `bash tools/check_compose.sh` 保留完整入口。
