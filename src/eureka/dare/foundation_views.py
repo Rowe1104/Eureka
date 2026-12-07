@@ -67,6 +67,10 @@ def foundation_page(
             withdrawn, ids = ancestors(db, ctx.project, ref)
             if not readable(db, ctx, ids):
                 continue
+            if row["payload"].get("bounded_study") and budget_scopes is not None:
+                # The C1 meter spans the whole rehearsal. Scoped budget readers cannot read it.
+                row["payload"] = {k: v for k, v in row["payload"].items() if k != "bounded_study"}
+                row["redacted_fields"] = ["bounded_study"]
             if row["kind"] == "program" and budget_scopes is not None:
                 permitted = {
                     str(account)
