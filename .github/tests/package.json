@@ -1,0 +1,9 @@
+{
+  "name": "eureka-workflow-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@actions/expressions": "0.3.62",
+    "yaml": "2.9.1"
+  }
+}
