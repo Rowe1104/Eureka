@@ -18,6 +18,7 @@ def foundation_page(
     query: Fields,
     partition: str,
     secret: str,
+    budget_scopes: frozenset[UUID] | None,
 ) -> Fields:
     roots = db.execute(
         """SELECT g.id,g.question,array_agg(DISTINCT w.source_id) FROM research_goal g
@@ -66,6 +67,34 @@ def foundation_page(
             withdrawn, ids = ancestors(db, ctx.project, ref)
             if not readable(db, ctx, ids):
                 continue
+            if row["kind"] == "program" and budget_scopes is not None:
+                permitted = {
+                    str(account)
+                    for (account,) in db.execute(
+                        "SELECT id FROM budget_account WHERE project_id=%s AND scope_ref=ANY(%s)",
+                        (ctx.project, list(budget_scopes)),
+                    )
+                }
+                accounts = row["payload"]["account_refs"]
+                shown = [a for a in accounts if a in permitted]
+                if shown != accounts:
+                    row["payload"] = {**row["payload"], "account_refs": shown}
+                    row["redacted_fields"] = ["account_refs"]
+            if row["kind"] == "research_finding":
+                release = row["payload"]["publication_ref"]
+                status = (
+                    db.execute(
+                        """SELECT CASE
+                    WHEN EXISTS(SELECT FROM publication_withdrawal w WHERE (w.project_id,w.review_id)=(p.project_id,p.review_id)) THEN 'WITHDRAWN'
+                    WHEN EXISTS(SELECT FROM publication_release n WHERE (n.project_id,n.replaces)=(p.project_id,p.id)) THEN 'SUPERSEDED'
+                    WHEN EXISTS(SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(p.project_id,p.judgment_id)) THEN 'needs_review'
+                    ELSE 'PUBLISHED' END FROM publication_release p WHERE (p.project_id,p.id)=(%s,%s)""",
+                        (ctx.project, release),
+                    ).fetchone()
+                    if release
+                    else None
+                )
+                row["publication_state"] = status[0] if status else "private"
             versions.add(ref)
             items.append(
                 {

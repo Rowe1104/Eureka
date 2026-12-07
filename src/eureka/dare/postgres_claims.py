@@ -1785,7 +1785,7 @@ class PostgresClaims(PostgresAuthority):
             ):
                 raise Rejected("invalid_snapshot")
             spec.validate(analysis_meta)
-            check_foundation_support(db, ctx, spec)
+            foundation = check_foundation_support(db, ctx, spec)
 
             src_map = _verify_versions(
                 db,
@@ -2102,6 +2102,11 @@ class PostgresClaims(PostgresAuthority):
                 db, ctx.project, judgment_id, j_edge, lead_ver_ref, j_event, ctx.actor, eff_vis
             )
 
+            if foundation is not None:
+                db.execute(
+                    "INSERT INTO research_support VALUES (%s,%s,%s)",
+                    (ctx.project, judgment_id, foundation),
+                )
             _save_receipt(db, ctx, request, judgment_id, j_event)
             _audit(db, ctx, "append_judgment", request, str(spec.assessment), j_event)
             return _load_judgment(db, ctx.project, judgment_id)

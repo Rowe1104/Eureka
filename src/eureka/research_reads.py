@@ -256,7 +256,15 @@ class ResearchReads(OfflineEvidence):
             elif call.op == "research_foundation":
                 ref = call.body["ref"]
                 result = foundation_page(
-                    db, ctx, UUID(ref) if ref else None, call.query, partition, self._key
+                    db,
+                    ctx,
+                    UUID(ref) if ref else None,
+                    call.query,
+                    partition,
+                    self._key,
+                    self._staff[digest(call.bearer)].budget_scope_refs
+                    if Scope.OPERATIONS_READ in scopes
+                    else frozenset(),
                 )
             elif call.op == "knowledge":
                 record = knowledge_record(db, ctx.project, call.body["ref"])

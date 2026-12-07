@@ -26,17 +26,20 @@ from eureka.dare.domain.authority import CommandContext, Consent, Denial, Reject
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
 from eureka.dare.domain.workflow import Revision, WorkflowState
 from eureka.dare.global_operations import GlobalOperations
+from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import GLOBAL_GATE
 from eureka.dare.postgres_budget import PostgresBudget
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_events import EventWorker, worker_role
 from eureka.dare.postgres_execution import PostgresExecution
 from eureka.dare.postgres_publications import PostgresPublications
+from eureka.dare.postgres_research_foundation import PostgresResearchFoundation
 from eureka.dare.postgres_workflow import PostgresWorkflow
+from eureka.dare.research_foundation import Program, ResearchDraft
 from eureka.deny_ledger import IndependentLedger, provision_ledger
 from eureka.disaster_recovery import recover, retire
 from eureka.governance import Governance
-from eureka.material_buckets import HIDDEN, MATERIALS, provision
+from eureka.material_buckets import HIDDEN, MATERIALS, QUARANTINE, provision
 from eureka.paired_backup import Pair, new_target, read_version, references
 from eureka.recovery import scanner_role
 
@@ -215,6 +218,26 @@ def test_old_pair_keeps_denials(
     run_confirmation(database, "reclaim", monkeypatch, material_object=seed)
     ctx, publication_reviewer, publisher, judgment = prepare_judgment(database)
     assert PostgresClaims(database).get_record(ctx, judgment, role="agent")
+    with psycopg.connect(database) as db:
+        goal_id, source_id = db.execute(
+            "SELECT goal_id,source_id FROM planned_window WHERE project_id=%s LIMIT 1",
+            (ctx.project,),
+        ).fetchall()[0]
+    study_draft = ResearchDraft(
+        goal_ref=goal_id,
+        record_id=goal_id,
+        source_refs=(source_id,),
+        payload=Program(scope="bounded synthetic recovery", category="primary", account_refs=()),
+    )
+    study_command = next_command(ctx, 0)
+    study_version = PostgresResearchFoundation(
+        database, MaterialStore(objects[1], QUARANTINE, MATERIALS)
+    ).record_research_version(study_command, study_draft)
+    with psycopg.connect(database) as db:
+        saved_study = db.execute(
+            "SELECT sha256,source_refs,payload FROM research_version WHERE version_ref=%s",
+            (study_version,),
+        ).fetchall()[0]
     ref = uuid4()
     if snapshot_stage != "judged":
         ref, call = review_publication(database, publication_reviewer, judgment)
@@ -372,6 +395,17 @@ def test_old_pair_keeps_denials(
         assert report["objects"] == 3 and report["denials"] == 5 and report["residual_unknown"] == 1
         generation = int(str(report["generation"]))
         with psycopg.connect(target) as db:
+            assert (
+                db.execute(
+                    "SELECT sha256,source_refs,payload FROM research_version WHERE version_ref=%s",
+                    (study_version,),
+                ).fetchone()
+                == saved_study
+            )
+            assert db.execute(
+                "SELECT result_ref FROM research_command WHERE command_id=%s",
+                (study_command.command_id,),
+            ).fetchone() == (study_version,)
             for obj in references(db):
                 assert obj.version != obj.logical
                 assert (

@@ -81,8 +81,9 @@ def _entity_sources(db: Connection, project: UUID, refs: list[UUID]) -> list[UUI
 
 def validate_draft(
     db: Connection, ctx: CommandContext, draft: ResearchDraft
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], UUID | None]:
     payload = draft.payload
+    claim_version: UUID | None = None
     project = ctx.project
     goal = draft.goal_ref
     (goal_event,) = _one(
@@ -144,14 +145,19 @@ def validate_draft(
             )
         )
     if isinstance(payload, EvidenceProfile):
-        (ver,) = _one(
+        ver, claim_scope = _one(
             db.execute(
-                """SELECT r.version_ref FROM claim_head h JOIN claim_revision r
+                """SELECT r.version_ref,r.scope FROM claim_head h JOIN claim_revision r
             ON (r.project_id,r.lead_id,r.rev)=(h.project_id,h.id,h.current_rev)
             WHERE (h.project_id,h.goal_id,h.id)=(%s,%s,%s) AND h.visibility<>'hidden'""",
                 (project, goal, payload.claim_ref),
             )
         )
+        if payload.scope != claim_scope:
+            raise Rejected("claim_scope_mismatch")
+        if payload.claim_version_ref is not None and payload.claim_version_ref != ver:
+            raise Rejected("claim_version_mismatch")
+        claim_version = ver
         entities.append(ver)
     if isinstance(payload, ResearchManifest):
         if not {payload.code.artifact_ref, *payload.data_versions} <= set(draft.source_refs):
@@ -204,4 +210,4 @@ def validate_draft(
             )
             entities.append(judgment)
     ids.extend(_entity_sources(db, project, entities))
-    return checked_sources(db, ctx, ids)
+    return checked_sources(db, ctx, ids), claim_version

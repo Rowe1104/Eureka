@@ -7,7 +7,7 @@ down_revision = "m018_executor_controls"
 branch_labels = None
 depends_on = None
 
-TABLES = ("research_version", "research_append", "research_command")
+TABLES = ("research_version", "research_append", "research_command", "research_support")
 
 
 def upgrade() -> None:
@@ -33,11 +33,37 @@ def upgrade() -> None:
         );
         CREATE UNIQUE INDEX research_one_withdrawal ON research_append(project_id,version_ref)
             WHERE operation='withdraw';
+        CREATE TABLE research_support (
+            project_id uuid NOT NULL, judgment_ref uuid NOT NULL, manifest_ref uuid NOT NULL,
+            PRIMARY KEY(project_id,judgment_ref),
+            FOREIGN KEY(project_id,judgment_ref) REFERENCES evidence_judgment(project_id,id),
+            FOREIGN KEY(project_id,manifest_ref) REFERENCES research_version
+        );
         CREATE TABLE research_command (
             project_id uuid NOT NULL REFERENCES project, actor_id uuid NOT NULL REFERENCES actor,
             command_id uuid NOT NULL, request_sha256 text NOT NULL, result_ref uuid NOT NULL,
             PRIMARY KEY(project_id,actor_id,command_id)
         );
+    """)
+    op.execute("""
+        ALTER VIEW publication_blocked RENAME TO publication_legacy_blocked;
+        CREATE VIEW publication_blocked WITH (security_invoker=true) AS
+        WITH RECURSIVE dependencies(project_id,consumer,source) AS (
+            SELECT v.project_id,v.version_ref,(l->>'version_ref')::uuid FROM research_version v
+              CROSS JOIN LATERAL jsonb_array_elements(v.links) l
+            UNION ALL SELECT project_id,judgment_ref,manifest_ref FROM research_support
+            UNION ALL SELECT project_id,from_version_id,to_version_id FROM provenance_edge
+              WHERE kind NOT IN ('supersedes','reopens')
+            UNION ALL SELECT j.project_id,c.version_ref,j.id FROM evidence_judgment j JOIN claim_revision c
+              ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+        ), impacted(project_id,id) AS (
+            SELECT project_id,version_ref FROM research_append WHERE operation='withdraw'
+            UNION SELECT d.project_id,d.consumer FROM impacted i JOIN dependencies d
+              ON (d.project_id,d.source)=(i.project_id,i.id)
+        ) SELECT * FROM publication_legacy_blocked UNION SELECT * FROM impacted;
+        DO $$ BEGIN EXECUTE 'GRANT SELECT ON publication_blocked TO ' ||
+            quote_ident('eureka_kernel_'||(SELECT oid FROM pg_database WHERE datname=current_database()));
+        END $$;
     """)
     for table in TABLES:
         op.execute(f"""
@@ -53,11 +79,13 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute("""
-        LOCK TABLE research_version, research_append, research_command IN ACCESS EXCLUSIVE MODE;
+        LOCK TABLE research_version, research_append, research_command, research_support IN ACCESS EXCLUSIVE MODE;
         DO $$ BEGIN
           IF EXISTS(SELECT FROM research_version) OR EXISTS(SELECT FROM research_command) THEN
             RAISE EXCEPTION 'research foundation history exists; retain data and restore compatible application';
           END IF;
         END $$;
-        DROP TABLE research_command, research_append, research_version;
+        DROP VIEW publication_blocked;
+        ALTER VIEW publication_legacy_blocked RENAME TO publication_blocked;
+        DROP TABLE research_support, research_command, research_append, research_version;
     """)

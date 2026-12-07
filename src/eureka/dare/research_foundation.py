@@ -188,6 +188,7 @@ REQUIRED_EVIDENCE: dict[str, frozenset[str]] = {
 class EvidenceProfile(Contract):
     kind: Literal["evidence_profile"] = "evidence_profile"
     claim_ref: UUID
+    claim_version_ref: UUID | None = None  # Resolved by DARE when recording the profile.
     claim_class: ClaimClass
     scope: Text
     required: Texts
@@ -271,13 +272,7 @@ class ResearchDraft(Contract):
 
 class ManifestReceipt(Contract):
     actual_versions: Texts
-    cost_units: int | Literal["unknown"] = Field(union_mode="left_to_right")
+    cost_units: Annotated[int, Field(strict=True, ge=0)] | Literal["unknown"]
     result: Text
     fault: Text | None
     source_refs: tuple[UUID, ...] = Field(min_length=1, max_length=100)
-
-    @model_validator(mode="after")
-    def nonnegative_cost(self) -> Self:
-        if isinstance(self.cost_units, int) and self.cost_units < 0:
-            raise ValueError("cost must be nonnegative or unknown")
-        return self

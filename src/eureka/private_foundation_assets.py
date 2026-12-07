@@ -22,13 +22,14 @@ ARCHIVE = {"language": "python", "path": "counter.py", "source": CODE}
 CODE_BYTES = json.dumps(ARCHIVE, sort_keys=True, separators=(",", ":")).encode()
 CODE_SHA256 = hashlib.sha256(CODE_BYTES).hexdigest()
 CODE_NAME = "wp01/code/sha256/" + CODE_SHA256
+BUILD_FILE = Path("/run/eureka-preview/build.json")
 
 
 def install_preview_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
     """Called by the trusted installer after install_project, before its outer transaction commits."""
     if environ.get("EUREKA_PRIVATE_PREVIEW") != "1":
         raise Rejected("synthetic_preview_required")
-    build = PreviewBuild.model_validate_json(Path("/run/eureka-preview/build.json").read_bytes())
+    build = PreviewBuild.model_validate_json(BUILD_FILE.read_bytes())
     if (
         build.work_package != "WP-01"
         or build.freshness != "current"
@@ -59,7 +60,7 @@ def install_preview_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
     ).fetchone():
         raise Rejected("fresh_authorized_preview_required")
     # The versioned conditional put verifies bytes on retry, including after an aborted install.
-    fields = {key: [value] for key, value in ARCHIVE.items()}
+    fields: dict[str, object] = {key: [value] for key, value in ARCHIVE.items()}
     validate_fields(CODE_BYTES, fields)
     version = source_version(config, CODE_NAME, CODE_BYTES)
     ref = config.ref(CODE_NAME)

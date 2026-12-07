@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.materials import MaterialObject
+from eureka.dare.foundation_evidence import check_frozen_criteria
 from eureka.dare.foundation_refs import ancestors, checked_sources, validate_draft
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import (
@@ -22,6 +23,8 @@ from eureka.dare.postgres import (
 )
 from eureka.dare.research_foundation import (
     CodeSnapshot,
+    EvidenceProfile,
+    ExperimentPlan,
     ManifestReceipt,
     ResearchDraft,
     ResearchManifest,
@@ -98,16 +101,19 @@ class PostgresResearchFoundation(PostgresAuthority):
                 return prior
             validate_draft(db, ctx, draft)
             refs = {manifest.code.artifact_ref, *manifest.data_versions}
-            objects = [
-                MaterialObject(*row)
-                for row in db.execute(
-                    """SELECT id,object_version,sha256,byte_length,media_type,schema_id FROM artifact_version
-                WHERE project_id=%s AND id=ANY(%s)""",
-                    (ctx.project, list(refs)),
-                )
-            ]
-            code = next(obj for obj in objects if obj.id == manifest.code.artifact_ref)
-            if (code.version, code.sha256) != (manifest.code.object_version, manifest.code.sha256):
+            rows = db.execute(
+                """SELECT a.id,coalesce(r.physical_version,a.object_version),a.sha256,a.byte_length,
+                    a.media_type,a.schema_id,a.object_version,s.kind FROM artifact_version a
+                JOIN material_schema s ON (s.project_id,s.id)=(a.project_id,a.schema_id)
+                LEFT JOIN restored_object r ON (r.project_id,r.id)=(a.project_id,a.id)
+                WHERE a.project_id=%s AND a.id=ANY(%s)""",
+                (ctx.project, list(refs)),
+            ).fetchall()
+            objects = [MaterialObject(*row[:6]) for row in rows]
+            code = next(row for row in rows if row[0] == manifest.code.artifact_ref)
+            if code[7] != "task_artifact":
+                raise Rejected("code_artifact_required")
+            if (code[6], code[2]) != (manifest.code.object_version, manifest.code.sha256):
                 raise Rejected("snapshot_digest_mismatch")
         for obj in objects:
             self.store.verify_version(ctx.project, obj)
@@ -124,7 +130,7 @@ class PostgresResearchFoundation(PostgresAuthority):
                 if withdrawn:
                     raise Rejected("withdrawn_reference")
                 return prior
-            sources = validate_draft(db, ctx, draft)
+            sources, claim_version = validate_draft(db, ctx, draft)
             previous = db.execute(
                 """SELECT goal_ref,revision,version_ref FROM research_version
                 WHERE (project_id,kind,record_id)=(%s,%s,%s) ORDER BY revision DESC LIMIT 1""",
@@ -145,6 +151,8 @@ class PostgresResearchFoundation(PostgresAuthority):
             version = uuid4()
             revision = ctx.expected_version + 1
             record = draft.model_dump(mode="json")
+            if claim_version is not None:
+                record["payload"]["claim_version_ref"] = str(claim_version)
             digest = _digest([ctx.project, record, sources, revision, ctx.actor])
             db.execute(
                 """INSERT INTO research_version(project_id,goal_ref,kind,record_id,revision,
@@ -174,9 +182,9 @@ class PostgresResearchFoundation(PostgresAuthority):
         profiles = [link.version_ref for link in draft.links if link.role == "evidence_profile"]
         if len(plan_refs) != 1 or len(profiles) != 1:
             raise Rejected("invalid_manifest")
-        _one(
+        (profile_payload,) = _one(
             db.execute(
-                """SELECT 1 FROM research_version WHERE project_id=%s AND version_ref=%s
+                """SELECT payload FROM research_version WHERE project_id=%s AND version_ref=%s
             AND links @> %s""",
                 (
                     ctx.project,
@@ -185,6 +193,25 @@ class PostgresResearchFoundation(PostgresAuthority):
                 ),
             )
         )
+        (plan_payload,) = _one(
+            db.execute(
+                "SELECT payload FROM research_version WHERE project_id=%s AND version_ref=%s",
+                (ctx.project, plan_refs[0]),
+            )
+        )
+        experiment = ExperimentPlan.model_validate(plan_payload)
+        if (manifest.snapshot_ref is not None) != (experiment.mode == "confirmation"):
+            raise Rejected("confirmation_snapshot_required")
+        if manifest.snapshot_ref is not None:
+            (archive,) = _one(
+                db.execute(
+                    "SELECT archive FROM frozen_snapshot WHERE project_id=%s AND id=%s",
+                    (ctx.project, manifest.snapshot_ref),
+                )
+            )
+            check_frozen_criteria(
+                archive, EvidenceProfile.model_validate(profile_payload), experiment, manifest
+            )
         if (
             manifest.snapshot_ref
             and db.execute(

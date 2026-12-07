@@ -1,8 +1,10 @@
 """WP-01 synthetic research on isolated PostgreSQL and versioned S3."""
 
 import hashlib
+import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import psycopg
@@ -10,8 +12,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from mypy_boto3_s3 import S3Client
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from sqlalchemy.exc import ProgrammingError
 
+from eureka import private_foundation_assets as assets
+from eureka import private_study_setup
 from eureka.dare.arp_access import Fields
 from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.domain.claims import (
@@ -44,9 +50,13 @@ from eureka.dare.research_foundation import (
     ResearchUnit,
 )
 from eureka.material_buckets import MATERIALS, QUARANTINE
+from eureka.private_bootstrap import install_project, source_version
+from eureka.private_config import PrivateConfig
+from eureka.private_study_setup import StudyInput
 from eureka.research_reads import ResearchReads
 
 from .authority_support import create, next_command
+from .foundation_support import exercise_formal_support
 from .test_claims import _seed_snapshot
 from .test_research import setup_case
 from .test_research_reads import credential
@@ -61,21 +71,35 @@ def test_research_chain_and_protective_rollback(
     admin, proxy = objects
     code_bytes = b'{"source":"def synthetic_counter(inputs): return len(inputs)"}'
     sha = hashlib.sha256(code_bytes).hexdigest()
+    code_id = uuid4()
+    observation = b'{"count":2}'
     versions: dict[UUID, str] = {}
 
     def put(project: UUID, ref: UUID) -> tuple[str, str, int]:
         version = admin.put_object(
             Bucket=MATERIALS,
             Key=f"{project}/{ref}",
-            Body=code_bytes,
+            Body=code_bytes if ref == code_id else observation,
             ContentType="application/json",
         )["VersionId"]
         versions[ref] = version
-        return version, sha, len(code_bytes)
+        data = code_bytes if ref == code_id else observation
+        return version, hashlib.sha256(data).hexdigest(), len(data)
 
     case = setup_case(database, public_object=put)
     ctx, goal = case.ctx, case.goal.id
     event = PostgresResearch(database).create_goal(next_command(ctx, 0), case.goal)
+    version, digest, size = put(ctx.project, code_id)
+    schema = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute(
+            "INSERT INTO material_schema VALUES (%s,%s,'task_artifact','{}')", (ctx.project, schema)
+        )
+        db.execute(
+            """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,media_type,
+            visibility,schema_id) VALUES (%s,%s,%s,%s,%s,'application/json','public',%s)""",
+            (ctx.project, code_id, version, digest, size, schema),
+        )
     kernel = PostgresResearchFoundation(database, MaterialStore(proxy, QUARANTINE, MATERIALS))
     token = uuid4().hex
     reads = ResearchReads(
@@ -96,7 +120,9 @@ def test_research_chain_and_protective_rollback(
         return ResearchDraft(
             goal_ref=goal,
             record_id=record_id or uuid4(),
-            source_refs=(case.source,),
+            source_refs=(case.source, code_id)
+            if isinstance(payload, ResearchManifest)
+            else (case.source,),
             links=links,
             payload=payload,
         )
@@ -250,11 +276,14 @@ def test_research_chain_and_protective_rollback(
         plan,
     )
     code = CodeSnapshot(
-        artifact_ref=case.source,
+        artifact_ref=code_id,
         sha256=sha,
-        object_version=versions[case.source],
+        object_version=versions[code_id],
         form="full_source",
     )
+    assert kernel.code_snapshot(ctx, code_id) == code
+    with pytest.raises(Rejected):
+        kernel.code_snapshot(ctx, case.source)
     manifest = ResearchManifest(
         code=code,
         environment="local",
@@ -378,11 +407,12 @@ def test_research_chain_and_protective_rollback(
     assert view() == before
     assert (
         admin.get_object(
-            Bucket=MATERIALS, Key=f"{ctx.project}/{case.source}", VersionId=versions[case.source]
+            Bucket=MATERIALS, Key=f"{ctx.project}/{code_id}", VersionId=versions[code_id]
         )["Body"].read()
         == code_bytes
     )
 
+    exercise_formal_support(database, case, kernel, claim, hypothesis, code)
     for i in range(11):
         add(ResearchUnit(question=f"Question {i}", phenomenon="synthetic"), program)
     first = view()
@@ -400,3 +430,120 @@ def test_research_chain_and_protective_rollback(
         reads.research_foundation(token, first["next_cursor"], goal)
     with pytest.raises(Rejected):
         kernel.record_research_version(cmd, update)
+
+
+def test_one_time_private_preview_code(
+    postgres: str,
+    objects: tuple[S3Client, S3Client],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # This is a real Preview-named, freshly migrated isolated DB. Never reuse the caller's project.
+    name = "preview_" + uuid4().hex[:12]
+    dsn = make_conninfo(postgres, dbname=name)
+    with psycopg.connect(postgres, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        (oid,) = admin.execute("SELECT oid FROM pg_database WHERE datname=%s", (name,)).fetchall()[
+            0
+        ]
+        try:
+            monkeypatch.setenv("POSTGRES_DB", name)
+            command.upgrade(Config("alembic.ini"), "head")
+            monkeypatch.setattr(private_study_setup, "STUDY_STATE", tmp_path)
+            now = datetime.now(UTC)
+            with psycopg.connect(dsn) as db:
+                (lineage,) = db.execute("SELECT lineage FROM recovery_control").fetchall()[0]
+                config = PrivateConfig.model_validate(
+                    dict(
+                        version=1,
+                        lineage=lineage,
+                        created=now,
+                        expires=now + timedelta(hours=1),
+                        **{
+                            k: uuid4().hex
+                            for k in (
+                                "api_password",
+                                "vault_password",
+                                "vault_key",
+                                "arp_key",
+                                "evidence_key",
+                                "owner_token",
+                                "staff_token",
+                                "browser_code",
+                            )
+                        },
+                    )
+                )
+                study = StudyInput(
+                    previous=1,
+                    current=2,
+                    previous_score=1,
+                    current_score=2,
+                    previous_config="fixed",
+                    current_config="fixed",
+                )
+                install_project(db, config, source_version(config), study, 2, False, False)
+                build_file = tmp_path / "build.json"
+                facts = dict(
+                    pr=73,
+                    work_package="WP-01",
+                    data_type="synthetic",
+                    source_head_sha="a" * 40,
+                    base_sha="b" * 40,
+                    tested_candidate_sha="c" * 40,
+                    runtime_image="sha256:" + "a" * 64,
+                    web_image="sha256:" + "b" * 64,
+                    freshness="current",
+                    updated_at=now.isoformat(),
+                )
+                build_file.write_text(json.dumps(facts), encoding="utf-8")
+                monkeypatch.setattr(assets, "BUILD_FILE", build_file)
+                monkeypatch.delenv("EUREKA_PRIVATE_PREVIEW", raising=False)
+                with pytest.raises(Rejected, match="synthetic_preview_required"):
+                    assets.install_preview_code(db, config)
+                monkeypatch.setenv("EUREKA_PRIVATE_PREVIEW", "1")
+                with pytest.raises(Rejected, match="fresh_authorized_preview_required"):
+                    assets.install_preview_code(db, config.model_copy(update={"lineage": uuid4()}))
+                code = assets.install_preview_code(db, config)
+            with (
+                psycopg.connect(dsn) as db,
+                pytest.raises(Rejected, match="fresh_authorized_preview_required"),
+            ):
+                assets.install_preview_code(db, config)
+            ctx = config.context("manager")
+            kernel = PostgresResearchFoundation(
+                dsn, MaterialStore(objects[1], QUARANTINE, MATERIALS)
+            )
+            assert kernel.code_snapshot(ctx, config.ref(assets.CODE_NAME)) == code
+            assert code.artifact_ref not in (config.ref("source"), config.ref("study/source"))
+            stored = objects[1].get_object(
+                Bucket=MATERIALS,
+                Key=f"{ctx.project}/{code.artifact_ref}",
+                VersionId=code.object_version,
+            )
+            with stored["Body"] as body:
+                assert body.read() == assets.CODE_BYTES
+            claim_draft = ClaimDraft(
+                config.ref("goal"),
+                uuid4(),
+                "length",
+                "count invariant",
+                "synthetic",
+                "first element",
+                "reverse",
+                "synthetic",
+                (code.artifact_ref,),
+            )
+            claims = PostgresClaims(dsn)
+            with pytest.raises(Rejected, match="forbidden"):
+                claims.register_claim(config.context("staff", "wp01 claim"), claim_draft)
+            claim, _ = claims.register_claim(config.context("manager", "wp01 claim"), claim_draft)
+            history = claims.claim_history(ctx, claim)
+            assert history.goal_id == config.ref("goal") and history.revisions[0].version_ref
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+            from eureka.dare.postgres_events import worker_role
+            from eureka.recovery import scanner_role
+
+            for role in (worker_role(name), scanner_role(name), "eureka_kernel_" + str(oid)):
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
