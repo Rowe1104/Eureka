@@ -23,7 +23,9 @@ cleanup() {
   "${stack[@]}" --profile verify down --volumes --remove-orphans
   local down_status=$?
   printf '{"test_exit":%s,"evidence_exit":%s,"cleanup_exit":%s}\n' "$status" "$evidence_status" "$down_status" > "$out/cleanup.json"
-  (( status == 0 && down_status == 0 && evidence_status == 0 ))
+  if (( status != 0 )); then exit "$status"; fi
+  if (( evidence_status != 0 )); then exit "$evidence_status"; fi
+  exit "$down_status"
 }
 trap cleanup EXIT
 "${stack[@]}" build verify

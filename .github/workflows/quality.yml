@@ -150,10 +150,7 @@ jobs:
           STAGE: ${{ matrix.stage }}
         run: |
           if [[ "$STAGE" == l4-long-running-validation ]]; then
-            mkdir -p "$EUREKA_CI_DIAGNOSTICS"
-            bash tools/check_study_compose.sh > "$RUNNER_TEMP/study.log"
-            sha256sum docs/research-protocols/*.json > "$EUREKA_CI_DIAGNOSTICS/protocols.txt"
-            grep -E '^M2 (study scenario=|scenario=)' "$RUNNER_TEMP/study.log" > "$EUREKA_CI_DIAGNOSTICS/scenarios.txt"
+            bash tools/ci_bounded_study.sh
           else
             bash tools/ci_component.sh "$STAGE"
           fi
@@ -216,6 +213,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           printf '%s\n' "$NEEDS" > "$RUNNER_TEMP/needs.json"
+          mkdir -p verification/na
           python3 tools/quality_gate.py evaluate --actions-needs "$RUNNER_TEMP/needs.json" --plan verification/plan.json --results verification/na receipts --output-json verdict.json --summary-markdown "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
