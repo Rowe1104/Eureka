@@ -21,6 +21,10 @@ from eureka.dare.domain.claims import (
     JudgmentDisposition,
     JudgmentSpec,
 )
+from eureka.dare.materials import MaterialStore
+from eureka.dare.postgres_claims import PostgresClaims
+from eureka.dare.postgres_research import PostgresResearch
+from eureka.dare.postgres_research_foundation import PostgresResearchFoundation
 from eureka.dare.research_foundation import (
     Arm,
     CodeSnapshot,
@@ -39,10 +43,6 @@ from eureka.dare.research_foundation import (
     ResearchManifest,
     ResearchUnit,
 )
-from eureka.dare.materials import MaterialStore
-from eureka.dare.postgres_claims import PostgresClaims
-from eureka.dare.postgres_research import PostgresResearch
-from eureka.dare.postgres_research_foundation import PostgresResearchFoundation
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.research_reads import ResearchReads
 

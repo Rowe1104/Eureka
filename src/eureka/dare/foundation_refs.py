@@ -6,6 +6,8 @@ from uuid import UUID
 from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.postgres import _one
+from eureka.dare.postgres_research import _sources
 from eureka.dare.research_foundation import (
     REQUIRED_LINKS,
     ContextManifest,
@@ -16,8 +18,6 @@ from eureka.dare.research_foundation import (
     ResearchManifest,
     ResearchUnit,
 )
-from eureka.dare.postgres import _one
-from eureka.dare.postgres_research import _sources
 
 
 def checked_sources(

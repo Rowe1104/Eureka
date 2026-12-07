@@ -7,11 +7,6 @@ from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.materials import MaterialObject
-from eureka.dare.research_foundation import (
-    ManifestReceipt,
-    ResearchDraft,
-    ResearchManifest,
-)
 from eureka.dare.foundation_refs import ancestors, checked_sources, validate_draft
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import (
@@ -24,6 +19,12 @@ from eureka.dare.postgres import (
     _replay,
     _request,
     _retry_contention,
+)
+from eureka.dare.research_foundation import (
+    CodeSnapshot,
+    ManifestReceipt,
+    ResearchDraft,
+    ResearchManifest,
 )
 
 
@@ -58,6 +59,23 @@ class PostgresResearchFoundation(PostgresAuthority):
     def __init__(self, conninfo: str, store: MaterialStore) -> None:
         super().__init__(conninfo)
         self.store = store
+
+    def code_snapshot(self, ctx: CommandContext, artifact_ref: UUID) -> CodeSnapshot:
+        """Resolve an authorized, immutable full-source artifact registered by the host."""
+        with self._authorized(ctx, Scope.RESEARCH_READ) as (db, _, grant):
+            checked_sources(db, ctx, [artifact_ref])
+            version, digest = _one(
+                db.execute(
+                    """SELECT a.object_version,a.sha256 FROM artifact_version a
+                JOIN material_schema s ON (s.project_id,s.id)=(a.project_id,a.schema_id)
+                WHERE (a.project_id,a.id)=(%s,%s) AND s.kind='task_artifact'""",
+                    (ctx.project, artifact_ref),
+                )
+            )
+            _authorize(db, ctx, grant, Scope.RESEARCH_READ)
+            return CodeSnapshot(
+                artifact_ref=artifact_ref, object_version=version, sha256=digest, form="full_source"
+            )
 
     def record_research_version(self, ctx: CommandContext, draft: ResearchDraft) -> UUID:
         if isinstance(draft.payload, ResearchManifest):
