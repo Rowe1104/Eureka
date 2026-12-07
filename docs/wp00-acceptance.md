@@ -88,3 +88,20 @@ WSL Ubuntu-24.04 在本机执行 `python3 tools/private_preview.py sync --pr 63 
 同机的隔离 Development 合成实例也通过 Chrome 登录和 Operations 验收。其项目为 `c4648c8a-927c-5a4c-a355-2c448340c191`，投影 `task-events:2/2`、就绪数 1，后端 `preview=null`；退出、刷新及无效访问码拒绝均通过。
 
 截图 SHA-256 为 `22b16587439f69ed4924a50bcc7bc90bede7e03d411f0661f8d84f195d877f8c`。验收使用本机 Chromium 自动化、真实浏览器和私有正常后端。真实 Research、生产与真实模型调用均未运行。
+
+### 第二版、会话内更新与回退
+
+2026-12-07，#63 源 `660b96a71e9a8bf3d24e14427fc689b138ee3e89`、基线 `65a9df370e6b33f28433b1bfe450ab412808aeea`、候选 `941c059b6ea46e2fafa57511c4b13a02762ce15f`。第一次运行的 agent 组在拉取固定 uv 镜像时，runner 的 GHCR DNS 请求超时。保留首败后，以同 SHA 完整重跑，14 项检查通过，聚合回执 `passed=true`、`head_only=false`。以旧版 run 代替当前 Gate 的本机负例退出 1，活动实例指针未变。[首败日志](https://github.com/Rowe1104/Eureka/actions/runs/47759751206/job/146431512317) · [第二次 Gate](https://github.com/Rowe1104/Eureka/actions/runs/47759751206/attempts/2)
+
+在已启动的私有主机执行 `python3 tools/private_preview.py watch --pr 63`。Docker 默认地址池耗尽，首次创建第二个实例的 storage 网络失败，部署器清理失败实例并保留首版。随后在同一宿主上用 `EUREKA_PREVIEW_IPV4_POOL=10.217.0.0/16` 启动修复后的操作者。watch 核验同一候选的归档和 Gate 后自动部署，为第二版的五个既有网络分别分配 /27，实际候选字节、运行时镜像绑定及原服务隔离规则均保留。
+
+Windows Chrome 158.0.8127.108 登录第二版并打开 Operations。就绪数 1，投影 `task-events:2/2`，项目 `b39ef6bd-77e4-5105-ae1b-4188eb344089`；迁移头 `m018_executor_controls`，协议 ARP 1.0.0。运行镜像为 `sha256:d77ffcd650cfbf1ca5ba5608a437634bba674fd3d18867d031e6532c64238934`，Web 镜像为 `sha256:d345b14225a65ca8d741b1518f21360d3fd29e5786efc4c30d413541bea7b563`。浏览器命令为 `python3 tools/private_preview.py code --pr 63 | node tools/check_studio_browser.mjs http://127.0.0.1:3000/studio "$OUT" "$CANDIDATE" --watch-stale`，访问码经标准输入传递。
+
+#67 在 06:25:08 UTC 实际合并，main 前移至 `1afd3c6359214ed6e05e71a562f2e910367ddefa`。此时 GitHub PR 接口仍返回之前的 base 和候选，独立引用接口已返回新 main。操作者补上对实时分支引用的核对后执行 `python3 tools/private_preview.py status --pr 63`。原已登录标签页自动从 current 更新为 stale，其项目和候选 SHA 相同；浏览器随后注销、刷新并验证无效访问码被拒绝。此实测使用新版操作者以及第二版已验证的应用镜像。
+
+|同一已登录页面|截图 SHA-256|
+|---|---|
+|[主干前移前的 current](evidence/wp00/preview-941c059b-current.png)|`1ea36794568f262e8618566fefca412363f262093794783388503d14acdb0912`|
+|[主干前移后的 stale](evidence/wp00/preview-941c059b-stale.png)|`d83f135f162a119d21ea7b93406f3c989343870d569bef82545c338405b1ba19`|
+
+执行 `python3 tools/private_preview.py check-isolation --pr 63`。第二版自己的 PostgreSQL 及对象存储均通过，首版身份访问第二版的数据库、S3 及浏览器均被拒绝，两个实例网络和卷各自独立。执行 `python3 tools/private_preview.py rollback --pr 63` 恢复首版的项目、候选和两份原镜像摘要；Chrome 实际重登录首版，确认原投影、就绪数和退出后拒绝访问。交换主、对照实例重复隔离演练，三个拒绝结果和两个隔离结果均通过。演练使用独立的临时合成环境，未读取真实 Research 数据或凭据。
