@@ -10,7 +10,7 @@
 
 ## 复跑
 
-从同时包含切片 A、B 且完整 Gate 成功的选定 PR 取 tested SHA，使用切片 B 对账手册中的 `sync`、`mechanism`、PG/S3 导出和浏览器命令。保持 Preview、Development 和 Research 的项目、凭据及可写卷隔离。记录 run/attempt、源 SHA、基线 SHA、实测 SHA、镜像和实际协议迁移。独立核对时用全新 slot、本地回环端口和私有证据目录。`tools/check_wp03_counter.py` 只消费本次正常宿主回执和真实持久化导出，按冻结的 60 个长度、5 臂和比较规则独立复算两批结果。 [WP-03 Studio 对账](https://github.com/Rowe1104/Eureka/blob/003c4dc167605306588a43cb361d24f600bd6cb1/docs/wp03-studio-acceptance.md)
+从同时包含切片 A、B 且完整 Gate 成功的选定 PR 取 tested SHA，使用切片 B 对账手册中的 `sync`、`mechanism`、PG/S3 导出和浏览器命令。保持 Preview、Development 和 Research 的项目、凭据及可写卷隔离。记录 run/attempt、源 SHA、基线 SHA、实测 SHA、镜像和实际协议迁移。独立核对时用全新 slot、本地回环端口和私有证据目录。`tools/check_wp03_counter.py` 只消费本次正常宿主回执和真实持久化导出，按冻结的 60 个长度、5 臂和比较规则独立复算两批结果。 [WP-03 Studio 对账](wp03-studio-acceptance.md)
 
 ```sh
 python3 tools/check_wp03_counter.py "$OUT/persistence.json" "$OUT/mechanism.json" > "$OUT/recomputed.json"
@@ -51,3 +51,9 @@ python -m pytest -q tests/unit/test_hypothesis_engine.py \
 带执行边界探针的 WP-03 回归 7/7，补充权限、恢复、预算与引擎用例 12/12。实库验证使用 D 盘独占 ext4 后端。启动首次因 Docker 默认地址池已满而失败，使用独立 Preview IPAM 分配后通过。浏览器临时目录和验收工件位于 D 盘。
 
 初次原始证据在执行者工作区 `.local/wp03c/6e66055-003c4dc/`。其中 `local-build.json`、`mechanism.json`、`persistence.json`、`replayed-persistence.json`、`authority.json`、`authority-replay.json`、`recomputed.json`、`dispatch-probe.log`、`supporting-negatives.log` 和 `browser/browser.json` 保存候选绑定、执行、精确持久化、重放、复算、负例和截图索引。两份持久化导出同为 SHA-256 `0c2a9272d3de9e0a1b4ef477c26bdf7f332fccb6b649f54c8a01b87eac03e1a9`，浏览器索引为 `6fab6f3247d91846cd86d23b50418e45df4e6305a62ecca61b7ff823cadbd3c3`。私有凭据留在自有 slot，本报告提交可复跑步骤及合成验收摘要。
+
+## 同步后的组合核对
+
+#82 合入 `73a710070743e8900542829b680bd21c8c2ec510` 后，独立获取 #81 的 `refs/pull/81/merge`。候选 `0bca0edb5a9bab9cdce9851b930c575fa678d8b9` 的两个父提交为该基线和 B `d0df3cd48920420485ba0dfb3af330bfd9802185`，树为 `fbecd38c13cc98624fbfd59fc57c072ab2f9c152`。相对此前独立复验树 `87d25da66774577add00c12cd86d08bd8bc3d9c8`，唯一变化为 `tests/unit/test_private_preview.py` 增加 68 行，保留 WP-01、WP-02、WP-03 的引导路由用例。独立使用同步后的测试源码执行该文件，30/30 PASS。运行时、迁移、浏览器和操作者代码对应该树的初次实测数据。正式候选仍按本 PR 的 Gate、部署、独立项目和回退证据登记。
+
+#81 合入后的主干 `4b616688cb700124e49ba9443eec326ec5fa4aff` 与其 GitHub CI 候选的树完全一致。#83 同步该主干后，相对主干仅包含本报告与三个验收工具。 [#81 Gate](https://github.com/Rowe1104/Eureka/actions/runs/47849183604) [主干 Contract validation](https://github.com/Rowe1104/Eureka/actions/runs/47850705639)
