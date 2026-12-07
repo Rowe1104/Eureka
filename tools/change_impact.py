@@ -159,7 +159,7 @@ def _matches_any(path: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
 
 
-def _is_pure_markdown_doc(path: str) -> bool:
+def is_pure_markdown_doc(path: str) -> bool:
     if path in {"README.md", "AGENTS.md"}:
         return True
     if not path.startswith("docs/") or not path.endswith(".md"):
@@ -221,7 +221,7 @@ def classify_changes(
         fail_closed_reason = "empty_diff"
     else:
         for path in normalized:
-            if _is_pure_markdown_doc(path):
+            if is_pure_markdown_doc(path):
                 matched_rules.add("pure-docs")
                 continue
 
