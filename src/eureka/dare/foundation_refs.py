@@ -1,0 +1,207 @@
+"""Resolve exact project-local dependencies before a research version can be used."""
+
+from collections.abc import Iterable
+from uuid import UUID
+
+from psycopg import Connection
+
+from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.domain.research_foundation import (
+    REQUIRED_LINKS,
+    ContextManifest,
+    EvidenceProfile,
+    Program,
+    ResearchDraft,
+    ResearchFinding,
+    ResearchManifest,
+    ResearchUnit,
+)
+from eureka.dare.postgres import _one
+from eureka.dare.postgres_research import _sources
+
+
+def checked_sources(
+    db: Connection, ctx: CommandContext, ids: Iterable[UUID]
+) -> list[dict[str, str]]:
+    return _sources(db, ctx, tuple(dict.fromkeys(ids)))
+
+
+def readable(db: Connection, ctx: CommandContext, ids: Iterable[UUID]) -> bool:
+    try:
+        checked_sources(db, ctx, ids)
+    except Rejected as err:
+        if str(err) != "material_scope":
+            raise
+        return False
+    return True
+
+
+def ancestors(db: Connection, project: UUID, ref: UUID) -> tuple[bool, list[UUID]]:
+    """Withdrawal of an exact dependency invalidates subsequent use of its descendants."""
+    return _one(
+        db.execute(
+            """
+        WITH RECURSIVE chain AS (
+            SELECT v.* FROM research_version v WHERE (project_id,version_ref)=(%s,%s)
+            UNION
+            SELECT parent.* FROM chain c CROSS JOIN LATERAL jsonb_array_elements(c.links) link
+            JOIN research_version parent ON parent.project_id=%s
+                AND parent.version_ref=(link->>'version_ref')::uuid
+        )
+        SELECT coalesce(bool_or(EXISTS(SELECT FROM research_append w
+            WHERE (w.project_id,w.version_ref)=(c.project_id,c.version_ref) AND w.operation='withdraw')
+            OR EXISTS (SELECT FROM knowledge_retraction k WHERE k.project_id=c.project_id AND
+                k.revision_id=(c.payload->>'knowledge_version_ref')::uuid)),false),
+            coalesce(array_agg(DISTINCT (s->>'id')::uuid) FILTER (WHERE s IS NOT NULL),'{}'::uuid[])
+        FROM chain c LEFT JOIN LATERAL jsonb_array_elements(c.source_refs) s ON true
+    """,
+            (project, ref, project),
+        )
+    )
+
+
+def _entity_sources(db: Connection, project: UUID, refs: list[UUID]) -> list[UUID]:
+    # Include the material ancestry of linked historical records in the authorization closure.
+    rows = db.execute(
+        """
+        WITH RECURSIVE origins(id) AS (
+            SELECT unnest(%s::uuid[]) UNION
+            SELECT e.to_version_id FROM origins o JOIN provenance_edge e
+                ON e.project_id=%s AND e.from_version_id=o.id
+        )
+        SELECT v.id,v.kind,v.visibility FROM origins o JOIN entity_version v
+            ON (v.project_id,v.id)=(%s,o.id)
+    """,
+        (refs, project, project),
+    ).fetchall()
+    if any(visibility == "hidden" for _, _, visibility in rows):
+        raise Rejected("material_scope")
+    return [ref for ref, kind, _ in rows if kind == "artifact"]
+
+
+def validate_draft(
+    db: Connection, ctx: CommandContext, draft: ResearchDraft
+) -> list[dict[str, str]]:
+    payload = draft.payload
+    project = ctx.project
+    goal = draft.goal_ref
+    (goal_event,) = _one(
+        db.execute(
+            "SELECT created_event FROM research_goal WHERE (project_id,id)=(%s,%s)", (project, goal)
+        )
+    )
+    goal_sources = db.execute(
+        "SELECT DISTINCT source_id FROM planned_window WHERE (project_id,goal_id)=(%s,%s)",
+        (project, goal),
+    ).fetchall()
+    if not any(readable(db, ctx, [source]) for (source,) in goal_sources):
+        raise Rejected("material_scope")
+    ids = list(draft.source_refs)
+    if len(set(ids)) != len(ids) or len({link.version_ref for link in draft.links}) != len(
+        draft.links
+    ):
+        raise Rejected("duplicate_reference")
+    roles = {link.role for link in draft.links}
+    if not REQUIRED_LINKS[payload.kind] <= roles or (isinstance(payload, Program) and draft.links):
+        raise Rejected("missing_dependency")
+    for link in draft.links:
+        _one(
+            db.execute(
+                "SELECT 1 FROM research_version WHERE (project_id,goal_ref,kind,version_ref)=(%s,%s,%s,%s)",
+                (project, goal, link.role, link.version_ref),
+            )
+        )
+        withdrawn, inherited = ancestors(db, project, link.version_ref)
+        if withdrawn:
+            raise Rejected("withdrawn_reference")
+        ids.extend(inherited)
+    entities: list[UUID] = []
+    if isinstance(payload, Program):
+        if draft.record_id != goal:
+            raise Rejected("invalid_program")
+        for account in payload.account_refs:
+            _one(
+                db.execute(
+                    "SELECT 1 FROM budget_account WHERE project_id=%s AND id=%s", (project, account)
+                )
+            )
+    if isinstance(payload, ResearchUnit):
+        for intent in payload.intent_refs:
+            (package,) = _one(
+                db.execute(
+                    "SELECT package FROM research_intent WHERE (project_id,goal_id,id)=(%s,%s,%s)",
+                    (project, goal, intent),
+                )
+            )
+            ids.extend(UUID(source["id"]) for source in package.get("source_versions", []))
+    if isinstance(payload, ContextManifest) and payload.event_ref != goal_event:
+        _one(
+            db.execute(
+                """SELECT 1 FROM domain_event e JOIN research_proposal p
+            ON (p.project_id,p.id)=(e.project_id,e.aggregate_id)
+            WHERE (e.project_id,p.goal_id,e.id)=(%s,%s,%s)""",
+                (project, goal, payload.event_ref),
+            )
+        )
+    if isinstance(payload, EvidenceProfile):
+        (ver,) = _one(
+            db.execute(
+                """SELECT r.version_ref FROM claim_head h JOIN claim_revision r
+            ON (r.project_id,r.lead_id,r.rev)=(h.project_id,h.id,h.current_rev)
+            WHERE (h.project_id,h.goal_id,h.id)=(%s,%s,%s) AND h.visibility<>'hidden'""",
+                (project, goal, payload.claim_ref),
+            )
+        )
+        entities.append(ver)
+    if isinstance(payload, ResearchManifest):
+        if not {payload.code.artifact_ref, *payload.data_versions} <= set(draft.source_refs):
+            raise Rejected("material_scope")
+        if payload.snapshot_ref is not None:
+            _one(
+                db.execute(
+                    """SELECT 1 FROM frozen_snapshot f JOIN research_intent i
+                ON (i.project_id,i.id)=(f.project_id,f.basis_id)
+                WHERE (f.project_id,i.goal_id,f.id)=(%s,%s,%s) AND NOT EXISTS (
+                   SELECT FROM confirmation_batch b WHERE (b.project_id,b.snapshot_id)=(f.project_id,f.id))""",
+                    (project, goal, payload.snapshot_ref),
+                )
+            )
+    if isinstance(payload, ResearchFinding):
+        for ref, query in (
+            (
+                payload.claim_version_ref,
+                """SELECT 1 FROM claim_revision r JOIN claim_head h
+                ON (h.project_id,h.id)=(r.project_id,r.lead_id) WHERE
+                (r.project_id,h.goal_id,r.version_ref)=(%s,%s,%s)""",
+            ),
+            (
+                payload.knowledge_version_ref,
+                """SELECT 1 FROM knowledge_revision r JOIN claim_head h
+                ON (h.project_id,h.id)=(r.project_id,r.claim_id) WHERE
+                (r.project_id,h.goal_id,r.revision_id)=(%s,%s,%s) AND NOT EXISTS (
+                SELECT FROM knowledge_retraction w WHERE (w.project_id,w.revision_id)=(r.project_id,r.revision_id))""",
+            ),
+            (
+                payload.analysis_ref,
+                """SELECT 1 FROM entity_version a JOIN frozen_snapshot f
+                ON f.project_id=a.project_id AND f.id=(a.metadata->>'snapshot_id')::uuid JOIN research_intent i
+                ON (i.project_id,i.id)=(f.project_id,f.basis_id) WHERE a.kind='analysis'
+                AND (a.project_id,i.goal_id,a.id)=(%s,%s,%s)""",
+            ),
+        ):
+            if ref is not None:
+                _one(db.execute(query, (project, goal, ref)))
+                entities.append(ref)
+        if payload.publication_ref is not None:
+            (judgment,) = _one(
+                db.execute(
+                    """SELECT j.id FROM publication_release r JOIN evidence_judgment j
+                ON (j.project_id,j.id)=(r.project_id,r.judgment_id) JOIN claim_head h
+                ON (h.project_id,h.id)=(j.project_id,j.claim_id) WHERE
+                (r.project_id,h.goal_id,r.id)=(%s,%s,%s)""",
+                    (project, goal, payload.publication_ref),
+                )
+            )
+            entities.append(judgment)
+    ids.extend(_entity_sources(db, project, entities))
+    return checked_sources(db, ctx, ids)

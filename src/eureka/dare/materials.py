@@ -115,6 +115,17 @@ class MaterialStore:
         _, version = self._read(self._materials, key, sha256, length, MEDIA_TYPE, None)
         return version
 
+    def verify_version(self, project: UUID, obj: MaterialObject) -> None:
+        """Verify exact stored bytes and metadata, including binary research snapshots."""
+        self._read(
+            self._materials,
+            f"{project}/{obj.id}",
+            obj.sha256,
+            obj.length,
+            obj.media_type,
+            obj.version,
+        )
+
     def read(self, project: UUID, obj: MaterialObject) -> str:
         data, _ = self._read(
             self._materials,

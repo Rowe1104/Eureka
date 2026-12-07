@@ -39,6 +39,7 @@ from eureka.dare.domain.claims import (
     validate_ancestry_acyclic,
 )
 from eureka.dare.domain.workflow import TaskState, WorkflowState, task_transition
+from eureka.dare.foundation_evidence import check_foundation_support
 from eureka.dare.postgres import (
     Grant,
     PostgresAuthority,
@@ -1784,6 +1785,7 @@ class PostgresClaims(PostgresAuthority):
             ):
                 raise Rejected("invalid_snapshot")
             spec.validate(analysis_meta)
+            check_foundation_support(db, ctx, spec)
 
             src_map = _verify_versions(
                 db,

@@ -37,6 +37,7 @@ class Screen(BaseModel):
         "goals",
         "decisions",
         "decision_rounds",
+        "research_foundation",
         "methods",
         "knowledge",
         "timeline",
@@ -162,6 +163,8 @@ def create_workspace(
             if screen.ref and screen.cursor:
                 raise Rejected("bad_request")
             return reads.decision_rounds(token, screen.cursor, screen.ref)
+        if view == "research_foundation":
+            return reads.research_foundation(token, screen.cursor, screen.ref)
         if view == "methods":
             if (screen.ref is None) != (screen.kind is None) or (screen.ref and screen.cursor):
                 raise Rejected("bad_request")
