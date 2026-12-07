@@ -73,6 +73,57 @@ function receipt(value: unknown) {
   };
 }
 
+function digest(value: unknown) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value)
+    ? value
+    : undefined;
+}
+
+function turnReceipt(value: unknown) {
+  const turn = object(value);
+  const usage = object(turn.usage);
+  return {
+    state: choice(turn.state, [
+      "not_submitted",
+      "reserved",
+      "submitted",
+      "answered",
+      "send_unknown",
+      "timed_out",
+      "stopped",
+    ]),
+    slots_consumed: count(turn.slots_consumed, 1),
+    confirmed_submissions: count(turn.confirmed_submissions, 1),
+    stop_outcome: choice(turn.stop_outcome, [
+      "not_needed",
+      "confirmed",
+      "unknown",
+    ]),
+    reserved_at: string(turn.reserved_at),
+    ended_at: string(turn.ended_at),
+    source: {
+      request_ref: string(turn.request_ref),
+      account_ref: string(turn.account_ref),
+      coverage_ref: string(turn.coverage_ref),
+      actual_model: string(turn.actual_model),
+      orca_session_ref: string(turn.orca_session_ref),
+      orca_terminal_ref: string(turn.orca_terminal_ref),
+      thread_ref: string(turn.thread_ref),
+      turn_ref: string(turn.turn_ref),
+      request_sha256: digest(turn.request_sha256),
+      response_sha256: digest(turn.response_sha256),
+    },
+    usage: {
+      input_tokens: count(usage.input_tokens),
+      cached_input_tokens: count(usage.cached_input_tokens),
+      output_tokens: count(usage.output_tokens),
+      reasoning_output_tokens: count(usage.reasoning_output_tokens),
+      backend_requests: count(usage.backend_requests),
+      incremental_cost: count(usage.incremental_cost, 0),
+    },
+  };
+}
+
 export function hasBoundedStudy(record: Version) {
   return Object.hasOwn(record.payload, "bounded_study");
 }
@@ -80,40 +131,60 @@ export function hasBoundedStudy(record: Version) {
 // Keep legacy records usable and project only the fields from the supported contract.
 export function boundedStudyFor(record: Version) {
   const study = object(record.payload.bounded_study);
-  if (
-    record.kind !== "context_manifest" ||
-    study.schema_version !== "bounded-study@1"
-  )
-    return;
+  const schema_version = choice(study.schema_version, [
+    "bounded-study@1",
+    "bounded-study@2",
+  ]);
+  if (record.kind !== "context_manifest" || !schema_version) return;
+  const singleTurn = schema_version === "bounded-study@2";
   const permission = object(study.permission);
   const detail = object(study.detail);
+  const window = {
+    time_limit_seconds:
+      permission.time_limit_seconds === 1800 ? 1800 : undefined,
+    deadline: string(permission.deadline),
+  };
   const event = choice(detail.event, [
     "observed",
     "proposed",
     "judged",
     "waiting",
+    ...(singleTurn ? ["orca_turn" as const] : []),
   ]);
   const judgment = object(detail.judgment);
   return {
-    schema_version: study.schema_version,
+    schema_version,
     subject: choice(study.subject, ["integer-insertion-sort@1"]),
     run_ref: string(study.run_ref),
     previous_version_ref: string(study.previous_version_ref),
-    round_number: count(study.round_number, 8),
-    permission: {
-      authority: choice(permission.authority, ["C1-129"]),
-      status: choice(permission.status, [
-        "blocked",
-        "engineering_only",
-        "covered",
-      ]),
-      grant_ref: string(permission.grant_ref),
-      calls_used: count(permission.calls_used, 8),
-      call_limit: permission.call_limit === 8 ? 8 : undefined,
-      time_limit_seconds:
-        permission.time_limit_seconds === 1800 ? 1800 : undefined,
-      deadline: string(permission.deadline),
-    },
+    round_number: count(study.round_number, singleTurn ? 1 : 8),
+    orca: singleTurn
+      ? {
+          permission: {
+            authority: choice(permission.authority, ["C1-130-e1529"]),
+            parent_authority: choice(permission.parent_authority, ["C1-129"]),
+            channel: choice(permission.channel, ["orca_codex"]),
+            scope: choice(permission.scope, ["global_trial"]),
+            submission_limit: count(permission.submission_limit, 1, 1),
+            ...window,
+          },
+          turn: turnReceipt(study.turn),
+        }
+      : undefined,
+    permission: singleTurn
+      ? undefined
+      : {
+          authority: choice(permission.authority, ["C1-129"]),
+          status: choice(permission.status, [
+            "blocked",
+            "engineering_only",
+            "covered",
+          ]),
+          grant_ref: string(permission.grant_ref),
+          calls_used: count(permission.calls_used, 8),
+          call_limit: permission.call_limit === 8 ? 8 : undefined,
+          ...window,
+        },
     event,
     observations:
       event === "observed" && Array.isArray(detail.observations)

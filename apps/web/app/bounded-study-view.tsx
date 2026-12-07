@@ -11,16 +11,76 @@ export function useStudyEventLabel() {
     proposed: t("Question and predictions generated", "已生成问题与预测"),
     judged: t("Predictions tested", "已检验预测"),
     waiting: t("Durable wait", "持久等待"),
+    orca_turn: t("Orca Codex submission", "Orca Codex 提交"),
   };
   return (event: Study["event"]) =>
     event ? labels[event] : t("Study details unavailable", "研究详情暂缺");
 }
 
+function OrcaTurn({ orca }: { orca: NonNullable<Study["orca"]> }) {
+  const { t } = useEssence();
+  const { permission, turn } = orca;
+  const unknown = t("Unknown", "未知");
+  const states = {
+    not_submitted: t("Not submitted", "未提交"),
+    reserved: t("Submission slot reserved", "已预留提交名额"),
+    submitted: t("Submission confirmed", "提交已确认"),
+    answered: t("Answer recorded", "已记录回答"),
+    send_unknown: t("Submission outcome unknown", "提交结果不明"),
+    timed_out: t("Timed out", "已超时"),
+    stopped: t("Stopped", "已停止"),
+  };
+  const stopOutcomes = {
+    not_needed: t("Not needed", "无需停止"),
+    confirmed: t("Stop confirmed", "停止已确认"),
+    unknown,
+  };
+  return (
+    <>
+      <Fields
+        caption={t("Single Orca Codex submission", "Orca Codex 单轮提交")}
+        row={{
+          authority: permission.authority,
+          parent_authority: permission.parent_authority,
+          scope: permission.scope && t("Shared trial", "全局试跑"),
+          channel: permission.channel && "Orca Codex",
+          submission_state: turn.state ? states[turn.state] : unknown,
+          slots_consumed: turn.slots_consumed ?? unknown,
+          confirmed_submissions: turn.confirmed_submissions ?? unknown,
+          submission_limit: permission.submission_limit ?? unknown,
+          submission_window: permission.time_limit_seconds
+            ? t("30 minutes", "30 分钟")
+            : unknown,
+          deadline: permission.deadline ?? unknown,
+          reserved_at: turn.reserved_at,
+          ended_at: turn.ended_at,
+          stop_outcome: turn.stop_outcome && stopOutcomes[turn.stop_outcome],
+        }}
+      />
+      <Fields
+        caption={t("Whole-turn usage", "整轮用量")}
+        row={{
+          input_tokens: turn.usage.input_tokens ?? unknown,
+          cached_input_tokens: turn.usage.cached_input_tokens ?? unknown,
+          output_tokens: turn.usage.output_tokens ?? unknown,
+          reasoning_output_tokens:
+            turn.usage.reasoning_output_tokens ?? unknown,
+          backend_requests: turn.usage.backend_requests ?? unknown,
+          incremental_cost: turn.usage.incremental_cost ?? unknown,
+        }}
+      />
+      <Fields
+        caption={t("Turn receipt provenance", "单轮回执来源")}
+        row={turn.source}
+      />
+    </>
+  );
+}
+
 export function BoundedStudyView({ study }: { study: Study }) {
   const { t } = useEssence();
   const eventLabel = useStudyEventLabel();
-  const { permission, receipt } = study;
-  const { status, ...meter } = permission;
+  const { orca, permission, receipt } = study;
   const unknown = t("Unknown", "未知");
   const permissionLabels = {
     blocked: t("Blocked", "已阻断"),
@@ -108,18 +168,26 @@ export function BoundedStudyView({ study }: { study: Study }) {
       {study.waiting && (
         <Fields caption={t("Durable wait", "持久等待")} row={study.waiting} />
       )}
-      <Fields
-        caption={t(
-          "Authorization and shared meter at this event",
-          "本事件的授权与跨恢复累计用量",
-        )}
-        row={{
-          ...meter,
-          authorization_status: status ? permissionLabels[status] : unknown,
-          calls_used: permission.calls_used ?? unknown,
-          deadline: permission.deadline ?? unknown,
-        }}
-      />
+      {orca && <OrcaTurn orca={orca} />}
+      {permission && (
+        <Fields
+          caption={t(
+            "Authorization and shared meter at this event",
+            "本事件的授权与跨恢复累计用量",
+          )}
+          row={{
+            authority: permission.authority,
+            authorization_status: permission.status
+              ? permissionLabels[permission.status]
+              : unknown,
+            grant_ref: permission.grant_ref,
+            calls_used: permission.calls_used ?? unknown,
+            call_limit: permission.call_limit,
+            time_limit_seconds: permission.time_limit_seconds,
+            deadline: permission.deadline ?? unknown,
+          }}
+        />
+      )}
       {receipt && (
         <Fields
           caption={t("Model request receipt", "模型请求回执")}

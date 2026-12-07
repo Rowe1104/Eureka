@@ -541,3 +541,134 @@ test("preserves legacy and incomplete records without treating missing details a
   assert.equal(hasBoundedStudy(partial), true);
   assert.equal(boundedStudyFor(partial), undefined);
 });
+
+test("keeps Orca reservations, confirmed submissions and whole-turn usage distinct", async () => {
+  const permission = {
+    authority: "C1-130-e1529",
+    parent_authority: "C1-129",
+    channel: "orca_codex",
+    scope: "global_trial",
+    submission_limit: 1,
+    time_limit_seconds: 1800,
+    deadline: "2026-01-01T00:30:00Z",
+    calls_used: 7,
+    call_limit: 8,
+  };
+  const reserved = {
+    state: "reserved",
+    slots_consumed: 1,
+    confirmed_submissions: null,
+    request_ref: "request",
+    request_sha256: "a".repeat(64),
+    reserved_at: "2026-01-01T00:00:00Z",
+    account_ref: "example-account",
+    coverage_ref: "example-coverage",
+    usage: { backend_requests: null, incremental_cost: null },
+  };
+  const single = (ref, detail, turn, previous) => {
+    const record = bounded(ref, detail, previous, permission);
+    Object.assign(record.payload.bounded_study, {
+      schema_version: "bounded-study@2",
+      turn,
+    });
+    return record;
+  };
+  const original = single("reserved", { event: "orca_turn" }, reserved, null);
+  const waiting = single(
+    "unknown",
+    {
+      event: "waiting",
+      reason: "Submission outcome unknown",
+      restart_condition: "Reconcile the original turn",
+    },
+    { ...reserved, state: "send_unknown", stop_outcome: "unknown" },
+    "reserved",
+  );
+  const answered = single(
+    "answer",
+    { event: "orca_turn" },
+    {
+      ...reserved,
+      state: "answered",
+      confirmed_submissions: 1,
+      actual_model: "example-codex",
+      orca_session_ref: "example-session",
+      orca_terminal_ref: "example-terminal",
+      thread_ref: "example-thread",
+      turn_ref: "example-turn",
+      ended_at: "2026-01-01T00:01:00Z",
+      response_sha256: "b".repeat(64),
+      stop_outcome: "not_needed",
+      usage: {
+        input_tokens: 32,
+        cached_input_tokens: 0,
+        output_tokens: 8,
+        reasoning_output_tokens: 0,
+        backend_requests: null,
+        incremental_cost: 0,
+      },
+    },
+    "reserved",
+  );
+  const data = await readFoundation(
+    async (_view, input) =>
+      input.cursor ? page([original]) : page([waiting, answered], "older"),
+    "project",
+    "goal",
+    1,
+    "reserved",
+    signal(),
+  );
+  const unknown = boundedStudyFor(data.records.get("unknown"));
+  assert.equal(unknown.permission, undefined);
+  assert.deepEqual(unknown.orca.permission, {
+    authority: permission.authority,
+    parent_authority: permission.parent_authority,
+    channel: permission.channel,
+    scope: permission.scope,
+    submission_limit: 1,
+    time_limit_seconds: 1800,
+    deadline: permission.deadline,
+  });
+  assert.equal(unknown.orca.turn.state, "send_unknown");
+  assert.equal(unknown.orca.turn.slots_consumed, 1);
+  assert.equal(unknown.orca.turn.confirmed_submissions, undefined);
+  assert.equal(unknown.orca.turn.usage.incremental_cost, undefined);
+  assert.equal(unknown.orca.turn.usage.backend_requests, undefined);
+  assert.equal(unknown.orca.turn.stop_outcome, "unknown");
+  assert.equal(
+    unknown.waiting.restart_condition,
+    "Reconcile the original turn",
+  );
+  const answer = boundedStudyFor(data.records.get("answer"));
+  assert.equal(answer.orca.turn.confirmed_submissions, 1);
+  assert.equal(answer.orca.turn.source.orca_session_ref, "example-session");
+  assert.equal(answer.orca.turn.source.turn_ref, "example-turn");
+  assert.equal(answer.orca.turn.source.response_sha256, "b".repeat(64));
+  assert.deepEqual(answer.orca.turn.usage, {
+    input_tokens: 32,
+    cached_input_tokens: 0,
+    output_tokens: 8,
+    reasoning_output_tokens: 0,
+    backend_requests: undefined,
+    incremental_cost: 0,
+  });
+  const prior = boundedStudyFor(data.records.get(answer.previous_version_ref));
+  assert.equal(prior.event, "orca_turn");
+  assert.equal(prior.orca.turn.state, "reserved");
+  assert.equal(prior.orca.turn.confirmed_submissions, undefined);
+  const notSubmitted = boundedStudyFor(
+    single(
+      "preflight",
+      { event: "orca_turn" },
+      {
+        state: "not_submitted",
+        slots_consumed: 0,
+        confirmed_submissions: 0,
+      },
+      null,
+    ),
+  );
+  assert.equal(notSubmitted.orca.turn.slots_consumed, 0);
+  assert.equal(notSubmitted.orca.turn.confirmed_submissions, 0);
+});
