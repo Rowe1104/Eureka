@@ -1,11 +1,17 @@
 """Exercise the acceptance comparator; these responses are synthetic unit-test inputs."""
 
+import argparse
 import importlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from eureka.dare.domain.authority import Rejected
+from eureka.private_bootstrap import bootstrap
+from eureka.private_study_setup import StudyInput
 
 
 @pytest.mark.parametrize(
@@ -99,3 +105,75 @@ def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.Monkey
     else:
         with pytest.raises(ValueError):
             checker.reconcile(read, expected)
+
+
+@pytest.mark.parametrize("fault", ["none", "other_package", "stale", "candidate_changed"])
+def test_only_the_verified_wp01_slot_can_seed(
+    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    preview = importlib.import_module("private_preview")
+    slot = tmp_path / "slot"
+    (slot / "public").mkdir(parents=True)
+    (slot / "src/tools").mkdir(parents=True)
+    (slot / "src/tools/seed_foundation_preview.py").write_text(
+        "# candidate source", encoding="utf8"
+    )
+    (tmp_path / "state.json").write_text(json.dumps({"active": slot.name}))
+    ids = {"source_head_sha": "1" * 40, "base_sha": "2" * 40, "tested_candidate_sha": "3" * 40}
+    facts = {
+        **ids,
+        "source_head_sha": "4" * 40 if fault == "stale" else ids["source_head_sha"],
+        "work_package": "WP-00" if fault == "other_package" else "WP-01",
+    }
+    (slot / "public/build.json").write_text(json.dumps(facts))
+    responses = iter([ids, None if fault == "candidate_changed" else ids])
+    monkeypatch.setattr(preview, "get_pr", lambda _: next(responses))
+    monkeypatch.setattr(preview, "identity", lambda pr: pr)
+    monkeypatch.setattr(preview, "set_freshness", lambda *_: None)
+    monkeypatch.setattr(preview, "inspect_live", lambda _: {"project": "p"})
+    calls = []
+
+    def stack(*args: Any, capture: bool) -> str:
+        assert capture
+        calls.append(args)
+        return json.dumps({"project_id": "p", "tested_candidate_sha": ids["tested_candidate_sha"]})
+
+    monkeypatch.setattr(preview, "stack", stack)
+    args = argparse.Namespace(command="seed-foundation", pr=72)
+    if fault == "none":
+        preview.operate(args, tmp_path)
+    else:
+        with pytest.raises(ValueError):
+            preview.operate(args, tmp_path)
+    assert len(calls) == (1 if fault in ("none", "candidate_changed") else 0)
+    if calls:
+        assert calls[0] == (
+            slot,
+            "exec",
+            "-T",
+            "private-workspace",
+            "python",
+            "-c",
+            "# candidate source",
+            "p",
+            ids["tested_candidate_sha"],
+        )
+
+
+@pytest.mark.parametrize("flag,dbname", [("0", "preview_aabbccddee11"), ("1", "development")])
+def test_preview_seed_refuses_an_unselected_database(
+    flag: str, dbname: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EUREKA_PRIVATE_PREVIEW", flag)
+    monkeypatch.setenv("POSTGRES_DB", dbname)
+    observation = StudyInput(
+        previous=1,
+        current=2,
+        previous_score=1,
+        current_score=2,
+        previous_config="synthetic",
+        current_config="synthetic",
+    )
+    with pytest.raises(Rejected, match="synthetic_preview_required"):
+        bootstrap(study=observation, wp01_preview=True)

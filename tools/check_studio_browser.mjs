@@ -7,8 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [address, output, expectedSha, follow] = process.argv.slice(2);
-assert(!follow || (follow === "--watch-stale" && expectedSha));
+const [address, output, expectedSha, mode, expectedFile] =
+  process.argv.slice(2);
+const follow = mode === "--watch-stale";
+assert(
+  (!mode && !expectedFile) ||
+    (follow && expectedSha && !expectedFile) ||
+    (mode === "--foundation" && expectedSha && expectedFile),
+);
 const url = new URL(address);
 assert(
   url.protocol === "http:" &&
@@ -203,6 +209,21 @@ try {
     path.join(output, "studio.png"),
     Buffer.from(shot.data, "base64"),
   );
+  if (mode === "--foundation") {
+    const { checkFoundation } = await import("./check_foundation_browser.mjs");
+    const expected = JSON.parse(await readFile(expectedFile, "utf8"));
+    assert.equal(expected.tested_candidate_sha, expectedSha);
+    assert.equal(expected.project_id, report.project);
+    assert.equal(entry.preview.work_package, "WP-01");
+    assert.equal(entry.preview.freshness, "current");
+    report.foundation = await checkFoundation({
+      expected,
+      output,
+      inspect,
+      send,
+      until,
+    });
+  }
   if (follow) {
     assert.equal(entry.preview.freshness, "current");
     await writeFile(

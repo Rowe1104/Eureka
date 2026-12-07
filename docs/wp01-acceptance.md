@@ -2,6 +2,8 @@
 
 开发基线为 `71e04f01073d11ca498ad7f02cbee43c37fb87ed`。该提交的[契约检查](https://github.com/Rowe1104/Eureka/actions/runs/47791257028)成功。包级候选、迁移实测、镜像摘要、浏览器截图及下表结果待集成运行后登记。验收范围以[工作包计划 §2、8、9](03-无人值守开发计划.md)和[科研规范 §3、5](02-无人值守科研架构.md)为准。
 
+[Studio #71](https://github.com/Rowe1104/Eureka/pull/71) 已合入 main。源提交为 `40b94e1d997d6f66b691cee23d39bd21565cbb9b`，受测候选 `f93c6030b196ed3f302921688871a2db39705546` 与 squash 提交 `c5cf4077f70ab33cacbabd15057e9becae50d2b2` 共享 Git 树 `c6d38a948f7f6b9e010740bd89477ecef5689df8`。
+
 ## 验收数据和比对方法
 
 使用一次性合成计数器项目。保留宿主原 Goal 作为历史对照，在同一项目新建一个 Program 对应的 Goal。第一个问题研究相同输入重复出现时输出是否变化，第二个问题研究输入次序改变时输出是否变化。第一个问题登记按条累加与按值去重两种竞争预测，修订时保留原假设版本及指向该版本的审查。成果引用实际产生的私有合成工件，记录适用条件、贡献及独立价值。缺少的运行条件记为 unknown。
@@ -33,16 +35,24 @@
 在 [WP-00 私有运行手册](development.md#在本机预览已验证的-pr)指定的 Linux/WSL 宿主执行。`PR`、`RUN` 指向同时含后端与前端的开放 PR 及成功的 Engineering quality 运行。`PORT` 是本次分配的空闲非特权端口。`EXPECTED` 是本次受限持久化导出，浏览器码由管道传递。
 
 ```sh
+umask 077
 python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --port "$PORT" --work-package WP-01
 python3 tools/private_preview.py status --pr "$PR"
+python3 tools/private_preview.py seed-foundation --pr "$PR" > "$EXPECTED"
 python3 tools/private_preview.py code --pr "$PR" |
   python3 tools/check_foundation_preview.py --port "$PORT" --expected "$EXPECTED"
+python3 tools/private_preview.py code --pr "$PR" |
+  node tools/check_studio_browser.mjs "http://127.0.0.1:$PORT/studio" "$OUT" "$CANDIDATE" --foundation "$EXPECTED"
 ```
 
 前一已验证 slot 存在时执行 `python3 tools/private_preview.py rollback --pr "$PR"` 并用 `status` 核对。首版只有一个 slot 时可执行 `stop --pr "$PR"` 停机，然后以原候选 `sync` 恢复。迁移退版在隔离副本演练。单包截图、PG 摘要和 S3 digest 仅取自当前合成实例。
 
+从候选源码运行 `bash tools/check_foundation_migration.sh` 会创建独立的合成 PG、S3 和拒绝账本，使用随机账号与密码。容器通过内部网络访问服务。该命令从空库安装 m018 和正常合成研究项目，随后执行升级、两种降级路径、过期授权和撤回检查，退出时清理资源。默认地址池不足的宿主可沿用 WP-00 的 `EUREKA_PREVIEW_IPV4_POOL` 设置。
+
 ## 已有证据与未测范围
 
+- 准备阶段在 WSL 的独立 Compose 项目 `eureka-wp01-accept-uuyxxixt` 使用后端 `4e1ab89513bf35cea63212a72640a8c5d5e8ff8c` 与验收脚本工作副本执行 `alembic upgrade head` 和 `python tools/run_integration.py --workers 1 tests/integration/test_research_foundation.py`。真实 PG/S3 上研究链、冻结/回执、撤回与保护性退版同一集成用例 1/1 PASS，整组退出码 0。此项使用后端测试夹具。首次准备因 Docker 默认地址池已满无法启动，改用已有 IPAM 预留独立网段后通过，已清理所属容器、卷、网络和地址预留。
+- 准备阶段以 `37b80e478c4613ce81cbbbd98997d63f5e7a9f6f` 和本次验收脚本执行独立迁移演练。项目 `eureka-wp01-migration-6dd9d23643ce` 通过 m018 正常启动、空历史降级、带新版本的降级拒绝、重升与命令重放。前后同一合成源的 SHA-256 为 `eb5bd2d3ffb079e48b6ad1b73ab8f5acc9787995a0eaad820bd998bcd4c7134c`，Goal 整行、对象版本及字节一致。临时 grant 到期前可读写，到期后两项均拒绝；撤回重放返回原回执，再引用被拒绝，最后实查两条版本与一条撤回。退出码 0，所属容器、卷、网络和地址预留已回收。
 - [WP-00 验收](wp00-acceptance.md)记录了真实 Preview 启停、镜像、宿主隔离、浏览器和回退。
 - [PR #57](https://github.com/Rowe1104/Eureka/pull/57) 的合并候选 `f146a481399733d67480ab09ab49496309c0eca8` 通过 Compose 248/248、11/11、11/11 及私有合成路径。该候选的 S3 并发和恢复证据按[当前能力清单](01-当前能力.md)追溯。
 - 原 L3 两名独立参与者、原会话客户端隔离和退出、真实自有模型、公开与生产均为 NOT RUN；C1/C2/G0-D 待独立授权。合成计数器产生的记录限于工程验收。

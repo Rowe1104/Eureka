@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import secrets
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -435,7 +436,22 @@ def bootstrap(
     failure_visibility: bool = False,
     method_trial: bool = False,
     resource_admin: bool = False,
+    wp01_preview: bool = False,
 ) -> UUID:
+    if wp01_preview:
+        from eureka.private_runtime import PreviewBuild
+
+        if (
+            environ.get("EUREKA_PRIVATE_PREVIEW") != "1"
+            or study is None
+            or not re.fullmatch(r"preview_[0-9a-f]{12}", environ.get("POSTGRES_DB", ""))
+        ):
+            raise Rejected("synthetic_preview_required")
+        build = PreviewBuild.model_validate_json(
+            Path("/run/eureka-preview/build.json").read_bytes()
+        )
+        if build.work_package != "WP-01" or build.freshness != "current":
+            raise Rejected("synthetic_preview_required")
     if method_trial and (study is None or study.comparable or failure_visibility):
         raise Rejected("configuration_lab_requires_synthetic_gap")
     if failure_visibility:
@@ -447,6 +463,8 @@ def bootstrap(
         db.execute("SELECT pg_advisory_xact_lock(208028)")
         lineage, phase = _one(db.execute("SELECT lineage,phase FROM recovery_control"))
         existing = db.execute("SELECT id FROM project").fetchall()
+        if wp01_preview and existing:
+            raise Rejected("fresh_authorized_preview_required")
         if phase != "live" or len(existing) > 1:
             raise Rejected("private_installation_not_fresh")
         config = prepare(lineage, bool(existing))
@@ -506,7 +524,7 @@ def bootstrap(
                     sql.Literal(hashlib.sha256(value.get_secret_value().encode()).hexdigest()),
                 )
             )
-        return install_project(
+        installed = install_project(
             db,
             config,
             source_version(config),
@@ -515,6 +533,11 @@ def bootstrap(
             failure_visibility,
             method_trial,
         )
+        if wp01_preview:
+            from eureka.private_foundation_assets import install_preview_code
+
+            install_preview_code(db, config)
+        return installed
 
 
 def main() -> None:
@@ -531,6 +554,9 @@ def main() -> None:
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
         parser.add_argument(
+            "--wp01-preview", action="store_true", help="seed a fresh WP-01 Preview"
+        )
+        parser.add_argument(
             "--resource-admin",
             action="store_true",
             help="bind a separate Studio access code to the existing synthetic project manager",
@@ -541,9 +567,15 @@ def main() -> None:
             help="provision a bounded method lab for an isolated synthetic gap",
         )
         args = parser.parse_args()
-        print(
-            f"private_project={bootstrap(args.study, args.action_limit, failure_visibility=args.failure_visibility, method_trial=args.configuration_lab, resource_admin=args.resource_admin)}"
+        project = bootstrap(
+            args.study,
+            args.action_limit,
+            failure_visibility=args.failure_visibility,
+            method_trial=args.configuration_lab,
+            resource_admin=args.resource_admin,
+            wp01_preview=args.wp01_preview,
         )
+        print(f"private_project={project}")
     except psycopg.Error as exc:
         raise SystemExit(
             f"private_bootstrap_failed reason={type(exc).__name__} "
