@@ -723,12 +723,19 @@ def operate(args: argparse.Namespace, root: Path) -> None:
         if not current:
             raise ValueError("No active preview")
         result = inspect_live(current)
-    elif args.command in {"seed-foundation", "discover"}:
-        package = "WP-02" if args.command == "discover" else "WP-01"
+    elif args.command in {"seed-foundation", "discover", "mechanism"}:
+        package = {"seed-foundation": "WP-01", "discover": "WP-02", "mechanism": "WP-03"}[
+            args.command
+        ]
         if current is None or ids is None or not fresh or facts["work_package"] != package:
             raise ValueError(f"This operation requires the current verified {package} Preview")
         status = inspect_live(current)
-        helper = current / "src/tools/seed_foundation_preview.py"
+        if package == "WP-01":
+            helper = current / "src/tools/seed_foundation_preview.py"
+            command = ["-c", helper.read_text()]
+        else:
+            module = "private_discovery" if package == "WP-02" else "private_mechanism"
+            command = ["-m", f"eureka.{module}"]
         result = json.loads(
             stack(
                 current,
@@ -736,11 +743,7 @@ def operate(args: argparse.Namespace, root: Path) -> None:
                 "-T",
                 "private-workspace",
                 "python",
-                *(
-                    ["-m", "eureka.private_discovery"]
-                    if package == "WP-02"
-                    else ["-c", helper.read_text()]
-                ),
+                *command,
                 status["project"],
                 ids["tested_candidate_sha"],
                 capture=True,
@@ -842,6 +845,7 @@ def main() -> None:
             "check-isolation",
             "seed-foundation",
             "discover",
+            "mechanism",
         ],
     )
     parser.add_argument("--pr", type=int, required=True)

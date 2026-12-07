@@ -81,6 +81,28 @@ export function discoveryFor(record: Version): Discovery | undefined {
   return discovery;
 }
 
+function optionalDetails(value: unknown): Row | undefined {
+  if (value === undefined || value === null) return;
+  if (!isRow(value)) invalid();
+  return Object.keys(value).length ? value : undefined;
+}
+
+export function counterPanelFor(record: Version) {
+  if (record.kind !== "experiment_plan") return;
+  const panel = optionalDetails(record.payload.counter_panel);
+  if (!panel) return;
+  const { assignments, ...fields } = panel;
+  return { fields, assignments: rows(assignments, isRow) };
+}
+
+export function counterResultFor(receipt: Receipt) {
+  const result = optionalDetails(receipt.payload.counter_result);
+  if (!result) return;
+  const { observations, ...fields } = result;
+  if (result.manifest_ref !== receipt.manifest_version_ref) invalid();
+  return { fields, observations: rows(observations, isRow) };
+}
+
 function isVersion(row: unknown): row is Version {
   return (
     isRow(row) &&
@@ -157,10 +179,13 @@ export async function readFoundation(
       title = data.title;
       for (const record of rows(data.records, isVersion)) {
         discoveryFor(record);
+        counterPanelFor(record);
         records.set(record.version_ref, record);
       }
-      for (const receipt of rows(data.receipts, isReceipt))
+      for (const receipt of rows(data.receipts, isReceipt)) {
+        counterResultFor(receipt);
         receipts.set(receipt.receipt_ref, receipt);
+      }
     } else {
       for (const item of rows(data.items, isGoal))
         goals.set(item.goal_ref, item);

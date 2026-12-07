@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { isRow } from "./data";
 import { useEssence } from "./essence";
 import {
+  counterPanelFor,
+  counterResultFor,
   discoveryFor,
   readFoundation,
   referencesTo,
   sameRecord,
+  type Receipt,
   type Version,
 } from "./foundation-reads";
 import {
@@ -50,6 +53,52 @@ function RecordPayload({
 }) {
   const { t } = useEssence();
   const discovery = discoveryFor(record);
+  if (record.kind === "experiment_plan") {
+    const fields = { ...record.payload };
+    const { arms } = fields;
+    const panel = counterPanelFor(record);
+    const hasArms = Array.isArray(arms) && arms.every(isRow) && arms.length > 0;
+    delete fields.counter_panel;
+    if (hasArms) delete fields.arms;
+    return (
+      <>
+        <Fields row={fields} caption={caption} />
+        {hasArms && (
+          <Grid
+            rows={arms}
+            keys={["name", "allocation", "intervention"]}
+            caption={t("Experiment arms", "实验臂")}
+          />
+        )}
+        {panel && (
+          <>
+            <Fields
+              row={panel.fields}
+              caption={t("Frozen counter panel", "冻结计数实验面板")}
+            />
+            <details>
+              <summary>
+                {t("Frozen assignments and predictions", "冻结分配与预测")} ·{" "}
+                {panel.assignments.length}
+              </summary>
+              <Grid
+                rows={panel.assignments}
+                keys={[
+                  "unit",
+                  "cohort",
+                  "length",
+                  "order",
+                  "primary_prediction",
+                  "competing_predictions",
+                ]}
+                caption={t("Assignments and predictions", "分配与预测")}
+              />
+            </details>
+          </>
+        )}
+      </>
+    );
+  }
   if (discovery) {
     const context = { ...record.payload };
     delete context.discovery;
@@ -93,6 +142,53 @@ function RecordPayload({
         caption={t("Competing explanations", "竞争解释")}
       />
     </>
+  );
+}
+
+function RunReceipt({ receipt }: { receipt: Receipt }) {
+  const { t } = useEssence();
+  const { payload, ...identity } = receipt;
+  const result = counterResultFor(receipt);
+  const execution = { ...payload };
+  delete execution.counter_result;
+  const cohort = result?.fields.cohort;
+  const label =
+    cohort === "primary"
+      ? t("Primary run", "主试")
+      : cohort === "replication"
+        ? t("Replication run", "复验")
+        : t("Receipt", "回执");
+  return (
+    <section aria-label={`${t("Receipt", "回执")} ${receipt.receipt_ref}`}>
+      <Fields row={identity} caption={label} />
+      <Fields row={execution} caption={t("Execution", "执行记录")} />
+      {result && (
+        <>
+          <Fields
+            row={result.fields}
+            caption={t(
+              "Counter results and independent judgment",
+              "计数实验结果与独立判断",
+            )}
+          />
+          {result.observations.length ? (
+            <details>
+              <summary>
+                {t("Raw observations", "原始观测")} ·{" "}
+                {result.observations.length}
+              </summary>
+              <Grid
+                rows={result.observations}
+                keys={["unit", "arm", "value", "ticks"]}
+                caption={t("Observed arm values", "各实验臂观测值")}
+              />
+            </details>
+          ) : (
+            <p>{t("No observations were recorded.", "暂无原始观测。")}</p>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -375,10 +471,9 @@ function FoundationView({
                           receipt.manifest_version_ref === versionRef,
                       )
                       .map((receipt) => (
-                        <Fields
+                        <RunReceipt
                           key={receipt.receipt_ref}
-                          row={receipt}
-                          caption={t("Receipt", "回执")}
+                          receipt={receipt}
                         />
                       ))
                   ) : (
