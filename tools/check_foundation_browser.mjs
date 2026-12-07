@@ -28,12 +28,20 @@ export function verifyFoundationEntry(entry, expected) {
 }
 
 function label(record) {
-  const { question, mechanism, summary } = record.payload;
+  const { question, mechanism, summary, disposition, reviewer } =
+    record.payload;
+  const dispositions = {
+    retain: "Retain",
+    revise: "Revise",
+    reject: "Reject",
+    wait: "Wait",
+  };
   return [
     labels[record.kind],
     "Revision " + record.revision,
+    record.kind === "hypothesis_review" && dispositions[disposition],
     record.withdrawn && "Withdrawn",
-    question ?? mechanism ?? summary,
+    question || mechanism || reviewer || summary,
   ]
     .filter(Boolean)
     .join(" · ");

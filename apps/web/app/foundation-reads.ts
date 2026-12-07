@@ -48,6 +48,42 @@ function isGoal(row: unknown): row is Goal {
   );
 }
 
+type Discovery = {
+  engine_version: string;
+  mode: "offline_synthetic";
+  actual_cost: number | null;
+  status: "candidate" | "rejected" | "waiting";
+  barrier: {
+    category: string;
+    reason: string;
+    restart_condition: string;
+  } | null;
+};
+
+function isDiscovery(value: unknown): value is Discovery {
+  if (!isRow(value)) return false;
+  const { actual_cost, barrier, mode, status } = value;
+  return (
+    strings(value, "engine_version") &&
+    mode === "offline_synthetic" &&
+    (status === "candidate" || status === "rejected" || status === "waiting") &&
+    (actual_cost === null ||
+      (typeof actual_cost === "number" &&
+        Number.isFinite(actual_cost) &&
+        actual_cost >= 0)) &&
+    (barrier === null ||
+      (isRow(barrier) &&
+        strings(barrier, "category", "reason", "restart_condition")))
+  );
+}
+
+export function discoveryFor(record: Version): Discovery | undefined {
+  const { discovery } = record.payload;
+  if (record.kind !== "context_manifest" || discovery === undefined) return;
+  if (!isDiscovery(discovery)) invalid();
+  return discovery;
+}
+
 function isVersion(row: unknown): row is Version {
   return (
     isRow(row) &&
@@ -122,8 +158,10 @@ export async function readFoundation(
     if (goal) {
       if (data.goal_ref !== goal || !strings(data, "title")) invalid();
       title = data.title;
-      for (const record of rows(data.records, isVersion))
+      for (const record of rows(data.records, isVersion)) {
+        discoveryFor(record);
         records.set(record.version_ref, record);
+      }
       for (const receipt of rows(data.receipts, isReceipt))
         receipts.set(receipt.receipt_ref, receipt);
     } else {
@@ -154,4 +192,13 @@ export async function readFoundation(
 
 export function sameRecord(left: Version, right: Version) {
   return left.kind === right.kind && left.record_id === right.record_id;
+}
+
+export function referencesTo(records: Version[], target: Version) {
+  return records.filter((record) =>
+    record.links.some(
+      (link) =>
+        link.role === target.kind && link.version_ref === target.version_ref,
+    ),
+  );
 }

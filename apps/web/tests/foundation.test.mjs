@@ -29,7 +29,7 @@ const hooks = registerHooks({
     return next(url, context);
   },
 });
-const { readFoundation, sameRecord } =
+const { discoveryFor, readFoundation, referencesTo, sameRecord } =
   await import("../app/foundation-reads.ts");
 hooks.deregister();
 
@@ -169,4 +169,111 @@ test("a fresh read does not retain a version or receipt removed from authorized 
   assert.equal(changed.more, false);
   assert.equal(changed.records.has("frozen"), false);
   assert.deepEqual(changed.receipts, []);
+});
+
+const context = (ref, discovery) =>
+  version("context_manifest", ref, 1, {
+    record_id: ref,
+    payload: {
+      kind: "context_manifest",
+      query: "Which observations disagree?",
+      ...(discovery && { discovery }),
+    },
+  });
+
+const candidate = {
+  engine_version: "engine-v1",
+  mode: "offline_synthetic",
+  actual_cost: 0,
+  status: "candidate",
+  barrier: null,
+};
+
+const linkTo = (record) => ({
+  role: record.kind,
+  version_ref: record.version_ref,
+});
+
+test("keeps each round and each audit attached to its exact version across pages", async () => {
+  const generated = context("round-a", candidate);
+  const waiting = context("round-b", {
+    ...candidate,
+    status: "waiting",
+    actual_cost: null,
+    barrier: {
+      category: "missing_method",
+      reason: "No eligible intervention",
+      restart_condition: "Register an eligible method",
+    },
+  });
+  const legacy = context("legacy");
+  const first = version("mechanism_hypothesis", "first-v1", 1, {
+    record_id: "first",
+    links: [linkTo(generated)],
+  });
+  const revised = { ...first, revision: 2, version_ref: "first-v2" };
+  const rival = { ...first, record_id: "rival", version_ref: "rival-v1" };
+  const review = (ref, disposition, target) =>
+    version("hypothesis_review", ref, 1, {
+      record_id: ref,
+      links: [linkTo(target)],
+      payload: { kind: "hypothesis_review", disposition, reviewer: ref },
+    });
+  const validation = review("validation", "retain", first);
+  const redTeam = review("red-team", "reject", first);
+  const rivalReview = review("rival-review", "revise", rival);
+  const pages = {
+    reviews: page([validation, rivalReview, redTeam, revised], "contexts"),
+    contexts: page([generated, waiting, legacy]),
+  };
+  const data = await readFoundation(
+    async (_view, input) =>
+      pages[input.cursor] ?? page([first, rival], "reviews"),
+    "project",
+    "goal",
+    1,
+    generated.version_ref,
+    signal(),
+  );
+  const records = [...data.records.values()];
+  assert.equal(data.pages, 3);
+  assert.equal(discoveryFor(data.records.get("round-a")).actual_cost, 0);
+  assert.equal(discoveryFor(data.records.get("round-b")).actual_cost, null);
+  assert.equal(
+    discoveryFor(data.records.get("round-b")).barrier.restart_condition,
+    "Register an eligible method",
+  );
+  assert.equal(discoveryFor(data.records.get("legacy")), undefined);
+  assert.deepEqual(referencesTo(records, generated), [first, rival, revised]);
+  assert.deepEqual(referencesTo(records, waiting), []);
+  assert.deepEqual(referencesTo(records, first), [validation, redTeam]);
+  assert.deepEqual(referencesTo(records, rival), [rivalReview]);
+  assert.deepEqual(referencesTo(records, revised), []);
+  assert.deepEqual(
+    data.records.get("round-a").source_refs,
+    generated.source_refs,
+  );
+});
+
+test("fails closed on malformed discovery details", async () => {
+  for (const discovery of [
+    { ...candidate, actual_cost: "0" },
+    { ...candidate, actual_cost: -1 },
+    { ...candidate, engine_version: "" },
+    { ...candidate, status: "retain" },
+    { ...candidate, mode: "live" },
+    { ...candidate, barrier: { category: "resource" } },
+  ]) {
+    await assert.rejects(
+      readFoundation(
+        async () => page([context("round", discovery)]),
+        "project",
+        "goal",
+        1,
+        null,
+        signal(),
+      ),
+      /INVALID_RESPONSE/,
+    );
+  }
 });
