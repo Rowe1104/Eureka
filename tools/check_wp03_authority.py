@@ -69,18 +69,24 @@ def inspect(project: UUID, candidate: str, manifest: UUID, finding: UUID) -> dic
             """SELECT ci.cohort,ci.run_id,cm.calls,cm.visits,cm.output,l.actor_id,
                       p.id,p.state,t.state,m.id,m.protocol,m.phase,k.task_type,
                       a.id,a.object_version,a.sha256,a.byte_length,a.media_type,a.schema_id,
-                      ra.receipt_ref,ra.actor_ref
+                      ra.receipt_ref,ra.actor_ref,t.id,t.workflow_id,t.revision,t.formal,
+                      i.id,i.package
             FROM counter_invocation ci
             JOIN counter_measurement cm USING (project_id,run_id,manifest_ref,cohort)
             JOIN run r ON (r.project_id,r.id)=(ci.project_id,ci.run_id)
             JOIN lease l ON (l.project_id,l.id)=(r.project_id,r.lease_id)
             JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
             JOIN research_permit p ON (p.project_id,p.consumed_run)=(r.project_id,r.id)
+            JOIN decision_task d ON (d.project_id,d.task_id,d.intent_id)=(p.project_id,p.task_id,p.intent_ref)
+                AND d.task_id=t.id
+            JOIN research_intent i ON (i.project_id,i.id)=(d.project_id,d.intent_id)
+                AND i.status='compiled'
             JOIN research_append ra ON (ra.project_id,ra.version_ref)=(ci.project_id,ci.manifest_ref)
                 AND ra.payload->'counter_result'->>'run_ref'=ci.run_id::text
             JOIN approved_method m ON (m.project_id,m.id)=(ci.project_id,
                 (ra.payload->'counter_result'->>'method_ref')::uuid)
-            JOIN research_template k ON (k.project_id,k.method_id)=(m.project_id,m.id)
+            JOIN research_template k ON (k.project_id,k.method_id,k.id)=(m.project_id,m.id,
+                (i.package->>'template')::uuid)
             JOIN artifact_version a ON (a.project_id,a.id)=(r.project_id,
                 (ra.payload->'counter_result'->>'artifact_ref')::uuid) AND a.producer_run=r.id
             WHERE (ci.project_id,ci.manifest_ref)=(%s,%s) ORDER BY ci.cohort""",
@@ -98,6 +104,7 @@ def inspect(project: UUID, candidate: str, manifest: UUID, finding: UUID) -> dic
             raise ValueError("Duplicate or missing invocation, measurement or receipt")
         uses = {}
         report = []
+        prior = None
         for row in rows:
             (
                 cohort,
@@ -121,6 +128,12 @@ def inspect(project: UUID, candidate: str, manifest: UUID, finding: UUID) -> dic
                 schema,
                 receipt,
                 scorer,
+                task,
+                workflow,
+                revision,
+                formal,
+                intent,
+                package,
             ) = row
             expected_executor, expected_template, expected_visits = (
                 ("program", "counter_panel", 4800)
@@ -133,8 +146,20 @@ def inspect(project: UUID, candidate: str, manifest: UUID, finding: UUID) -> dic
                 or (permit_state, task_state, protocol, phase, template)
                 != ("CONSUMED", "ACCEPTED", "counter-intervention@1", "pilot", expected_template)
                 or (calls, visits) != (150, expected_visits)
+                or formal
+                or package["discriminator"] != str(manifest)
+                or package["method"] != str(method)
+                or package["depends_on"] != ([str(prior[0])] if prior else [])
             ):
                 raise ValueError(f"Unexpected authority or accounting for {cohort}")
+            parents = db.execute(
+                """SELECT predecessor,condition FROM dependency
+                WHERE (project_id,workflow_id,revision,successor)=(%s,%s,%s,%s)""",
+                (project, workflow, revision, task),
+            ).fetchall()
+            if parents != ([(prior[1], "success")] if prior else []):
+                raise ValueError(f"Unexpected materialized dependency for {cohort}")
+            prior = (intent, task)
             ledger = db.execute(
                 """SELECT a.unit_ref,l.kind,l.amount,l.unknown_delta,l.spent_delta
                 FROM budget_ledger l JOIN budget_account a
@@ -159,6 +184,9 @@ def inspect(project: UUID, candidate: str, manifest: UUID, finding: UUID) -> dic
                 dict(
                     cohort=cohort,
                     run=run,
+                    intent=intent,
+                    task=task,
+                    dependencies=parents,
                     permit=permit,
                     method=method,
                     receipt=receipt,
