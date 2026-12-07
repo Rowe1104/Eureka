@@ -341,8 +341,36 @@ def prepare(
     (slot / "preview.env").write_text("".join(f"{k}='{v}'\n" for k, v in env.items()))
     try:
         stack(slot, "up", "-d", "--no-build", "--wait", "postgres", "objects", "deny-vault")
-        for service in ("migrate", "material-buckets", "private-bootstrap"):
+        for service in ("migrate", "material-buckets"):
             stack(slot, "run", "--rm", "--no-deps", service)
+        if work_package == "WP-01":
+            observation = dict(
+                previous=1,
+                current=2,
+                previous_score=1,
+                current_score=2,
+                previous_config="synthetic",
+                current_config="synthetic",
+            )
+            stack(
+                slot,
+                "run",
+                "--rm",
+                "--no-deps",
+                "--env",
+                "EUREKA_PRIVATE_PREVIEW=1",
+                "--volume",
+                f"{public}:/run/eureka-preview:ro",
+                "private-bootstrap",
+                "python",
+                "-m",
+                "eureka.private_bootstrap",
+                "--wp01-preview",
+                "--study",
+                json.dumps(observation),
+            )
+        else:
+            stack(slot, "run", "--rm", "--no-deps", "private-bootstrap")
         stack(
             slot,
             "up",
@@ -645,6 +673,31 @@ def operate(args: argparse.Namespace, root: Path) -> None:
         if not current:
             raise ValueError("No active preview")
         result = inspect_live(current)
+    elif args.command == "seed-foundation":
+        if current is None or ids is None or not fresh or facts["work_package"] != "WP-01":
+            raise ValueError("Seeding requires the current verified WP-01 Preview")
+        status = inspect_live(current)
+        helper = current / "src/tools/seed_foundation_preview.py"
+        result = json.loads(
+            stack(
+                current,
+                "exec",
+                "-T",
+                "private-workspace",
+                "python",
+                "-c",
+                helper.read_text(),
+                status["project"],
+                ids["tested_candidate_sha"],
+                capture=True,
+            )
+        )
+        if (
+            result["project_id"] != status["project"]
+            or result["tested_candidate_sha"] != ids["tested_candidate_sha"]
+            or identity(get_pr(args.pr)) != ids
+        ):
+            raise ValueError("Candidate or project changed during the fixture export")
     elif args.command == "rollback":
         if not state.get("previous"):
             raise ValueError("No previously verified release")
@@ -724,7 +777,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=["sync", "status", "code", "rollback", "stop", "clean", "watch", "check-isolation"],
+        choices=[
+            "sync",
+            "status",
+            "code",
+            "rollback",
+            "stop",
+            "clean",
+            "watch",
+            "check-isolation",
+            "seed-foundation",
+        ],
     )
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--run", type=int)

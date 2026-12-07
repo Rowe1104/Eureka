@@ -7,8 +7,14 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [address, output, expectedSha, follow] = process.argv.slice(2);
-assert(!follow || (follow === "--watch-stale" && expectedSha));
+const [address, output, expectedSha, mode, expectedFile] =
+  process.argv.slice(2);
+const follow = mode === "--watch-stale";
+assert(
+  (!mode && !expectedFile) ||
+    (follow && expectedSha && !expectedFile) ||
+    (mode === "--foundation" && expectedSha && expectedFile),
+);
 const url = new URL(address);
 assert(
   url.protocol === "http:" &&
@@ -67,11 +73,22 @@ try {
     entry,
     operations;
   const observed = new Set();
+  const finalRequests = new Set();
+  let navigationComplete = false,
+    finalEntry;
   const statuses = [];
   let responseReadErrors = 0;
   const pending = new Map();
   socket.addEventListener("message", ({ data }) => {
     const msg = JSON.parse(data);
+    if (
+      navigationComplete &&
+      msg.method === "Network.requestWillBeSent" &&
+      msg.params.request.url === url.origin + "/workspace" &&
+      msg.params.request.method === "POST"
+    ) {
+      finalRequests.add(msg.params.requestId);
+    }
     if (
       msg.method === "Network.responseReceived" &&
       msg.params.response.url === url.origin + "/workspace"
@@ -87,6 +104,12 @@ try {
         .then(({ body }) => {
           const row = JSON.parse(body);
           if (row.project_id && row.identity) entry = row;
+          if (
+            finalRequests.delete(msg.params.requestId) &&
+            row.project_id &&
+            row.identity
+          )
+            finalEntry = row;
           if (
             typeof row.projection_ref === "string" &&
             row.ready_count !== undefined
@@ -203,6 +226,26 @@ try {
     path.join(output, "studio.png"),
     Buffer.from(shot.data, "base64"),
   );
+  if (mode === "--foundation") {
+    const { checkFoundation, verifyFoundationEntry } =
+      await import("./check_foundation_browser.mjs");
+    const expected = JSON.parse(await readFile(expectedFile, "utf8"));
+    assert.equal(expected.tested_candidate_sha, expectedSha);
+    assert.equal(expected.project_id, report.project);
+    verifyFoundationEntry(entry, expected);
+    report.foundation = await checkFoundation({
+      expected,
+      output,
+      inspect,
+      send,
+      until,
+    });
+    // Wait for Studio's own authenticated periodic entry request started after the last click.
+    navigationComplete = true;
+    await until(() => finalEntry, "fresh entry after foundation navigation");
+    verifyFoundationEntry(finalEntry, expected);
+    report.preview = finalEntry.preview;
+  }
   if (follow) {
     assert.equal(entry.preview.freshness, "current");
     await writeFile(
@@ -235,11 +278,14 @@ try {
       ),
     "logout",
   );
+  const signedOutDocument = await inspect("performance.timeOrigin");
   await send("Page.reload");
   await until(
     () =>
       inspect(
-        '!document.querySelector(".studio") && !!document.querySelector("input[name=access]")',
+        "performance.timeOrigin > " +
+          JSON.stringify(signedOutDocument) +
+          ' && document.readyState === "complete" && !document.querySelector(".studio") && !!document.querySelector("input[name=access]")',
       ),
     "signed-out reload",
   );
