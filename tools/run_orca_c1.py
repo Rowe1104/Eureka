@@ -86,10 +86,26 @@ class TrialJournal:
             "CREATE TABLE IF NOT EXISTS facts(sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL)"
         )
         self.db.execute("CREATE TABLE IF NOT EXISTS dispatched(authority TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS launch_claim(authority TEXT PRIMARY KEY)")
 
-    def reserve(self, request: str) -> None:
+    def reserve(self, request: str, binding: dict[str, Any]) -> None:
         with self.db:
-            self.db.execute("INSERT INTO trial VALUES (?,?)", (AUTHORITY, request))
+            created = self.db.execute(
+                "INSERT INTO trial VALUES (?,?) ON CONFLICT DO NOTHING", (AUTHORITY, request)
+            ).rowcount
+            if created:
+                self.db.execute(
+                    "INSERT INTO facts(kind,data) VALUES ('preparation',?)", (json.dumps(binding),)
+                )
+            elif self.last("preparation") != binding:
+                raise RuntimeError("machine_reservation_mismatch")
+
+    def claim_launch(self, binding: dict[str, Any]) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO launch_claim VALUES (?)", (AUTHORITY,))
+            self.db.execute(
+                "INSERT INTO facts(kind,data) VALUES ('reservation',?)", (json.dumps(binding),)
+            )
 
     def send_once(self, request: str) -> None:
         with self.db:
@@ -384,11 +400,19 @@ def run_reserved(root: Path, journal: TrialJournal) -> None:
 
 def reconcile(root: Path, journal: TrialJournal) -> dict[str, Any]:
     """Read only the original completed native thread; this path never invokes Codex exec."""
-    original = journal.last("delivery")
+    original = journal.last("delivery") or journal.last("recovery")
     spec = journal.last("reservation")
     saved = journal.last("exec_receipt")
-    if not original or not spec or not saved or saved["exit_code"] != 0:
+    if not spec or not saved or saved["exit_code"] != 0:
         raise RuntimeError("completed_exec_receipt_required")
+    if original is None:
+        receipt = spec["view"]["study"]["turn"].copy()
+        intent = journal.last("launch_intent")
+        if receipt["state"] != "reserved" or not intent:
+            raise RuntimeError("local_dispatch_binding_required")
+        receipt.update(state="send_unknown", orca_terminal_ref=intent["terminal"])
+        original = {k: receipt[k] for k in ("account_ref", "coverage_ref", "request_sha256")}
+        original.update(receipt=receipt, answer=None)
     old = original["receipt"]
     if old["state"] == "answered" and all(
         old["usage"][k] is not None for k in ("input_tokens", "output_tokens", "incremental_cost")
@@ -434,6 +458,41 @@ def reconcile(root: Path, journal: TrialJournal) -> dict[str, Any]:
     delivery = {**original, "receipt": receipt, "answer": answer}
     journal.fact("delivery", delivery)
     return delivery
+
+
+def bind_reservation(
+    journal: TrialJournal,
+    container: str,
+    project: str,
+    view: dict[str, Any],
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    study = view["study"]
+    request = study["turn"]["request_sha256"]
+    binding = dict(
+        project=project,
+        container=container,
+        run_ref=study["run_ref"],
+        request_ref=study["turn"]["request_ref"],
+        evidence=evidence,
+    )
+    if study["turn"]["state"] != "not_submitted" and journal.last("preparation") != binding:
+        raise RuntimeError("unowned_host_reservation")
+    # Commit the exact binding with the native slot before the first remote side effect.
+    journal.reserve(request, binding)
+    if study["turn"]["state"] == "not_submitted":
+        view = host(container, project, "reserve", evidence)
+    acquired = view["study"]
+    turn = acquired["turn"]
+    if (
+        acquired["run_ref"] != binding["run_ref"]
+        or turn["request_ref"] != binding["request_ref"]
+        or turn["state"] != "reserved"
+        or any(turn[k] != v for k, v in evidence.items())
+    ):
+        raise RuntimeError("host_reservation_mismatch")
+    journal.claim_launch(dict(container=container, project=project, view=view))
+    return view
 
 
 def main() -> None:
@@ -483,6 +542,18 @@ def main() -> None:
         print(json.dumps(host(args.container, args.project, "finish", delivery)))
         return
     prior = journal.last("reservation")
+    staged = journal.last("preparation")
+    if staged and not prior:
+        if (staged["container"], staged["project"]) != (args.container, args.project):
+            raise RuntimeError("bound_deployment_required")
+        view = host(args.container, args.project, "open")
+        if view["study"]["turn"]["state"] == "reserved" and utc() >= datetime.fromisoformat(
+            view["study"]["permission"]["deadline"]
+        ):
+            # Even an expired coverage observation is sufficient to identify our own
+            # already-committed slot for read-only recovery. This branch never launches.
+            bind_reservation(journal, args.container, args.project, view, staged["evidence"])
+            prior = journal.last("reservation")
     if prior:
         if (prior["container"], prior["project"]) != (args.container, args.project):
             raise RuntimeError("bound_deployment_required")
@@ -533,12 +604,12 @@ def main() -> None:
     execute([orca, "repo", "add", "--kind", "folder", "--path", str(workspace), "--json"])
     if any(workspace.iterdir()):
         raise RuntimeError("workspace_not_empty")
-    journal.reserve(request)
     evidence = dict(
         request_sha256=request, account_ref=args.account, coverage_ref=args.coverage_sha256
     )
-    view = host(args.container, args.project, "reserve", evidence)
-    journal.fact("reservation", dict(container=args.container, project=args.project, view=view))
+    view = bind_reservation(journal, args.container, args.project, view, evidence)
+    if utc() >= datetime.fromisoformat(view["study"]["permission"]["deadline"]):
+        raise RuntimeError("reservation_deadline_elapsed")
 
     def ps(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
