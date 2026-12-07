@@ -155,6 +155,9 @@ dr=("${stack[@]}" run -T --rm --no-deps -e VAULT_HOST=deny-vault
 "${dr[@]}" verify python - stop < tools/check_candidate_recovery.py
 python3 tools/check_private.py stopped
 "${stack[@]}" stop web private-workspace api private-objects worker recovery
+for medium in m4-archive m4-key; do
+  docker volume create --label "eureka.ci.recovery-project=$project" "${project}_$medium"
+done
 media=(-v "${project}_m4-archive:/run/m4-archive" -v "${project}_m4-key:/run/m4-key")
 "${stack[@]}" run -T --rm --no-deps --user 0 "${media[@]}" verify \
   install -d -m 0700 -o 65532 -g 65532 /run/m4-archive /run/m4-key

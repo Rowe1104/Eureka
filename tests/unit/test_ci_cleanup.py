@@ -86,3 +86,27 @@ def test_compose_cleanup_refuses_foreign_volumes_and_propagates_failure(
     )
     assert result.returncode == expected
     assert ("--profile * down --volumes" in log.read_text()) is (not occupied)
+
+
+def test_recovery_cleanup_removes_only_the_two_owned_media(tmp_path: Path) -> None:
+    log = tmp_path / "commands"
+    script(
+        tmp_path / "docker",
+        'echo "$*" >> "$COMMAND_LOG"\n'
+        'if [ "$*" = "volume ls -q --filter label=eureka.ci.recovery-project=drill" ]; then\n'
+        '  printf "%s\\n" drill_m4-key drill_m4-archive other_m4-key\nfi',
+    )
+    subprocess.run(
+        [
+            "bash",
+            "-ec",
+            "source tools/ci_compose_resources.sh; dispose_project drill docker compose -p drill",
+        ],
+        cwd=ROOT,
+        check=True,
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", COMMAND_LOG=str(log)),
+    )
+    assert [line for line in log.read_text().splitlines() if line.startswith("volume rm")] == [
+        "volume rm drill_m4-archive",
+        "volume rm drill_m4-key",
+    ]
