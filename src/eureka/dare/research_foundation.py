@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
+Integer = Annotated[int, Field(strict=True, ge=-1_000_000, le=1_000_000)]
+Features = Annotated[dict[Identifier, Integer], Field(min_length=1, max_length=8)]
 Texts = Annotated[tuple[Text, ...], Field(min_length=1, max_length=100)]
 Kind = Literal[
     "program",
@@ -45,6 +48,13 @@ class Prediction(Contract):
     prediction: Text
 
 
+class Forecast(Contract):
+    effect: Literal["effect", "no_effect"] | None
+    predictions: dict[str, int]
+    alternative_predictions: tuple[dict[str, int], ...]
+    falsifiers: dict[str, int]
+
+
 class MechanismHypothesis(Contract):
     kind: Literal["mechanism_hypothesis"] = "mechanism_hypothesis"
     mechanism: Text
@@ -63,6 +73,7 @@ class MechanismHypothesis(Contract):
     prior_difference: Text
     resources: Texts
     methods: Texts
+    forecast: Forecast | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def differentiates(self) -> Self:
@@ -84,6 +95,17 @@ class DiscoveryBarrier(Contract):
     restart_condition: Text
 
 
+class Condition(Contract):
+    id: Identifier
+    features: Features
+
+
+class KnowledgeInput(Contract):
+    revision_ref: UUID
+    scope: Text
+    summary: Text
+
+
 class Discovery(Contract):
     engine_version: Text
     mode: Literal["offline_synthetic"] = "offline_synthetic"
@@ -91,6 +113,9 @@ class Discovery(Contract):
     status: Literal["candidate", "rejected", "waiting"]
     barrier: DiscoveryBarrier | None
     knowledge_versions: tuple[UUID, ...] = Field(default=(), max_length=32)
+    request_sha256: Digest
+    method_ref: UUID | None
+    conditions: tuple[Condition, ...] = Field(max_length=64)
 
 
 class ContextManifest(Contract):

@@ -6,27 +6,33 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
-from typing import Annotated, Final, Literal, Self
+from typing import Final, Literal, Self
 from uuid import UUID
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, model_validator
 
+from eureka.dare.research_foundation import (
+    Condition as Condition,
+)
 from eureka.dare.research_foundation import (
     Contract,
     Digest,
     DiscoveryBarrier,
+    Features,
     HypothesisReview,
+    Identifier,
+    KnowledgeInput,
     MechanismHypothesis,
     Prediction,
     Text,
+)
+from eureka.dare.research_foundation import (
+    Integer as Integer,
 )
 from eureka.proposer import ResearchProposer as ProposalPort
 
 VERSION: Final = "integer-contrast@1"
 STRUCTURE = "wp02-structure@1"
-Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
-Integer = Annotated[int, Field(strict=True, ge=-1_000_000, le=1_000_000)]
-Features = Annotated[dict[Identifier, Integer], Field(min_length=1, max_length=8)]
 
 
 class Observation(Contract):
@@ -39,16 +45,15 @@ class Observations(Contract):
     outcome: Identifier
     rows: tuple[Observation, ...] = Field(min_length=1, max_length=256)
 
+    @property
+    def scope(self) -> str:
+        return f"Visible {self.outcome} under controlled variation of {', '.join(sorted(self.rows[0].features))}"
+
     @model_validator(mode="after")
     def same_variables(self) -> Self:
         if any(r.features.keys() != self.rows[0].features.keys() for r in self.rows):
             raise ValueError("inconsistent feature set")
         return self
-
-
-class Condition(Contract):
-    id: Identifier
-    features: Features
 
 
 class SourceRef(Contract):
@@ -60,6 +65,9 @@ class SourceRef(Contract):
 
 class DiscoveryInput(Contract):
     observations: Observations
+    goal_question: Text | None = None
+    event_ref: UUID | None = None
+    knowledge: tuple[KnowledgeInput, ...] = Field(default=(), max_length=32)
     conditions: tuple[Condition, ...] = Field(default=(), max_length=64)
     source_refs: tuple[SourceRef, ...] = Field(min_length=1, max_length=32)
     method: Literal["integer-contrast@1"] | None = VERSION
@@ -84,15 +92,22 @@ class Rule:
     terms: tuple[tuple[str, int], ...]
     scale: Fraction
     intercept: Fraction
+    ceiling: int | None = None
 
     def predict(self, features: dict[str, int]) -> Fraction | None:
         if any(name not in features for name, _ in self.terms):
             return None
-        return self.intercept + self.scale * sum(features[k] * v for k, v in self.terms)
+        coordinate = sum(features[k] * v for k, v in self.terms)
+        if self.ceiling is not None:
+            coordinate = min(coordinate, self.ceiling)
+        return self.intercept + self.scale * coordinate
 
     def describe(self, outcome: str) -> str:
         if not self.terms:
             return f"{outcome} = {self.intercept}"
+        if self.ceiling is not None:
+            coordinate = " + ".join(f"{sign}*{name}" for name, sign in self.terms)
+            return f"{outcome} = {self.intercept} + {self.scale}*min({coordinate}, {self.ceiling})"
         terms = " + ".join(f"{sign * self.scale}*{name}" for name, sign in self.terms)
         return f"{outcome} = {self.intercept} + {terms}"
 
@@ -169,14 +184,13 @@ def make_candidate(ctx: DiscoveryInput, rule: Rule, rivals: list[Rule]) -> Candi
     reference = rule.predict(anchor.features)
     primary_values = predictions(rule, ctx.conditions)
     competitors = tuple(predictions(r, ctx.conditions) for r in rivals)
-    falsifiers = {
-        key: other[key]
-        for key, value in primary_values.items()
-        for other in competitors
-        if key in other and other[key] != value
-    }
+    falsifiers = {}
+    for key, value in primary_values.items():
+        for alternative in competitors:
+            if key in alternative and alternative[key] != value:
+                falsifiers[key] = alternative[key]
+                break
     names = tuple(sorted(anchor.features))
-    scope = f"Visible {obs.outcome} under controlled variation of {', '.join(names)}"
     payload = MechanismHypothesis(
         mechanism=primary,
         inputs=names,
@@ -184,7 +198,7 @@ def make_candidate(ctx: DiscoveryInput, rule: Rule, rivals: list[Rule]) -> Candi
         operations=(primary,),
         outputs=(obs.outcome,),
         measurable_properties=(obs.outcome,),
-        scope=scope,
+        scope=obs.scope,
         prediction=primary,
         alternatives=tuple(
             Prediction(explanation=r.describe(obs.outcome), prediction=r.describe(obs.outcome))
@@ -199,8 +213,9 @@ def make_candidate(ctx: DiscoveryInput, rule: Rule, rivals: list[Rule]) -> Candi
         methods=(VERSION,),
     )
     effect: Literal["effect", "no_effect"] | None = None
-    if primary_values and reference is not None:
-        effect = "effect" if any(v != reference for v in primary_values.values()) else "no_effect"
+    if len(primary_values) == len(ctx.conditions) and primary_values and reference is not None:
+        control = next(iter(primary_values.values())) if len(primary_values) > 1 else reference
+        effect = "effect" if any(v != control for v in primary_values.values()) else "no_effect"
     return Candidate(
         payload=payload,
         source_refs=ctx.source_refs,
@@ -269,20 +284,33 @@ def discover(context: DiscoveryInput, proposer: ResearchProposer | None = None) 
         )
     provider = proposer or ContrastProposer()
     rules = provider.propose(ctx)
-    exact = fit(obs.rows)
-    if not rules:
+    if (
+        not rules
+        or len(rules) > 65
+        or any(
+            not isinstance(r, Rule)
+            or r.ceiling is not None
+            or len(r.terms) > 2
+            or not all(n in names and sign in (-1, 1) for n, sign in r.terms)
+            or len({n for n, _ in r.terms}) != len(r.terms)
+            or (not r.terms and r.scale != 0)
+            or (r.terms and r.scale == 0)
+            for r in rules
+        )
+    ):
         return waiting(
             barrier(
                 "unidentifiable",
-                "Proposer returned no applicable rule",
+                "Proposer returned no applicable bounded rule",
                 "Collect contrasting observations",
             )
         )
+    exact = fit(obs.rows)
     attempts = []
     initial = rules[0]
     for rule in dict.fromkeys([initial, *exact[:1]]):
         null = Rule((), Fraction(0), Fraction(obs.rows[0].value))
-        if rule == null:
+        if not rule.terms:
             feature = next(
                 n for n in names if any(r.features[n] != obs.rows[0].features[n] for r in obs.rows)
             )
@@ -295,13 +323,19 @@ def discover(context: DiscoveryInput, proposer: ResearchProposer | None = None) 
             ]
         else:
             competitors = [null]
+            # Capacity-limited response competes with linear gain beyond the observed range.
+            upper = max(sum(row.features[n] * s for n, s in rule.terms) for row in obs.rows)
+            competitors.append(Rule(rule.terms, rule.scale, rule.intercept, ceiling=upper))
             competitors.extend(
                 r for r in exact if r not in (rule, null) and len(r.terms) <= len(rule.terms)
             )
         candidate = make_candidate(ctx, rule, competitors[:8])
         problem = challenge(ctx, rule, candidate, exact)
         revise = problem is not None and bool(exact) and rule != exact[0]
-        duplicate = candidate.payload.mechanism in ctx.prior_rules
+        duplicate = candidate.payload.mechanism in ctx.prior_rules or any(
+            item.scope == candidate.payload.scope and item.summary == candidate.payload.mechanism
+            for item in ctx.knowledge
+        )
         if duplicate:
             problem = barrier(
                 "existing_research",
@@ -340,7 +374,7 @@ def discover(context: DiscoveryInput, proposer: ResearchProposer | None = None) 
                 attempts=tuple(attempts),
                 barrier=None,
             )
-        if disposition != "revise":
+        if not revise:
             return Result(
                 question=question, status="rejected", attempts=tuple(attempts), barrier=problem
             )

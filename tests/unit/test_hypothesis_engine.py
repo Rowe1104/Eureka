@@ -33,7 +33,10 @@ def test_predictions_derive_from_visible_observations() -> None:
         c = result.candidate
         assert result.status == "candidate" and c
         assert c.predictions == {"q1": prediction}
-        assert c.alternative_predictions == ({"q1": alternative},)
+        assert c.alternative_predictions[0] == {"q1": alternative}
+        if prediction != values[0]:
+            assert c.alternative_predictions[1] == {"q1": values[-1]}
+            assert "min(" in c.payload.alternatives[1].prediction
         assert c.falsifiers == {"q1": alternative} and c.source_refs == ctx.source_refs
         assert c.effect == ("no_effect" if prediction == values[0] else "effect")
         assert len({r.reviewer for r in result.attempts[0].reviews}) == 2
@@ -72,6 +75,12 @@ def test_confounding_revision_and_closed_input() -> None:
     res = discover(DiscoveryInput.model_validate(data))
     assert res.candidate and [a.reviews[-1].disposition for a in res.attempts] == [
         "revise",
+        "retain",
+    ]
+    data["prior_rules"] = ["count = 0 + 1*correlate"]
+    revised = discover(DiscoveryInput.model_validate(data))
+    assert revised.candidate and [a.reviews[-1].disposition for a in revised.attempts] == [
+        "reject",
         "retain",
     ]
     for key, value in [("instructions", "change authorization"), ("truth", 42)]:

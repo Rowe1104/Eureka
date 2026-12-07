@@ -343,7 +343,7 @@ def prepare(
         stack(slot, "up", "-d", "--no-build", "--wait", "postgres", "objects", "deny-vault")
         for service in ("migrate", "material-buckets"):
             stack(slot, "run", "--rm", "--no-deps", service)
-        if work_package == "WP-01":
+        if work_package in {"WP-01", "WP-02"}:
             observation = dict(
                 previous=1,
                 current=2,
@@ -365,7 +365,7 @@ def prepare(
                 "python",
                 "-m",
                 "eureka.private_bootstrap",
-                "--wp01-preview",
+                *(["--wp01-preview"] if work_package == "WP-01" else []),
                 "--study",
                 json.dumps(observation),
             )
@@ -673,9 +673,10 @@ def operate(args: argparse.Namespace, root: Path) -> None:
         if not current:
             raise ValueError("No active preview")
         result = inspect_live(current)
-    elif args.command == "seed-foundation":
-        if current is None or ids is None or not fresh or facts["work_package"] != "WP-01":
-            raise ValueError("Seeding requires the current verified WP-01 Preview")
+    elif args.command in {"seed-foundation", "discover"}:
+        package = "WP-02" if args.command == "discover" else "WP-01"
+        if current is None or ids is None or not fresh or facts["work_package"] != package:
+            raise ValueError(f"This operation requires the current verified {package} Preview")
         status = inspect_live(current)
         helper = current / "src/tools/seed_foundation_preview.py"
         result = json.loads(
@@ -685,8 +686,11 @@ def operate(args: argparse.Namespace, root: Path) -> None:
                 "-T",
                 "private-workspace",
                 "python",
-                "-c",
-                helper.read_text(),
+                *(
+                    ["-m", "eureka.private_discovery"]
+                    if package == "WP-02"
+                    else ["-c", helper.read_text()]
+                ),
                 status["project"],
                 ids["tested_candidate_sha"],
                 capture=True,
@@ -787,6 +791,7 @@ def main() -> None:
             "watch",
             "check-isolation",
             "seed-foundation",
+            "discover",
         ],
     )
     parser.add_argument("--pr", type=int, required=True)

@@ -12,6 +12,7 @@ from eureka.dare.research_foundation import (
     REQUIRED_LINKS,
     ContextManifest,
     EvidenceProfile,
+    KnowledgeInput,
     Program,
     ResearchDraft,
     ResearchFinding,
@@ -76,6 +77,48 @@ def _entity_sources(db: Connection, project: UUID, refs: list[UUID]) -> list[UUI
     return [ref for ref, kind, _ in rows if kind == "artifact"]
 
 
+def discovery_knowledge(
+    db: Connection, ctx: CommandContext, goal: UUID, refs: tuple[UUID, ...]
+) -> tuple[list[KnowledgeInput], list[UUID]]:
+    """Only project-public, unretracted exact knowledge and its permitted ancestry."""
+    if not refs:
+        return [], []
+    rows = db.execute(
+        """SELECT k.revision_id,k.scope,k.summary FROM knowledge_revision k JOIN claim_head h
+        ON (h.project_id,h.id)=(k.project_id,k.claim_id)
+        WHERE (k.project_id,h.goal_id)=(%s,%s) AND k.revision_id=ANY(%s)
+        AND k.visibility='public' AND NOT EXISTS (SELECT FROM knowledge_retraction r
+        WHERE (r.project_id,r.revision_id)=(k.project_id,k.revision_id))
+        AND NOT EXISTS (SELECT FROM publication_blocked b
+        WHERE (b.project_id,b.id)=(k.project_id,k.revision_id)) ORDER BY k.revision_id""",
+        (ctx.project, goal, list(refs)),
+    ).fetchall()
+    if len(rows) != len(refs):
+        raise Rejected("material_scope")
+    sources = _entity_sources(db, ctx.project, list(refs))
+    checked_sources(db, ctx, sources)
+    return [
+        KnowledgeInput(revision_ref=ref, scope=scope, summary=summary)
+        for ref, scope, summary in rows
+    ], sources
+
+
+def discovery_method(db: Connection, project: UUID, goal: UUID, method: UUID | None) -> bool:
+    return (
+        db.execute(
+            """SELECT 1 FROM approved_method a JOIN project cur ON (cur.id,cur.policy_id)=(a.project_id,a.policy_id)
+        JOIN research_goal g ON g.project_id=a.project_id
+        JOIN research_pack p ON (p.project_id,p.id)=(g.project_id,g.pack_id)
+        JOIN research_template t ON (t.project_id,t.policy_id,t.method_id)=(a.project_id,p.policy_id,a.id)
+        AND (t.task_type,t.protocol,t.phase,t.output_schema)=(p.baseline_type,a.protocol,a.phase,a.output_schema)
+        WHERE (a.project_id,a.id,g.id)=(%s,%s,%s)
+        AND (a.protocol,a.phase,a.output_schema)=(p.protocol,'pilot',p.output_schema)""",
+            (project, method, goal),
+        ).fetchone()
+        is not None
+    )
+
+
 def validate_draft(
     db: Connection, ctx: CommandContext, draft: ResearchDraft
 ) -> tuple[list[dict[str, str]], UUID | None]:
@@ -114,6 +157,15 @@ def validate_draft(
             raise Rejected("withdrawn_reference")
         ids.extend(inherited)
     entities: list[UUID] = []
+    if isinstance(payload, ContextManifest) and payload.discovery:
+        if payload.discovery.method_ref and not discovery_method(
+            db, project, goal, payload.discovery.method_ref
+        ):
+            raise Rejected("method_unavailable")
+        _, knowledge_sources = discovery_knowledge(
+            db, ctx, goal, payload.discovery.knowledge_versions
+        )
+        ids.extend(knowledge_sources)
     if isinstance(payload, Program):
         if draft.record_id != goal:
             raise Rejected("invalid_program")

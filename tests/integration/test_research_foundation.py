@@ -26,6 +26,7 @@ from eureka.dare.domain.claims import (
     ClaimDraft,
     JudgmentDisposition,
     JudgmentSpec,
+    KnowledgeSpec,
 )
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_claims import PostgresClaims
@@ -49,6 +50,8 @@ from eureka.dare.research_foundation import (
     ResearchManifest,
     ResearchUnit,
 )
+from eureka.discovery_host import DiscoveryHost, DiscoveryRequest
+from eureka.hypothesis_engine import Condition
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.private_bootstrap import install_project, source_version
 from eureka.private_config import PrivateConfig
@@ -60,6 +63,112 @@ from .foundation_support import exercise_formal_support
 from .test_claims import _seed_snapshot
 from .test_research import setup_case
 from .test_research_reads import credential
+
+
+def test_discovery_records_and_replay(database: str, objects: tuple[S3Client, S3Client]) -> None:
+    admin, proxy = objects
+    raw = b'{"schema_version":"wp02.observations.v1","outcome":"total","rows":[{"features":{"n":0},"value":2},{"features":{"n":2},"value":8}]}'
+
+    def put(project: UUID, ref: UUID) -> tuple[str, str, int]:
+        version = admin.put_object(
+            Bucket=MATERIALS, Key=f"{project}/{ref}", Body=raw, ContentType="application/json"
+        )["VersionId"]
+        return version, hashlib.sha256(raw).hexdigest(), len(raw)
+
+    case = setup_case(database, public_object=put)
+    goal = case.goal.id
+    PostgresResearch(database).create_goal(next_command(case.ctx, 0), case.goal)
+    host = DiscoveryHost(database, MaterialStore(proxy, QUARANTINE, MATERIALS))
+    ctx = next_command(case.ctx, 0)
+    spec = DiscoveryRequest(
+        goal=goal,
+        sources=(case.source,),
+        method_ref=case.method,
+        conditions=(Condition(id="q1", features={"n": 3}),),
+    )
+    manifest = host.run(ctx, spec)
+    assert host.run(ctx, spec) == manifest
+    with pytest.raises(Rejected, match="command_conflict"):
+        host.run(ctx, spec.model_copy(update={"method_ref": None}))
+    repeated = host.run(next_command(ctx, 0), spec)
+    gap = host.run(next_command(ctx, 0), spec.model_copy(update={"method_ref": None}))
+    unknown = host.run(next_command(ctx, 0), spec.model_copy(update={"cost_state": "unknown"}))
+    token = uuid4().hex
+    reads = ResearchReads(
+        database, ctx.project, uuid4().hex, (credential(ctx, token, (Scope.RESEARCH_READ,)),)
+    )
+    rows = reads.research_foundation(token, "", goal)["records"]
+    by_version = {r["version_ref"]: r for r in rows}
+
+    def metadata(ref: UUID) -> Fields:
+        return dict(by_version[str(ref)]["payload"]["discovery"])
+
+    assert metadata(manifest)["status"] == "candidate" and metadata(manifest)["actual_cost"] == 0
+    assert metadata(repeated)["barrier"]["category"] == "existing_research"
+    assert metadata(gap)["status"] == "waiting" and metadata(gap)["barrier"]["restart_condition"]
+    assert metadata(unknown)["actual_cost"] is None
+    proposals = [
+        r
+        for r in rows
+        if r["kind"] == "mechanism_hypothesis"
+        and any(link["version_ref"] == str(manifest) for link in r["links"])
+    ]
+    assert len(proposals) == 1 and proposals[0]["payload"]["forecast"]["predictions"] == {"q1": 11}
+    assert proposals[0]["source_refs"][0]["sha256"] == hashlib.sha256(raw).hexdigest()
+    audits = [
+        r
+        for r in rows
+        if r["kind"] == "hypothesis_review"
+        and r["links"][0]["version_ref"] == proposals[0]["version_ref"]
+    ]
+    assert {r["payload"]["reviewer"] for r in audits} == {
+        "wp02-structure@1",
+        "independent-contrast-audit@1",
+    }
+    for foreign in (case.hidden, case.restricted, uuid4()):
+        with pytest.raises(Rejected):
+            host.run(next_command(ctx, 0), spec.model_copy(update={"sources": (foreign,)}))
+    with pytest.raises(Rejected):
+        host.run(next_command(ctx, 0), spec.model_copy(update={"knowledge_versions": (uuid4(),)}))
+    assert len(reads.research_foundation(token, "", goal)["records"]) == len(rows)
+    claims = PostgresClaims(database)
+    claim, _ = claims.register_claim(
+        next_command(ctx, 0),
+        ClaimDraft(
+            goal,
+            uuid4(),
+            "count update",
+            "a larger count",
+            "visible inputs",
+            "constant count",
+            "vary n",
+            "synthetic",
+            (case.source,),
+        ),
+    )
+    knowledge = claims.record_knowledge(
+        next_command(ctx, 0),
+        KnowledgeSpec(claim, "total = 2 + 3*n", "visible inputs", (case.source,)),
+    )
+    enriched = spec.model_copy(update={"knowledge_versions": (knowledge.revision_ref,)})
+    enriched_ctx = next_command(ctx, 0)
+    k_manifest = host.run(enriched_ctx, enriched)
+    with psycopg.connect(database) as db:
+        krow = db.execute(
+            "SELECT payload FROM research_version WHERE project_id=%s AND version_ref=%s",
+            (ctx.project, k_manifest),
+        ).fetchone()
+        assert krow and krow[0]["discovery"]["knowledge_versions"] == [str(knowledge.revision_ref)]
+    claims.retract_knowledge(next_command(ctx, 0), knowledge.revision_ref, "source superseded")
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            "SELECT 1 FROM publication_blocked WHERE (project_id,id)=(%s,%s)",
+            (ctx.project, k_manifest),
+        ).fetchone() == (1,)
+    with pytest.raises(ProgrammingError, match="discovery knowledge dependencies exist"):
+        command.downgrade(Config("alembic.ini"), "m019_research_foundation")
+    with pytest.raises(Rejected):
+        host.run(enriched_ctx, enriched)
 
 
 def test_research_chain_and_protective_rollback(
