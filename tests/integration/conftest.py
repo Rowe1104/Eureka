@@ -70,7 +70,11 @@ def postgres() -> str:
 @pytest.fixture
 def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
     # Never exercise downgrade or fault injection on the caller's database.
-    name = "eureka_test_" + uuid4().hex
+    run_id = environ.get("EUREKA_TEST_RUN_ID", "").strip().lower()
+    if run_id and (not run_id.isalnum() or len(run_id) > 12):
+        raise ValueError(f"Invalid EUREKA_TEST_RUN_ID: {run_id!r}")
+    prefix = f"eureka_test_{run_id}_" if run_id else "eureka_test_"
+    name = prefix + uuid4().hex
     with psycopg.connect(postgres, autocommit=True) as admin:
         admin.execute("SELECT pg_advisory_lock(%s)", (_CREATE_DATABASE_LOCK,))
         try:

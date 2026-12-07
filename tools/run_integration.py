@@ -4,21 +4,39 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import monotonic
+from uuid import uuid4
 
 import pytest
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from ci_groups import (  # noqa: E402
+    ALL_GROUP_NAMES,
+    LOCK_HEAVY_TEST_FILES,
+    resolve_group_targets,
+)
+from measure_pg_locks import LockSampler, read_postgres_settings  # noqa: E402
+
 STACK_FIXTURES = frozenset({"phase", "connection", "s3"})
-MAX_DEFAULT_WORKERS = 6
+MAX_DEFAULT_WORKERS = 4
+# Four concurrent full upgrades reached 1,897 lock rows for one backend on PG 16.16.
+ESTIMATED_LOCKS_PER_WORKER = 2000
+TARGET_LOCK_UTILIZATION = 0.65
+MEMORY_MB_PER_WORKER = 1536
 VALID_PHASES = frozenset({"empty", "write", "persisted"})
 PHASE_SKIP_ISOLATED = frozenset({"empty", "persisted"})
 
@@ -50,11 +68,65 @@ class GroupResult:
     duration_s: float
     output: str
     counts: JUnitCounts | None
+    junit_path: Path | None = None
+
+
+def _available_memory_mb(meminfo: Path = Path("/proc/meminfo")) -> int | None:
+    if not meminfo.is_file():
+        return None
+    try:
+        fields = dict(
+            line.split(":", 1) for line in meminfo.read_text().splitlines() if ":" in line
+        )
+        value = fields.get("MemAvailable", fields.get("MemTotal"))
+        return int(value.split()[0]) // 1024 if value else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _postgres_dsn_from_env() -> str | None:
+    required = ("POSTGRES_HOST", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
+    if not all(os.environ.get(key) for key in required):
+        return None
+    import psycopg.conninfo
+
+    return psycopg.conninfo.make_conninfo(
+        host=os.environ["POSTGRES_HOST"],
+        dbname=os.environ["POSTGRES_DB"],
+        user=os.environ["POSTGRES_USER"],
+        password=os.environ["POSTGRES_PASSWORD"],
+        connect_timeout=5,
+    )
+
+
+def resource_aware_workers(
+    cpus: int,
+    *,
+    lock_table_capacity: int | None = None,
+    memory_mb: int | None = None,
+) -> int:
+    """Compute a bounded worker count from CPU, memory, and PostgreSQL lock budget."""
+    cap = max(1, min(MAX_DEFAULT_WORKERS, max(1, cpus)))
+    if memory_mb is not None:
+        memory_cap = max(1, memory_mb // MEMORY_MB_PER_WORKER)
+        cap = min(cap, memory_cap)
+    if lock_table_capacity is not None and lock_table_capacity > 0:
+        lock_cap = max(
+            1,
+            int((lock_table_capacity * TARGET_LOCK_UTILIZATION) // ESTIMATED_LOCKS_PER_WORKER),
+        )
+        cap = min(cap, lock_cap)
+    return max(1, cap)
 
 
 def default_workers() -> int:
     cpus = os.cpu_count() or 1
-    return max(1, min(MAX_DEFAULT_WORKERS, (cpus * 3 + 1) // 2))
+    memory_mb = _available_memory_mb()
+    lock_capacity: int | None = None
+    dsn = _postgres_dsn_from_env()
+    if dsn is not None:
+        lock_capacity = read_postgres_settings(dsn).lock_table_capacity
+    return resource_aware_workers(cpus, lock_table_capacity=lock_capacity, memory_mb=memory_mb)
 
 
 def resolve_workers(cli_workers: int | None) -> int:
@@ -101,6 +173,21 @@ def is_isolated_item(item: pytest.Item) -> bool:
             if "postgres" in argnames:
                 return False
     return True
+
+
+def split_lock_heavy_isolated(
+    isolated_node_ids: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Separate lock-heavy multi-DB tests from parallel Alembic shard tests."""
+    parallel: list[str] = []
+    lock_heavy: list[str] = []
+    for node_id in isolated_node_ids:
+        file_part = node_id.split("::", 1)[0].replace("\\", "/").lstrip("./")
+        if file_part in LOCK_HEAVY_TEST_FILES:
+            lock_heavy.append(node_id)
+        else:
+            parallel.append(node_id)
+    return tuple(parallel), tuple(lock_heavy)
 
 
 class _PartitionCollector:
@@ -176,6 +263,7 @@ def run_pytest_group(
     junit_path: Path,
     cwd: Path,
     extra_args: Sequence[str] = (),
+    env_overrides: dict[str, str] | None = None,
 ) -> GroupResult:
     command = [
         sys.executable,
@@ -190,10 +278,14 @@ def run_pytest_group(
         "--",
         *node_ids,
     ]
+    env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
     started = monotonic()
     completed = subprocess.run(
         command,
         cwd=cwd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -207,6 +299,7 @@ def run_pytest_group(
         duration_s=duration,
         output=completed.stdout,
         counts=parse_junit_counts(junit_path),
+        junit_path=junit_path,
     )
 
 
@@ -234,23 +327,46 @@ def resolve_phase(raw_phase: str | None) -> tuple[str, bool]:
     return raw_phase, raw_phase not in PHASE_SKIP_ISOLATED
 
 
+def _find_leftover_databases(dsn: str, run_id: str) -> tuple[str, ...]:
+    prefix = f"eureka_test_{run_id}_"
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        rows = conn.execute(
+            "SELECT datname FROM pg_database WHERE starts_with(datname, %s) ORDER BY datname",
+            (prefix,),
+        ).fetchall()
+    return tuple(row[0] for row in rows)
+
+
 def run_suite(
     targets: Sequence[str],
     workers: int,
     extra_args: Sequence[str] = (),
+    *,
+    groups: Sequence[str] = (),
+    diagnostics_dir: Path | None = None,
 ) -> int:
     started = monotonic()
     phase, run_isolated = resolve_phase(os.environ.get("EUREKA_SMOKE_PHASE"))
+    run_id = uuid4().hex[:8]
     partition = collect_partition(targets)
     planned_isolated = partition.isolated if run_isolated else ()
     skipped_isolated = 0 if run_isolated else len(partition.isolated)
-    shards = build_shards(planned_isolated, workers)
+    parallel_isolated, lock_heavy_isolated = split_lock_heavy_isolated(planned_isolated)
+    shards = build_shards(parallel_isolated, workers)
     expected_tests = len(partition.serial) + len(planned_isolated)
+
     if run_isolated:
+        heavy_note = (
+            f", {len(lock_heavy_isolated)} lock-heavy isolated serial"
+            if lock_heavy_isolated
+            else ""
+        )
         print(
             f"Integration plan (phase={phase}): {partition.total} collected "
             f"({len(partition.serial)} serial stack, "
-            f"{len(planned_isolated)} isolated across {len(shards)} worker(s))",
+            f"{len(parallel_isolated)} isolated across {len(shards)} worker(s){heavy_note})",
             flush=True,
         )
     else:
@@ -261,63 +377,106 @@ def run_suite(
             flush=True,
         )
 
+    dsn = _postgres_dsn_from_env()
+    sampler = LockSampler(dsn, interval=0.2) if (dsn is not None and run_isolated) else None
+    if sampler is not None:
+        sampler.start()
+
     results: list[GroupResult] = []
+    env_overrides = {"EUREKA_TEST_RUN_ID": run_id}
+    integrity_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="eureka-integration-") as tmpdir:
         tmp = Path(tmpdir)
-        if partition.serial:
-            serial_result = run_pytest_group(
-                "serial",
-                partition.serial,
-                tmp / "serial.xml",
-                cwd=partition.rootdir,
-                extra_args=extra_args,
-            )
-            _print_result(serial_result)
-            results.append(serial_result)
-            if shards and (
-                serial_result.returncode != 0
-                or serial_result.counts is None
-                or serial_result.counts.tests != len(partition.serial)
-                or serial_result.counts.failures != 0
-                or serial_result.counts.errors != 0
-            ):
-                print("Serial stack lane failed; aborting before parallel shards.", flush=True)
-                return 1
+        try:
+            if partition.serial:
+                serial_result = run_pytest_group(
+                    "serial",
+                    partition.serial,
+                    tmp / "serial.xml",
+                    cwd=partition.rootdir,
+                    extra_args=extra_args,
+                    env_overrides=env_overrides,
+                )
+                _print_result(serial_result)
+                results.append(serial_result)
+                if (shards or lock_heavy_isolated) and (
+                    serial_result.returncode != 0
+                    or serial_result.counts is None
+                    or serial_result.counts.tests != len(partition.serial)
+                    or serial_result.counts.failures != 0
+                    or serial_result.counts.errors != 0
+                ):
+                    print("Serial stack lane failed; aborting before parallel shards.", flush=True)
+                    shards = []
+                    lock_heavy_isolated = ()
 
-        if len(shards) == 1:
-            shard_result = run_pytest_group(
-                "shard 1/1",
-                shards[0],
-                tmp / "shard-1.xml",
-                cwd=partition.rootdir,
-                extra_args=extra_args,
-            )
-            _print_result(shard_result)
-            results.append(shard_result)
-        elif len(shards) > 1:
-            with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-                futures = [
-                    pool.submit(
-                        run_pytest_group,
-                        f"shard {index}/{len(shards)}",
-                        shard,
-                        tmp / f"shard-{index}.xml",
-                        partition.rootdir,
-                        extra_args,
-                    )
-                    for index, shard in enumerate(shards, start=1)
-                ]
-                for future in as_completed(futures):
-                    shard_result = future.result()
-                    _print_result(shard_result)
-                    results.append(shard_result)
+            if len(shards) == 1:
+                shard_result = run_pytest_group(
+                    "shard 1/1",
+                    shards[0],
+                    tmp / "shard-1.xml",
+                    cwd=partition.rootdir,
+                    extra_args=extra_args,
+                    env_overrides=env_overrides,
+                )
+                _print_result(shard_result)
+                results.append(shard_result)
+            elif len(shards) > 1:
+                with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+                    futures = [
+                        pool.submit(
+                            run_pytest_group,
+                            f"shard {index}/{len(shards)}",
+                            shard,
+                            tmp / f"shard-{index}.xml",
+                            partition.rootdir,
+                            extra_args,
+                            env_overrides,
+                        )
+                        for index, shard in enumerate(shards, start=1)
+                    ]
+                    for future in as_completed(futures):
+                        shard_result = future.result()
+                        _print_result(shard_result)
+                        results.append(shard_result)
+
+            if lock_heavy_isolated:
+                heavy_result = run_pytest_group(
+                    "isolated-serial",
+                    lock_heavy_isolated,
+                    tmp / "isolated-serial.xml",
+                    cwd=partition.rootdir,
+                    extra_args=extra_args,
+                    env_overrides=env_overrides,
+                )
+                _print_result(heavy_result)
+                results.append(heavy_result)
+        except Exception as exc:
+            integrity_errors.append(f"Test execution failed: {type(exc).__name__}: {exc}")
+        finally:
+            if diagnostics_dir is not None:
+                diagnostics_dir.mkdir(parents=True, exist_ok=True)
+                for xml_file in tmp.glob("*.xml"):
+                    shutil.copy2(xml_file, diagnostics_dir / xml_file.name)
+
+    telemetry = None
+    if sampler is not None:
+        try:
+            telemetry = sampler.stop()
+        except Exception as exc:
+            integrity_errors.append(f"Lock telemetry failed: {exc}")
+    leftover_dbs: tuple[str, ...] = ()
+    if dsn is not None:
+        try:
+            leftover_dbs = _find_leftover_databases(dsn, run_id)
+        except Exception as exc:
+            integrity_errors.append(f"Database cleanup check failed: {exc}")
 
     elapsed = monotonic() - started
     total_tests = 0
     total_failures = 0
     total_errors = 0
     total_skipped = 0
-    integrity_errors: list[str] = []
 
     for result in results:
         if result.returncode != 0:
@@ -337,12 +496,20 @@ def run_suite(
     if total_tests != expected_tests:
         integrity_errors.append(f"total executed {total_tests} != expected {expected_tests}")
 
+    if leftover_dbs:
+        integrity_errors.append(
+            f"leftover test databases for run {run_id}: {', '.join(leftover_dbs)}"
+        )
+
     total_passed = total_tests - total_failures - total_errors - total_skipped
     if run_isolated:
+        heavy_summary = (
+            f", {len(lock_heavy_isolated)} lock-heavy serial" if lock_heavy_isolated else ""
+        )
         print(
             f"Integration summary (phase={phase}): {total_tests}/{partition.total} executed "
-            f"({len(partition.serial)} serial, {len(planned_isolated)} isolated across "
-            f"{len(shards)} worker(s)), {total_passed} passed, {total_skipped} skipped, "
+            f"({len(partition.serial)} serial, {len(parallel_isolated)} isolated across "
+            f"{len(shards)} worker(s){heavy_summary}), {total_passed} passed, {total_skipped} skipped, "
             f"{total_failures} failed, {total_errors} errors in {elapsed:.2f}s",
             flush=True,
         )
@@ -354,6 +521,65 @@ def run_suite(
             f"{total_failures} failed, {total_errors} errors in {elapsed:.2f}s",
             flush=True,
         )
+
+    settings = None
+    if telemetry is not None and dsn is not None:
+        try:
+            settings = read_postgres_settings(dsn)
+        except Exception as exc:
+            integrity_errors.append(f"Lock settings unavailable: {exc}")
+    if settings is not None and telemetry is not None:
+        util = (
+            round((telemetry.peak_total_locks / settings.lock_table_capacity) * 100.0, 2)
+            if settings.lock_table_capacity > 0
+            else 0.0
+        )
+        print(
+            f"PostgreSQL lock telemetry (PG {settings.server_version}): "
+            f"max_locks_per_transaction={settings.max_locks_per_transaction}, "
+            f"max_connections={settings.max_connections}, "
+            f"capacity={settings.lock_table_capacity}, "
+            f"peak_total_locks={telemetry.peak_total_locks} ({util}% of nominal lock budget), "
+            f"peak_single_tx_locks={telemetry.peak_single_tx_locks}, "
+            f"peak_active_connections={telemetry.peak_active_connections}",
+            flush=True,
+        )
+
+    if diagnostics_dir is not None:
+        summary_payload = {
+            "run_id": run_id,
+            "phase": phase,
+            "groups": list(groups),
+            "targets": list(targets),
+            "workers": workers,
+            "duration_s": round(elapsed, 3),
+            "collected": partition.total,
+            "executed": total_tests,
+            "passed": total_passed,
+            "skipped": total_skipped,
+            "failed": total_failures,
+            "errors": total_errors,
+            "leftover_databases": list(leftover_dbs),
+            "integrity_errors": integrity_errors,
+            "postgres_telemetry": {**asdict(telemetry), **asdict(settings)}
+            if telemetry and settings
+            else None,
+            "lanes": [
+                {
+                    "label": res.label,
+                    "assigned": len(res.node_ids),
+                    "returncode": res.returncode,
+                    "duration_s": round(res.duration_s, 3),
+                    "counts": asdict(res.counts) if res.counts is not None else None,
+                }
+                for res in results
+            ],
+        }
+        (diagnostics_dir / "summary.json").write_text(
+            json.dumps(summary_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
     if integrity_errors or total_failures > 0 or total_errors > 0:
         for message in integrity_errors:
             print(f"ERROR: {message}", file=sys.stderr, flush=True)
@@ -369,18 +595,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--workers",
         type=int,
         default=None,
-        help="Parallel worker count for isolated-database tests (default: auto, max 6).",
+        help="Parallel worker count for isolated-database tests (default: resource-aware, max 4).",
+    )
+    parser.add_argument(
+        "--group",
+        action="append",
+        choices=ALL_GROUP_NAMES,
+        default=None,
+        help="Logical WP-00 integration test group(s) to execute.",
+    )
+    parser.add_argument(
+        "--diagnostics-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to write JUnit XMLs and structured JSON summary.",
     )
     parser.add_argument(
         "targets",
         nargs="*",
-        default=["tests/integration"],
-        help="Pytest target paths (default: tests/integration).",
+        default=[],
+        help="Pytest target paths (default: tests/integration unless --group is given).",
     )
     args = parser.parse_args(argv)
     try:
         workers = resolve_workers(args.workers)
-        return run_suite(args.targets, workers)
+        selected_groups = tuple(args.group or ())
+        if selected_groups and args.targets:
+            raise ValueError("Specify either --group or explicit targets, not both")
+        if selected_groups:
+            repo_root = Path(__file__).resolve().parents[1]
+            targets: Sequence[str] = resolve_group_targets(selected_groups, repo_root)
+        else:
+            targets = args.targets or ["tests/integration"]
+        return run_suite(
+            targets,
+            workers,
+            groups=selected_groups,
+            diagnostics_dir=args.diagnostics_dir,
+        )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1

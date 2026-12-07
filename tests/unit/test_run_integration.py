@@ -439,7 +439,15 @@ def test_isolated_never_runs(database: str) -> None:
         encoding="utf-8",
     )
     completed = subprocess.run(
-        [sys.executable, str(RUNNER_PATH), "--workers", "2", str(tmp_path)],
+        [
+            sys.executable,
+            str(RUNNER_PATH),
+            "--workers",
+            "2",
+            "--diagnostics-dir",
+            str(tmp_path / "diag"),
+            str(tmp_path),
+        ],
         cwd=REPO_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -448,6 +456,11 @@ def test_isolated_never_runs(database: str) -> None:
     )
     assert completed.returncode == 1
     assert "SENTINEL_SERIAL_FAILURE" in completed.stdout
+    summary = json.loads((tmp_path / "diag/summary.json").read_text())
+    assert summary["executed"] == 1
+    assert summary["failed"] == 1
+    assert summary["integrity_errors"]
+    assert (tmp_path / "diag/serial.xml").is_file()
     assert not marker.exists()
 
 
@@ -589,3 +602,97 @@ def test_iso_skipped(database: str) -> None:
     assert completed.returncode == 1
     assert "executed 1 != assigned 2" in completed.stdout
     assert "1 isolated skipped as phase-invariant" in completed.stdout
+
+
+def test_resource_aware_workers_bounds_by_cpu_memory_and_lock_budget() -> None:
+    runner = _load_runner()
+    assert runner.resource_aware_workers(16) == 4
+    assert runner.resource_aware_workers(4, lock_table_capacity=6400, memory_mb=8192) == 2
+    assert runner.resource_aware_workers(4, lock_table_capacity=12800, memory_mb=8192) == 4
+    assert runner.resource_aware_workers(8, lock_table_capacity=12800, memory_mb=2048) == 1
+
+
+def test_split_lock_heavy_isolated_separates_disaster_recovery() -> None:
+    runner = _load_runner()
+    parallel, lock_heavy = runner.split_lock_heavy_isolated(
+        [
+            "tests/integration/test_authority.py::test_a",
+            "tests/integration/test_disaster_recovery.py::test_old_pair_keeps_denials[judged]",
+            "tests/integration/test_events.py::test_b",
+        ]
+    )
+    assert parallel == (
+        "tests/integration/test_authority.py::test_a",
+        "tests/integration/test_events.py::test_b",
+    )
+    assert lock_heavy == (
+        "tests/integration/test_disaster_recovery.py::test_old_pair_keeps_denials[judged]",
+    )
+
+
+def test_diagnostics_dir_and_group_target_validation(tmp_path: Path) -> None:
+    _write_synthetic_conftest(tmp_path)
+    (tmp_path / "test_diag.py").write_text(
+        "def test_iso(database: str) -> None:\n    assert database\n",
+        encoding="utf-8",
+    )
+    diag = tmp_path / "diag"
+    env = {k: v for k, v in os.environ.items() if k != "EUREKA_SMOKE_PHASE"}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(RUNNER_PATH),
+            "--workers",
+            "2",
+            "--diagnostics-dir",
+            str(diag),
+            str(tmp_path),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout
+    summary = json.loads((diag / "summary.json").read_text(encoding="utf-8"))
+    assert summary["executed"] == 1
+    assert summary["passed"] == 1
+    assert (diag / "shard-1.xml").is_file()
+
+    conflict = subprocess.run(
+        [sys.executable, str(RUNNER_PATH), "--group", "web-workspace", str(tmp_path)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    assert conflict.returncode == 1
+    assert "Specify either --group or explicit targets" in conflict.stdout
+
+
+def test_memory_budget_uses_available_before_total(tmp_path: Path) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 8192000 kB\nMemAvailable: 1024000 kB\n")
+    runner = _load_runner()
+    assert runner._available_memory_mb(meminfo) == 1000
+    meminfo.write_text("MemTotal: 8192000 kB\n")
+    assert runner._available_memory_mb(meminfo) == 8000
+
+
+def test_sampler_failure_reaches_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_runner()
+    import psycopg
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("sample failure sentinel")
+
+    monkeypatch.setattr(psycopg, "connect", fail)
+    sampler = module.LockSampler("unused", interval=0.01)
+    sampler.start()
+    with pytest.raises(RuntimeError, match="sample failure sentinel"):
+        sampler.stop()
+    assert sampler.samples.samples == 0

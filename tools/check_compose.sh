@@ -86,6 +86,7 @@ for service in api web postgres objects; do
 done
 "${test_stack[@]}" run --rm verify python tools/check_contracts.py
 "${test_stack[@]}" run --rm verify alembic current --check-heads
+"${test_stack[@]}" run --rm verify python tools/measure_pg_locks.py --workers 4 --iterations 2
 # Preserve due work across a real private scanner outage. The recreated service must drain it.
 "${test_stack[@]}" stop recovery
 "${test_stack[@]}" run --rm -e EUREKA_SMOKE_PHASE=write verify
