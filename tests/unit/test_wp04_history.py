@@ -545,6 +545,22 @@ def test_legacy_proposal_starts_at_or_after_the_first_reservation(
             reconcile(pg, pg)
 
 
+@pytest.mark.parametrize("error", ["after_send", "missing_reservation", "confirmed_at_reservation"])
+def test_submission_requires_an_existing_durable_reservation(error: str) -> None:
+    data, evidence = orca_history()
+    first = data["records"][0]
+    if error == "after_send":
+        first["recorded_at"] = "2026-01-01T00:00:30Z"
+    elif error == "missing_reservation":
+        first["bounded_study"]["turn"] = data["records"][1]["bounded_study"]["turn"].copy()
+        first["recorded_at"] = "2026-01-01T00:01:00Z"
+    else:
+        first["bounded_study"]["turn"]["confirmed_submissions"] = 1
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="reservation"):
+        reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+
+
 def test_delayed_legacy_settlement_is_recorded_without_running_an_experiment() -> None:
     data = history()
     data["records"] = data["records"][:2]

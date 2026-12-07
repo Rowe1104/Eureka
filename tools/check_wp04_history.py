@@ -133,6 +133,7 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
     first = pg.records[0].bounded_study
     assert isinstance(first, OrcaStudy)
     prior: OrcaTurnReceipt | None = None
+    reservation_recorded_at = None
     accepted: Proposal | None = None
     for index, record in enumerate(pg.records):
         study = record.bounded_study
@@ -146,6 +147,15 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 raise ValueError("reservation outside the authorized window")
             if turn.ended_at is not None and turn.ended_at < turn.reserved_at:
                 raise ValueError("completion predates reservation")
+            if reservation_recorded_at is None:
+                if (
+                    turn.state != "reserved"
+                    or turn.confirmed_submissions == 1
+                    or record.recorded_at is None
+                    or not turn.reserved_at <= record.recorded_at < study.permission.deadline
+                ):
+                    raise ValueError("missing or untimely durable reservation")
+                reservation_recorded_at = record.recorded_at
         if prior is not None and prior.slots_consumed:
             if (
                 turn.slots_consumed != 1
@@ -230,11 +240,11 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 raise ValueError("missing or duplicate host-to-Orca submission")
             for attempt in attempts:
                 if (
-                    prior.reserved_at is None
-                    or not prior.reserved_at <= attempt < first.permission.deadline
+                    reservation_recorded_at is None
+                    or not reservation_recorded_at <= attempt < first.permission.deadline
                     or (prior.ended_at is not None and attempt > prior.ended_at)
                 ):
-                    raise ValueError("submission outside the authorized window")
+                    raise ValueError("submission outside the durable reservation window")
     return {
         "slots_consumed": prior.slots_consumed,
         "confirmed_submissions": prior.confirmed_submissions,
