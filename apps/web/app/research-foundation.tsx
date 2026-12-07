@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { boundedStudyFor, hasBoundedStudy } from "./bounded-study";
+import { BoundedStudyView, useStudyEventLabel } from "./bounded-study-view";
 import { isRow } from "./data";
 import { useEssence } from "./essence";
 import {
@@ -52,6 +54,14 @@ function RecordPayload({
   caption: string;
 }) {
   const { t } = useEssence();
+  if (hasBoundedStudy(record)) {
+    const study = boundedStudyFor(record);
+    return study ? (
+      <BoundedStudyView study={study} />
+    ) : (
+      <p>{t("Study details unavailable", "研究详情暂缺")}</p>
+    );
+  }
   const discovery = discoveryFor(record);
   if (record.kind === "experiment_plan") {
     const fields = { ...record.payload };
@@ -220,6 +230,7 @@ function FoundationView({
   setGoal: (goal: string | undefined) => void;
 }) {
   const { t } = useEssence();
+  const studyEventLabel = useStudyEventLabel();
   const [read, setRead] = useState({ count: 1, locate: null as string | null });
   const [trail, setTrail] = useState<string[]>([]);
   const [data, setData] = useState<Awaited<
@@ -284,6 +295,23 @@ function FoundationView({
   }
 
   function recordLabel(record: Version) {
+    if (hasBoundedStudy(record)) {
+      const study = boundedStudyFor(record);
+      return (
+        <>
+          {studyEventLabel(study?.event)}
+          {study?.round_number !== undefined && (
+            <>
+              {" "}
+              · {t("Round", "轮次")} {study.round_number}
+            </>
+          )}
+          {" · "}
+          {t("Revision", "修订")} {record.revision}
+          {record.withdrawn && <> · {t("Withdrawn", "已撤回")}</>}
+        </>
+      );
+    }
     const discovery = discoveryFor(record);
     const disposition = record.payload.disposition;
     const review =
@@ -327,7 +355,23 @@ function FoundationView({
   }
 
   const records = data ? [...data.records.values()] : [];
-  const discoveries = records.filter(discoveryFor);
+  const boundedRecords = records.filter(hasBoundedStudy);
+  const discoveries = records.filter(
+    (r) => !hasBoundedStudy(r) && discoveryFor(r),
+  );
+  const selectedStudy = selected && boundedStudyFor(selected);
+  const previousStudy = selectedStudy?.previous_version_ref;
+  const following =
+    selected && selectedStudy?.run_ref
+      ? boundedRecords.filter((record) => {
+          const study = boundedStudyFor(record);
+          return (
+            study &&
+            study.run_ref === selectedStudy.run_ref &&
+            study.previous_version_ref === selected.version_ref
+          );
+        })
+      : [];
   const revisions = selected
     ? records
         .filter(
@@ -407,6 +451,31 @@ function FoundationView({
                 record={selected}
                 caption={kindLabel(selected.kind)}
               />
+              {previousStudy && (
+                <p>
+                  {data.records.has(previousStudy) || data.more ? (
+                    <button
+                      className="link"
+                      onClick={() => open(previousStudy)}
+                    >
+                      {t("Open previous study event", "查看上一研究事件")} ·{" "}
+                      {previousStudy}
+                    </button>
+                  ) : (
+                    <>
+                      {t("Previous study event", "上一研究事件")} ·{" "}
+                      <code>{previousStudy}</code> ·{" "}
+                      {t("Version unavailable", "版本不可见")}
+                    </>
+                  )}
+                </p>
+              )}
+              {following.length > 0 && (
+                <>
+                  <h4>{t("Following study events", "后续研究事件")}</h4>
+                  {versionList(following)}
+                </>
+              )}
               {selected.source_refs.length > 0 && (
                 <Grid
                   rows={selected.source_refs}
@@ -525,9 +594,18 @@ function FoundationView({
                   {versionList(discoveries)}
                 </section>
               )}
+              {boundedRecords.length > 0 && (
+                <section>
+                  <h4>{t("Bounded study events", "有界研究事件")}</h4>
+                  {versionList(boundedRecords)}
+                </section>
+              )}
               {Object.keys(kinds).map((kind) => {
                 const matches = records.filter(
-                  (record) => record.kind === kind && !discoveryFor(record),
+                  (record) =>
+                    record.kind === kind &&
+                    !hasBoundedStudy(record) &&
+                    !discoveryFor(record),
                 );
                 return (
                   matches.length > 0 && (
@@ -539,7 +617,9 @@ function FoundationView({
                 );
               })}
               {versionList(
-                records.filter((r) => !Object.hasOwn(kinds, r.kind)),
+                records.filter(
+                  (r) => !Object.hasOwn(kinds, r.kind) && !hasBoundedStudy(r),
+                ),
               )}
             </>
           )}
