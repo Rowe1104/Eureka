@@ -129,7 +129,7 @@ def write_json(path: Path, data: dict[str, Any], *, public: bool = False) -> Non
     os.replace(handle.name, path)
 
 
-def configure_networks(slot: Path) -> None:
+def configure_networks(slot: Path, project: str) -> None:
     """Optional host IPAM override; the exact five networks stay owned by the slot."""
     configured = os.environ.get("EUREKA_PREVIEW_IPV4_POOL")
     if not configured:
@@ -148,6 +148,29 @@ def configure_networks(slot: Path) -> None:
     ]
     for block in pool.subnets(new_prefix=24):
         if any(block.overlaps(route) for route in busy):
+            continue
+        # Docker atomically creates a named volume or returns the existing one. The owner
+        # label of the first creator is immutable, including across OS users and PR locks.
+        reservation = f"eureka-preview-ipam-{int(block.network_address):08x}"
+        run(
+            *DOCKER,
+            "volume",
+            "create",
+            "--label",
+            f"eureka.preview.ipam-owner={project}",
+            reservation,
+            capture=True,
+        )
+        owner = run(
+            *DOCKER,
+            "volume",
+            "inspect",
+            "--format",
+            '{{index .Labels "eureka.preview.ipam-owner"}}',
+            reservation,
+            capture=True,
+        )
+        if owner != project:
             continue
         names = ("database", "storage", "vault", "frontend", "arp-ingress")
         nets = {
@@ -234,7 +257,7 @@ def prepare(
         slot / "owner.json",
         dict(project=project, port=port, run_id=run_id, candidate=ids["tested_candidate_sha"]),
     )
-    configure_networks(slot)
+    configure_networks(slot, project)
     src = slot / "src"
     src.mkdir()
     extract_candidate(gh_api("tarball/" + ids["tested_candidate_sha"]), src)
@@ -559,6 +582,20 @@ def remove_slot(slot: Path) -> None:
         tag = f"{owner['project']}-{component}:{owner['candidate']}"
         if run(*DOCKER, "image", "ls", "-q", tag, capture=True):
             run(*DOCKER, "image", "rm", tag)
+    # A crash can leave a claim even before the network file or env has been written.
+    claims = run(
+        *DOCKER,
+        "volume",
+        "ls",
+        "-q",
+        "--filter",
+        f"label=eureka.preview.ipam-owner={owner['project']}",
+        capture=True,
+    ).splitlines()
+    for claim in claims:
+        if not re.fullmatch(r"eureka-preview-ipam-[0-9a-f]{8}", claim):
+            raise ValueError("Unexpected Preview IPAM reservation name")
+        run(*DOCKER, "volume", "rm", claim, capture=True)
     shutil.rmtree(slot)
 
 

@@ -205,24 +205,45 @@ def test_optional_slot_networks_preserve_service_topology_and_avoid_host_routes(
     monkeypatch.syspath_prepend(str(TOOLS))
     preview = importlib.import_module("private_preview")
     monkeypatch.delenv("EUREKA_PREVIEW_IPV4_POOL", raising=False)
-    preview.configure_networks(tmp_path)
+    preview.configure_networks(tmp_path, "one")
     target = tmp_path / "compose.networks.json"
     assert not target.exists()
-    monkeypatch.setattr(preview, "run", lambda *a, **kw: '[{"dst":"default"},{"dst":"10.217.0.7"}]')
+    claims: dict[str, str] = {}
+
+    def docker_or_routes(*args: str, **kwargs: bool) -> str:
+        if args[0] == "ip":
+            return '[{"dst":"default"},{"dst":"10.217.0.7"}]'
+        if "create" in args:
+            claims.setdefault(args[-1], args[-2].split("=", 1)[1])
+            return args[-1]
+        return claims[args[-1]]
+
+    monkeypatch.setattr(preview, "run", docker_or_routes)
     monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "10.217.0.0/23")
-    preview.configure_networks(tmp_path)
+    preview.configure_networks(tmp_path, "one")
     networks = json.loads(target.read_text())["networks"]
     assert set(networks) == {"database", "storage", "vault", "frontend", "arp-ingress"}
     assert {row["ipam"]["config"][0]["subnet"] for row in networks.values()} == {
         f"10.217.1.{i}/27" for i in (0, 32, 64, 96, 128)
     }
     assert all(set(row) == {"ipam"} for row in networks.values())
+    # Another PR sees the same host routes while the first PR's images are still building.
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(ValueError, match="No unrouted"):
+        preview.configure_networks(other, "two")
+    assert not (other / "compose.networks.json").exists()
+    monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "10.217.0.0/22")
+    preview.configure_networks(other, "two")
+    net = json.loads((other / "compose.networks.json").read_text())["networks"]["frontend"]
+    assert net["ipam"]["config"][0]["subnet"] == "10.217.2.96/27"
+    assert set(claims.values()) == {"one", "two"}
     monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "10.217.0.0/24")
     with pytest.raises(ValueError, match="No unrouted"):
-        preview.configure_networks(tmp_path)
+        preview.configure_networks(tmp_path, "one")
     monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "8.8.8.0/24")
     with pytest.raises(ValueError, match="RFC 1918"):
-        preview.configure_networks(tmp_path)
+        preview.configure_networks(tmp_path, "one")
 
 
 def test_live_branch_tip_invalidates_cached_merge_candidate(
