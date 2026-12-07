@@ -129,6 +129,13 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
     result = os.environ["PARTS_RESULT"]
     if os.environ["PLAN_RESULT"] != "success" or required not in {"true", "false"}:
         raise ValueError("Missing successful L2 plan")
+    # The image-path assertion moved out of the full stack into validate.
+    # S0 Compose is required on main and must still propagate its failure.
+    doc_image = os.environ["DOC_IMAGE"]
+    if doc_image not in {"true", "false"} or (
+        doc_image == "true" and os.environ["VALIDATE_RESULT"] != "success"
+    ):
+        raise ValueError("Missing successful verify image path check")
     if required == "false":
         if result != "skipped":
             raise ValueError("Unexpected Compose result for inapplicable L2")

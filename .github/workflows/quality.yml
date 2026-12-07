@@ -244,7 +244,7 @@ jobs:
   compose:
     name: S0 Compose
     if: always()
-    needs: [plan, compose_parts]
+    needs: [plan, contracts, compose_parts]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -259,6 +259,8 @@ jobs:
           merge-multiple: true
       - env:
           PLAN_RESULT: ${{ needs.plan.result }}
+          DOC_IMAGE: ${{ needs.plan.outputs.doc_image }}
+          VALIDATE_RESULT: ${{ needs.contracts.result }}
           RUN_L2: ${{ needs.plan.outputs.run_l2 }}
           PARTS_RESULT: ${{ needs.compose_parts.result }}
           COMPOSE_LANES: ${{ needs.plan.outputs.compose_lanes }}

@@ -149,6 +149,7 @@ def test_compose_join_requires_each_lane_on_same_candidate(
         base_sha="base",
     )
     monkeypatch.setenv("PLAN_RESULT", "success")
+    monkeypatch.setenv("DOC_IMAGE", "false")
     monkeypatch.setenv("PARTS_RESULT", "success")
     monkeypatch.setenv("RUN_L2", "true")
     monkeypatch.setenv("COMPOSE_LANES", json.dumps(lanes))
@@ -166,6 +167,13 @@ def test_compose_join_requires_each_lane_on_same_candidate(
         with pytest.raises(ValueError, match="Missing"):
             stage.verify_compose(tmp_path, ids)
     monkeypatch.setenv("RUN_L2", "false")
+    stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("DOC_IMAGE", "true")
+    for result in ("failure", "cancelled", "skipped"):
+        monkeypatch.setenv("VALIDATE_RESULT", result)
+        with pytest.raises(ValueError, match="image path"):
+            stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("VALIDATE_RESULT", "success")
     stage.verify_compose(tmp_path, ids)
     monkeypatch.setenv("PLAN_RESULT", "failure")
     with pytest.raises(ValueError, match="plan"):
