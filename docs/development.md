@@ -210,3 +210,20 @@ Draft 和手动验证的执行结果使用 `Preflight` 名称。合并按 Ready 
 普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
 
 Web 入口测试文件单独修改时运行 Web 组件检查。已列入影响表的 Studio 展示文件运行 Web 检查、真实数据库的 Web workspace L1，以及只启动 Web 容器的 `bash tools/check_compose.sh web-smoke`。该冒烟访问 `/studio` 并读取实际返回的样式表。混合变更叠加相应检查。未知路径、共享运行时、迁移、权限或 CI 编排改动保留完整三阶段和适用科研场景。发布候选标签、常规手动运行与本地 `bash tools/check_compose.sh` 保留完整入口。
+
+## WP-04 有限本地研究对象
+
+在新的独立私有部署完成迁移、对象桶准备后，使用上方私有 Compose 命令数组初始化获准目标。设置 `GOAL` 为操作者获准的上层目标文本，`PROJECT` 取引导回执。保留原部署以及数据库和源对象卷。
+
+```bash
+"${private[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --bounded-goal "$GOAL"
+"${private[@]}" --profile study up -d worker private-study
+"${private[@]}" exec -T private-study python -m eureka.private_study status
+"${private[@]}" exec -T private-workspace python -m eureka.private_bounded "$PROJECT"
+```
+
+Research Worker 投递 Goal.Created 后，宿主在已批准的开发输入上实际执行固定插入排序，记录比较次数。最后一条命令通过同一宿主重读或续办。每条记录在 `research_foundation(goal).records[].payload.bounded_study` 有精确版本、上一版本、轮次及处置。完整计量视图要求有不受预算范围限制的 operations_read，并具有来源读取权限。正常产品入口当前落在 `product_coverage_unavailable`，未发送回执记录本请求 0 次使用，产品全局累计用量未知。
+
+工程验证通过进程内替身提交结构化问题、区分预测和有限试验输入。排序程序实际执行；宿主按观测计算独立判别，把负结果或未区分结果带入后续输入。工程用量在同一数据库跨项目和进程累计，首笔预留后 30 分钟到期，上限 8 次。未知发送占用原槽位，新进程只按原请求查回执。运行 `python -m pytest -q tests/integration/test_bounded_host.py tests/unit/test_bounded_study.py` 需独立 PostgreSQL 和版本化 S3。停止使用 `"${private[@]}" stop private-study`，同一部署重新启动可接续。已有研究记录或用量流水时，m022 拒绝降级，应保留数据并向前修复。
+
+在 Windows 执行 `python tools/probe_codex_request_bound.py` 可用本机 Codex 和空身份在回环替身上复测。0.174.0 在关闭传输重试、Shell、插件和多 Agent 等能力后，正常完成、流断开、未知工具调用三种响应分别观测到 1、1、2 个推理 POST。原生 Orca 会话可读回答，Codex 可以读取计划及额度窗口，但目前这个入口不能在实际模型请求粒度硬封止。普通订阅用量、可用 credits 和自动充值需分别核对。暂不向产品通道发送观测。正式科研与留出由后续授权控制。[Codex 配置](https://developers.openai.com/codex/config-reference/) [订阅内用量与 credits](https://help.openai.com/en/articles/12642688)

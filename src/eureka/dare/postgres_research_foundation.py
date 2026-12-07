@@ -23,6 +23,7 @@ from eureka.dare.postgres import (
 )
 from eureka.dare.research_foundation import (
     CodeSnapshot,
+    ContextManifest,
     EvidenceProfile,
     ExperimentPlan,
     ManifestReceipt,
@@ -81,6 +82,8 @@ class PostgresResearchFoundation(PostgresAuthority):
             )
 
     def record_research_version(self, ctx: CommandContext, draft: ResearchDraft) -> UUID:
+        if isinstance(draft.payload, ContextManifest) and draft.payload.bounded_study is not None:
+            raise Rejected("bounded_host_required")
         if isinstance(draft.payload, ResearchManifest):
             raise Rejected("host_freeze_required")
         return self._record(ctx, draft, "record_research_version")
