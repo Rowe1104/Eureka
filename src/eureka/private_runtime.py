@@ -11,14 +11,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from os import environ
-from pathlib import Path
 from typing import Literal
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
 import psycopg
 import uvicorn
-import yaml  # type: ignore[import-untyped]
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from botocore.exceptions import BotoCoreError, ClientError
@@ -295,31 +293,15 @@ def create_private_apps(
     api, storage = create_offline_apps(
         arp, CONTRACT, origin, objects_origin, evidence=evidence, reads=reads, governance=governance
     )
-    status_reader: Callable[[], dict[str, object]] | None = None
-    if environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
-        build_file = Path("/run/eureka-preview/build.json")
-        protocol_version = str(yaml.safe_load(CONTRACT.read_bytes())["info"]["version"])
-
-        def preview_status() -> dict[str, object]:
-            build = PreviewBuild.model_validate_json(build_file.read_bytes())
-            deployment.check()
-            return dict(
-                **build.model_dump(mode="json"),
-                migration=", ".join(sorted(deployment.heads)),
-                protocol=f"ARP {protocol_version}",
-                status="ready",
-            )
-
-        status_reader = preview_status
-
+    synthetic_preview = environ.get("EUREKA_PRIVATE_PREVIEW") == "1"
     workspace = create_workspace(
         studio_reads,
         arp,
         evidence,
         governance,
         identities,
-        participation_url=None if status_reader else f"{origin}/participate",
-        preview_status=status_reader,
+        participation_url=None if synthetic_preview else f"{origin}/participate",
+        synthetic_preview=synthetic_preview,
     )
     for app in (api, storage, workspace):
         app.add_api_route("/healthz", health)
