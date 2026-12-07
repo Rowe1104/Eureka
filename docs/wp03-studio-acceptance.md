@@ -41,3 +41,13 @@ python3 "$OPERATOR" stop --pr "$PR"
 ```
 
 同一 PR 有两个经验证的 WP-03 slot 时，用 `rollback --pr "$PR"` 回退。核对部署回执中的旧 run、候选、项目和镜像后，从该 slot 按 `export_mechanism_preview.py PROJECT CANDIDATE --restored` 导出，与旧导出比较，再次回退返回新 slot。存储和访问边界沿用 [Preview 运行手册](development.md#在本机预览已验证的-pr)。实测候选、回执及结果随最终 PR 登记。
+
+## 隔离 Development 联调
+
+2026-12-07，A `e35c58d` 与 B `567a1ff` 的本地组合树 `a42da5a7` 启动正常宿主，m021 升级、实验执行及 PG/S3 重放通过。Studio 获准的目标详情漏掉了两份已持久化回执。结果授权查询返回空元组，原布尔判断跳过了已存在的授权。证据保存在执行者工作区 `.local/wp03b/`。
+
+采用 A `016b630df232bfb5ed3f5dad1dd91b07f92ef111` 与 B `28502438ae292b153fd0d2ec896b04b1027bfc0c`，本地组合树 `85140cc491ed8b30b594d48670516120123d8e09` 在独立 Compose 项目 `eureka-wp03b-local-5eb6f224-da9` 通过相同步骤。`/workspace` 与 PG/S3 对账匹配 1 个目标、10 个版本、4 份来源和同一 Manifest 的 2 份结果回执。主试和复验各收到 150/150 观测，各有 30 个有效独立单位，效应均为 1.0，区间均为 `[0.5040914429646035, 1.0]`。宿主回执和 PG/S3 导出重放前后逐字一致。两份回执的产品模型费用为零，判断限定于冻结的合成有限输入族。
+
+Chrome `158.0.8127.108` 从目标经计划、假设、审查、冻结 Manifest、两份回执分别到达精确私有 Finding。逐项核对冻结分配、300 条原始观测、来源版本和效应字段，退出、刷新及非法码拒绝通过。HTTP 负例返回 401（非法访问码）和 404（当前项目中不存在的目标引用）。在独立 PG/S3 项目对同一组合运行 `python -m pytest -q tests/integration/test_counter_intervention.py tests/integration/test_research_foundation.py tests/integration/test_research_reads.py`，10/10 通过，含未获结果授权的主体及撤销授权。
+
+私有证据目录 `.local/wp03b/a-fixed/` 保存源码组合标识、启动命令、镜像、对账和截图。PG/S3 导出摘要 `80dcbb0c0e0224cc33d71da01897cd26f68012238bbe768aa4bca1f1ae86afcc`，六图索引 `browser-local/browser.json` 摘要 `1b6c1e29560a035b4c9d20e3ff019e7b0538261de636b0862cd9863d7be728b8`。正式 GitHub Gate 绑定的 Preview 和双 slot 回退结果按后续实测单独登记。

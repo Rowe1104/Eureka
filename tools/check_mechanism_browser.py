@@ -25,9 +25,17 @@ def check_run(export: Row, command: Row) -> None:
         ("hypothesis_ref", "mechanism_hypothesis"),
         ("plan_ref", "experiment_plan"),
         ("manifest_ref", "research_manifest"),
+        ("finding_ref", "research_finding"),
     ):
         if versions.get(command[key]) != kind:
             raise ValueError(f"Missing command version {key} in persistence")
+    (finding,) = [r for r in goal["records"] if r["version_ref"] == command["finding_ref"]]
+    if (
+        finding["publication_state"] != "private"
+        or {"role": "research_manifest", "version_ref": command["manifest_ref"]}
+        not in finding["links"]
+    ):
+        raise ValueError("Finding lacks the private publication state or exact Manifest link")
     cohorts = {}
     for receipt in goal["receipts"]:
         if receipt["manifest_version_ref"] != command["manifest_ref"]:
@@ -72,10 +80,15 @@ def check_grid(table: Locator, rows: list[Row], keys: tuple[str, ...]) -> None:
             check_cell(cell, expected[key])
 
 
-def navigate(page: Page, output: Path, export: Row) -> Row:
+def navigate(page: Page, output: Path, export: Row, command: Row) -> Row:
     (goal,) = export["goals"]
     records = {row["version_ref"]: row for row in goal["records"]}
-    receipts = [r for r in goal["receipts"] if r["payload"].get("counter_result")]
+    receipts = [
+        r
+        for r in goal["receipts"]
+        if r["manifest_version_ref"] == command["manifest_ref"]
+        and r["payload"].get("counter_result")
+    ]
     if not receipts:
         raise ValueError("The selected synthetic project has no persisted counter results")
     screenshots = {}
@@ -191,14 +204,22 @@ def navigate(page: Page, output: Path, export: Row) -> Row:
         else:
             expect(run.get_by_text("No observations were recorded.", exact=True)).to_be_visible()
         shot(f"receipt-{receipt['receipt_ref']}")
+        finding_ref = command["finding_ref"]
+        follow(finding_ref)
+        check_fields(
+            page.get_by_role("table", name="Research finding", exact=True),
+            records[finding_ref]["payload"],
+        )
+        shot(f"finding-{finding_ref}")
         paths.append(
             {
                 "plan": plan_ref,
                 "manifest": manifest["version_ref"],
                 "receipt": receipt["receipt_ref"],
+                "finding": finding_ref,
             }
         )
-        for _ in range(2):
+        for _ in range(3):
             page.get_by_role("button", name="Back", exact=True).click()
         expect(index).to_be_visible()
     return {"paths": paths, "screenshots": screenshots}
@@ -216,7 +237,8 @@ def main() -> None:
     if not code or not 1024 <= args.port <= 65535:
         parser.error("Pipe the synthetic browser code and supply a loopback port")
     export = json.loads(args.export.read_bytes())
-    check_run(export, json.loads(args.receipt.read_bytes()))
+    command = json.loads(args.receipt.read_bytes())
+    check_run(export, command)
     args.out.mkdir(parents=True, exist_ok=False)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=str(args.chromium))
@@ -228,7 +250,7 @@ def main() -> None:
         login.press("Enter")
         expect(page.locator(".studio .byline")).to_contain_text(export["project_id"])
         expect(page.locator(".studio .byline")).to_contain_text("Synthetic data")
-        report = navigate(page, args.out, export)
+        report = navigate(page, args.out, export, command)
         page.locator(".byline button").click()
         expect(login).to_be_visible()
         page.reload()
