@@ -1,10 +1,17 @@
 """Private WP-04 host projections and proposal-only model boundary."""
 
 from datetime import datetime
-from typing import Annotated, Literal, Protocol, Self
+from typing import Annotated, Literal, Protocol, Self, runtime_checkable
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from eureka.research_sdk.bounded_sort import Order
 
@@ -14,7 +21,7 @@ Nonnegative = Annotated[int, Field(strict=True, ge=0)]
 
 
 class Frozen(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
 
 
 class Trial(Frozen):
@@ -67,6 +74,13 @@ class UsageReceipt(Frozen):
     output_tokens: Nonnegative | None
     incremental_cost: Literal[0] | None
 
+    @field_validator("incremental_cost", mode="before")
+    @classmethod
+    def explicit_zero(cls, value: object) -> object:
+        if value is not None and type(value) is not int:
+            raise ValueError("cost requires an integer amount or explicit unknown")
+        return value
+
     @model_validator(mode="after")
     def metered(self) -> Self:
         if self.disposition == "settled" and (
@@ -98,6 +112,13 @@ class ModelReply(Frozen):
 
 class ResearchChannel(Protocol):
     def propose(self, request_ref: UUID, context: ModelInput) -> ModelReply: ...
+
+
+@runtime_checkable
+class ReceiptLookup(Protocol):
+    def lookup(self, request_ref: UUID) -> ModelReply | None:
+        """Read the original receipt without dispatching another request."""
+        ...
 
 
 class Observed(Frozen):

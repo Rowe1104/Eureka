@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from eureka.dare.bounded_contracts import BoundedStudy
 from eureka.dare.counter_contracts import CounterPanel, CounterResult
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
@@ -133,6 +134,7 @@ class ContextManifest(Contract):
     exposure: Text
     limit: int = Field(strict=True, ge=1)
     discovery: Discovery | None = Field(default=None, exclude_if=lambda value: value is None)
+    bounded_study: BoundedStudy | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HypothesisReview(Contract):
