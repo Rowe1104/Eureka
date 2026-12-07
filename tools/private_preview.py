@@ -338,13 +338,15 @@ def isolation(current: Path, control: Path) -> dict[str, Any]:
         ]
         if len(set(ids)) != 2 or not all(re.fullmatch("[0-9a-f-]{36}", s) for s in ids):
             raise ValueError("Expected independent single-project data sets")
-        foreign = dict(
-            line.split("=", 1) for line in (control / "preview.env").read_text().splitlines()
-        )
-        secrets_for_test = {
-            k: foreign[k].strip("'")
-            for k in ("POSTGRES_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY")
-        }
+        credentials = {}
+        for name, slot in (("local", current), ("foreign", control)):
+            env = dict(
+                line.split("=", 1) for line in (slot / "preview.env").read_text().splitlines()
+            )
+            credentials[name] = {
+                k: env[k].strip("'")
+                for k in ("POSTGRES_USER", "POSTGRES_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY")
+            }
         # Stream temporary synthetic credentials to the isolated checker, never pass them as CLI arguments.
         container = stack(current, "ps", "-q", "private-workspace", capture=True)
         check = """
@@ -353,19 +355,26 @@ import boto3, psycopg
 from botocore.exceptions import ClientError
 from eureka.private_config import PrivateConfig, Connections
 from psycopg.conninfo import make_conninfo
-creds = json.load(sys.stdin)
+pair = json.load(sys.stdin)
 dsn = Connections.runtime(PrivateConfig.load()).pg
+def connect(creds):
+    return psycopg.connect(make_conninfo(dsn, user=creds["POSTGRES_USER"],
+                                        password=creds["POSTGRES_PASSWORD"]))
+def store(creds):
+    return boto3.client("s3",endpoint_url=os.environ["S3_ENDPOINT"],region_name="us-east-1",
+                        aws_access_key_id=creds["S3_ACCESS_KEY"],aws_secret_access_key=creds["S3_SECRET_KEY"])
+with connect(pair["local"]) as conn:
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+store(pair["local"]).list_buckets()
 try:
-    psycopg.connect(make_conninfo(dsn, password=creds["POSTGRES_PASSWORD"])).close()
+    connect(pair["foreign"]).close()
 except psycopg.OperationalError as exc:
     if "password authentication failed" not in str(exc):
         raise RuntimeError("Unexpected database refusal") from None
 else:
     raise RuntimeError("Foreign database credential accepted")
-s3 = boto3.client("s3",endpoint_url=os.environ["S3_ENDPOINT"],region_name="us-east-1",
-                  aws_access_key_id=creds["S3_ACCESS_KEY"],aws_secret_access_key=creds["S3_SECRET_KEY"])
 try:
-    s3.list_buckets()
+    store(pair["foreign"]).list_buckets()
 except ClientError as exc:
     if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 403:
         raise RuntimeError("Unexpected object-store refusal") from None
@@ -374,7 +383,7 @@ else:
 """
         subprocess.run(
             [*DOCKER, "exec", "-i", container, "python", "-c", check],
-            input=json.dumps(secrets_for_test),
+            input=json.dumps(credentials),
             text=True,
             check=True,
         )
@@ -397,6 +406,7 @@ else:
         return dict(
             environment="disposable synthetic control",
             project_ids=ids,
+            local_database_and_storage_passed=True,
             database_denied=True,
             object_store_denied=True,
             browser_denied=True,
