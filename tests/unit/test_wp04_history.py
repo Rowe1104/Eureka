@@ -135,3 +135,39 @@ def test_recompute_even_when_exports_agree(problem: str) -> None:
     same = Snapshot.model_validate(data)
     with pytest.raises(ValueError):
         reconcile(same, same)
+
+
+@pytest.mark.parametrize("drift", [None, "channel", "account_ref", "model", "disposition"])
+def test_same_key_unknown_reconciles_once_without_a_second_dispatch(drift: str | None) -> None:
+    data = history()
+    records = data["records"]
+    proposed = records[1]["bounded_study"]
+    settled = proposed["detail"]["receipt"]
+    settled["channel"] = "product_gpt"
+    initial = {**settled, "disposition": "unknown", "incremental_cost": None}
+    waiting = {
+        **proposed,
+        "permission": {**proposed["permission"], "status": "covered"},
+        "detail": {
+            "event": "waiting",
+            "reason": "receipt lost",
+            "restart_condition": "trusted receipt",
+            "receipt": initial,
+        },
+    }
+    # Revocation after the dispatch cannot prevent recording its actual cost.
+    proposed["permission"]["status"] = "blocked"
+    proposed["previous_version_ref"] = ref(50)
+    records.insert(1, {"version_ref": ref(50), "bounded_study": waiting})
+    if drift == "disposition":
+        initial.update(disposition="settled", incremental_cost=0)
+    elif drift:
+        initial[drift] = "engineering_double" if drift == "channel" else "other"
+    snapshot = Snapshot.model_validate(data)
+    if drift:
+        with pytest.raises(ValueError, match="invalid receipt transition"):
+            reconcile(snapshot, snapshot)
+    else:
+        counts = reconcile(snapshot, snapshot)
+        assert counts["product_gpt_settled"] == counts["product_gpt_reconciled"] == 1
+        assert counts["product_gpt_unknown"] == counts["engineering_double_settled"] == 0

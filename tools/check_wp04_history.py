@@ -9,7 +9,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from eureka.dare.bounded_contracts import BoundedStudy, Judged, Observed, Proposed, Waiting
+from eureka.dare.bounded_contracts import (
+    BoundedStudy,
+    Judged,
+    Observed,
+    Proposed,
+    UsageReceipt,
+    Waiting,
+)
 
 
 class Record(BaseModel):
@@ -61,11 +68,13 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
         engineering_double_settled=0,
         engineering_double_unknown=0,
         engineering_double_not_sent=0,
+        engineering_double_reconciled=0,
         product_gpt_settled=0,
         product_gpt_unknown=0,
         product_gpt_not_sent=0,
+        product_gpt_reconciled=0,
     )
-    requests: set[UUID] = set()
+    requests: dict[UUID, UsageReceipt] = {}
     previous_proposal: Proposed | None = None
     for record in pg.records:
         study = record.bounded_study
@@ -97,12 +106,25 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
             else:
                 totals["waits"] += 1
             if receipt is not None:
-                if receipt.request_ref in requests:
-                    raise ValueError("request accounted on multiple transitions")
-                requests.add(receipt.request_ref)
-                if receipt.channel == "product_gpt" and receipt.disposition != "not_sent":
+                prior = requests.get(receipt.request_ref)
+                if prior is not None:
+                    if (
+                        prior.disposition != "unknown"
+                        or receipt.disposition != "settled"
+                        or prior.channel != receipt.channel
+                        or (
+                            prior.account_ref is not None
+                            and prior.account_ref != receipt.account_ref
+                        )
+                        or (prior.model is not None and prior.model != receipt.model)
+                    ):
+                        raise ValueError("invalid receipt transition for the same request")
+                    totals[f"{receipt.channel}_unknown"] -= 1
+                    totals[f"{receipt.channel}_reconciled"] += 1
+                elif receipt.channel == "product_gpt" and receipt.disposition != "not_sent":
                     if study.permission.status != "covered":
                         raise ValueError("product dispatch without recorded coverage")
+                requests[receipt.request_ref] = receipt
                 totals[f"{receipt.channel}_{receipt.disposition}"] += 1
         previous_proposal = detail if isinstance(detail, Proposed) else None
     return dict(totals)
