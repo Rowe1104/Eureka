@@ -2,6 +2,21 @@
 
 本记录覆盖工程验证。开发基线、main 的保护规则、#58 首败及本地 PostgreSQL 参数见[基线与测试映射](wp00-ci-baseline.md)。
 
+## 第 10 节交付对照
+
+|交付项|可复核入口|
+|---|---|
+|1. 已有 jobs 与测试组|[初始检查与映射](wp00-ci-baseline.md)、[单一主组表](../tools/ci_groups.py)|
+|2. L0～L4 与影响范围|[Engineering quality](../.github/workflows/quality.yml)、[候选分类](../tools/change_impact.py)、[科研场景依赖](../tools/compose_impact.py)|
+|3. PG 锁与并发|本文 PostgreSQL 实测，基线报告的 1～4 worker 峰值与数据库清理对账。|
+|4. 可独立运行的 L1/L2|[单组入口](../tools/ci_component.sh)、[完整系统入口](../tools/check_compose.sh)；本文两组冻结对照。|
+|5. 同候选 Gate|[聚合判定](../tools/quality_gate.py)、本文普通文档、失败传播及真实合并候选回执。|
+|6. 脱敏失败诊断|[运行环境证据](../tools/ci_stack_evidence.sh)、[阶段诊断](../tools/ci_stage.py)，基线报告列出保留范围与期限。|
+|7. 三环境及运维|[启动、更新、停机、回退与清理命令](development.md)，本文记录真实隔离、回退、中断恢复及预览关闭核验。|
+|8. 私有 Studio|本文 Development 及三个实际候选的后端、浏览器、截图、SHA 和合成标记。|
+|9. 开发文档|[仓库入口](../README.md)、[Agent 规则](../AGENTS.md)、[文档索引](README.md)、[开发计划](03-无人值守开发计划.md)、[运行手册](development.md)、[审查指南](code-review.md)。|
+|10. 风险和回退|本文末节列明已测范围、未运行资源和回退方式。|
+
 ## PostgreSQL 与完整 Compose
 
 [PR #61](https://github.com/Rowe1104/Eureka/pull/61) 的源为 `026ff25e1f98653c6cdfb5de21c4eba38cdbc042`，基线为 `42019d9bdfcd296090a11c340976cb42b09ea8ce`，Actions 实际 checkout 为 `9a153fcfe7f4add65bdf9edd73382b16cedbc311`。合并到 main 的 `3a25e5896ca512d781dbba74dc9de84181ce5bc7` 文件树与候选一致。
@@ -29,7 +44,7 @@
 |普通 Markdown、契约目录中的 README、Schema、冻结协议|普通文档显式跳过重型组，契约或冻结输入触发适用验证。|
 |DARE、迁移、科研提案、Web 入口|分别选中内核权限、存储恢复、科研证据、Web 主组，保留对应 L2 与适用 L3。|
 |未注册路径、diff 错误或空、身份缺失|范围不明时退回全套，缺少候选身份时拒绝生成可通过的计划。|
-|必需 job 未产生、跳过、取消、超时、失败|Gate 失败；Jobs API 的真实终态可推翻成功回执。|
+|必需 job 未产生、跳过、取消、超时、失败|Gate 失败；Actions 的 `needs.*.result` 与预期不符时，成功工件也无法通过 Gate。|
 |回执错 SHA、head-only、源伪装合并候选、组缺失/重复/未知|Gate 拒绝候选。|
 
 ### 普通文档
@@ -109,6 +124,30 @@ Windows Chrome 158.0.8127.108 登录第二版并打开 Operations。就绪数 1�
 ### 中断后的恢复
 
 在隔离合成实例上执行真实回退，在 `activate` 已停止第二版 Web、已写入 `switch.json` 后注入进程退出 73。Docker 回读 Web 为 exited。只重新启动 `python3 tools/private_preview.py watch --pr 63`，watch 在首次持锁时恢复原 Web 为 healthy、清除日志。授权页面读模型仍为第二版原项目、原候选、原镜像及 ready。针对“当前候选仍有效”和“GitHub 暂无候选”的两项回归在修复前均失败；修复后 16 项控制器用例和 10 项 Compose 影响用例通过。[返修和真实 Docker 恢复记录](https://github.com/Rowe1104/Eureka/pull/63#discussion_r4821717745)
+
+### 不同 PR 争用地址池
+
+两个独立合成 PR 状态目录在同一 Docker 守护进程上同时调用正常的 `configure_networks`，两者使用同一未占用 /23，构建期间都尚未创建服务网络。数据库子网分别为 `10.218.1.0/27` 和 `10.218.0.0/27`，其五个网络分别属于不同 /24。清理第一个 slot 后，第三个 slot 取得已释放的范围，第二个的预留仍存在。清理三份临时状态后，按各自所有者标签查询的预留卷均为 0。[真实 Docker 并发与清理回执](https://github.com/Rowe1104/Eureka/pull/63#discussion_r4821783244)
+
+### 最终候选启停和浏览器
+
+#63 最终基线为 `1afd3c6359214ed6e05e71a562f2e910367ddefa`，源为 `e45df56f96d0022bbc51dcd60549f14c629821d5`，实际合并候选为 `7b17805bf8ec9d9257ce47dc76b475e664cac650`。全 14 项检查通过，write 249/249，empty、persisted 各 11/11；最终回执 `passed=true`、`head_only=false`。GitHub Codex 对该源的复审完成且无新发现，六个历史线程已解决。[工程门禁](https://github.com/Rowe1104/Eureka/actions/runs/47765461279)
+
+私有主机通过正常 watch 自动部署该候选，再执行 `python3 tools/private_preview.py stop --pr 63`，实查 Web 容器退出。执行 `python3 tools/private_preview.py sync --pr 63 --run 47765461279`，实查同一项目 `807d27b1-4dd5-57a3-b771-ac3aab69bf28` 和同一候选恢复 current/ready。重启前、后运行镜像均为 `sha256:271ac26db16b8703017ecc2388c35b178e95dafb60aadfcb541548aa37c9a85b`，Web 均为 `sha256:2b5e3ab9bb3bfad6a025bf70a06deca0b40ced34eff683bb10ad9cd700163321`。最终实例占用独立 /24，五个网络和一个宿主级地址预留由同一实例持有。
+
+Chrome 158 实际登录，Operations 显示就绪 1、投影 `task-events:2/2`。页面上的候选、源、基线、迁移 `m018_executor_controls`、协议 ARP 1.0.0、镜像及 synthetic 类型与后端读模型一致。退出、刷新后要求重新登录，无效访问码被拒绝。[最终看板截图](evidence/wp00/preview-7b17805b.png)（SHA-256 `2ddc22b5b9a5b4faed31f86b306863952fa18cb5dd4acc2cb609487dc7c5edcd`）
+
+### PR 关闭后的资源核对
+
+2026-12-07 07:00:31 UTC，负责人合并 #63。主干提交 `866a078e86d94deed4cd042d9c9a59299f614e34` 的 Git 树为 `f75d604247a9401d378ff7ddf13d12730d505849`，与最终受测候选一致。正在运行的 watch 观察到实际关闭，自动清理本 PR 后正常退出，退出码 0。首版此前已在保留最近两版的轮换中回收。关闭后再次核对全部三个已部署实例。
+
+|原 Compose 项目|容器|卷|网络|地址预留|运行/Web 镜像标签|
+|---|---:|---:|---:|---:|---:|
+|`eureka-preview-63-8ba0f9ab4941-c36334b3`|0|0|0|0|0 / 0|
+|`eureka-preview-63-941c059b6ea4-810b4039`|0|0|0|0|0 / 0|
+|`eureka-preview-63-7b17805bf8ec-6076c18d`|0|0|0|0|0 / 0|
+
+核对命令为 `docker ps -aq --filter label=com.docker.compose.project=PROJECT`、对应的 `docker volume ls -q` 和 `docker network ls -q`，以及 `docker volume ls -q --filter label=eureka.preview.ipam-owner=PROJECT`、`docker image ls -q PROJECT-runtime:SHA` 和 Web 同名标签。私有状态目录无 `state.json`、`switch.json`、实例 ownership 文件或 `preview.env`。独立合成对照卷的标记文件在关闭前后 SHA-256 均为 `e92234300d162b3ee0ef4723bb56e44ccda6982819962ff2ad2a6418f0cee330`；确认保留后回收了此次演练创建的该对照卷。
 
 ## 适用范围与回退
 
