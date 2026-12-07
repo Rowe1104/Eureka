@@ -5,10 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
+from typing import Any
+from xml.etree.ElementTree import ParseError
 
 from change_impact import classify_changes, git_changed_files, git_rev_parse
 from ci_groups import L1_JOB_BY_GROUP, L3_JOB, L4_JOB
+from compose_coverage import covered_cases
+from compose_impact import select_science
 from quality_gate import JobResult, write_job_result
 
 
@@ -40,12 +46,35 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
         raise ValueError("Bounded long-running validation requires a manual run on main")
     files: list[str] = []
     error = None
+    comparison = os.environ.get("COMPARISON_CHANGE", "")
+    diff_base, diff_head = ids["base_sha"], ids["tested_candidate_sha"]
+    if comparison:
+        if not (
+            manual
+            and os.environ["GITHUB_REF"].startswith("refs/heads/Rowe1104/wp00-benchmark-")
+            and re.fullmatch(r"[0-9a-f]{40}", comparison)
+            and not long_run
+        ):
+            raise ValueError(
+                "Historical impact replay requires a frozen benchmark branch and a full commit SHA"
+            )
+        subprocess.run(["git", "merge-base", "--is-ancestor", comparison, diff_head], check=True)
+        diff_head, diff_base = comparison, git_rev_parse(comparison + "^1")
     try:
-        files = git_changed_files(ids["base_sha"], ids["tested_candidate_sha"])
+        files = git_changed_files(diff_base, diff_head)
     except (RuntimeError, UnicodeError):
         error = "diff_unavailable"
-    plan = classify_changes(files, **ids, diff_error="manual_full_validation" if manual else error)
+    release = (manual and not comparison) or os.environ.get("RELEASE_CANDIDATE") == "true"
+    plan = classify_changes(
+        files, **ids, diff_error="full_candidate_validation" if release else error
+    )
     data = plan.to_dict()
+    data["impact_diff"] = {
+        "base": diff_base,
+        "head": diff_head,
+        "historical_replay": bool(comparison),
+    }
+    data["compose"] = select_science(data, release=release)
     required = {j.job for j in plan.jobs if j.requirement == "REQUIRED"}
     if long_run:
         required.add(L4_JOB)
@@ -87,6 +116,33 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
             raise ValueError(f"Invalid Compose receipt for {lane}")
 
 
+def write_compose_inputs(
+    data: dict[str, Any], diagnostics: Path, output: Path, ids: dict[str, str]
+) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if any(data.get(k) != v for k, v in ids.items()):
+            raise ValueError("L2 plan differs from this checkout")
+        result = dict(
+            **ids, **data["compose"], passed=True, covered=covered_cases(data, diagnostics)
+        )
+    except (KeyError, OSError, ParseError, TypeError, ValueError) as exc:
+        output.write_text(
+            json.dumps(
+                dict(
+                    **ids,
+                    passed=False,
+                    reason="component_coverage_unverified",
+                    error_type=type(exc).__name__,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+        raise
+    output.write_text(json.dumps(result, indent=2) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -98,11 +154,18 @@ def main() -> None:
     record.add_argument("--output", type=Path, required=True)
     compose = sub.add_parser("verify-compose")
     compose.add_argument("--receipts", type=Path, required=True)
+    inputs = sub.add_parser("compose-inputs")
+    inputs.add_argument("--plan", type=Path, required=True)
+    inputs.add_argument("--diagnostics", type=Path, required=True)
+    inputs.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "plan":
         plan_candidate(args.output, Path(os.environ["GITHUB_OUTPUT"]), args.long_run)
     elif args.mode == "verify-compose":
         verify_compose(args.receipts, identity())
+    elif args.mode == "compose-inputs":
+        data = json.loads(args.plan.read_text())
+        write_compose_inputs(data, args.diagnostics, args.output, identity())
     else:
         ids = identity()
         write_job_result(
