@@ -242,3 +242,42 @@ def test_live_branch_tip_invalidates_cached_merge_candidate(
     assert preview.identity(preview.get_pr(63)) is None
     ref["object"]["sha"] = "2" * 40
     assert preview.identity(preview.get_pr(63))["tested_candidate_sha"] == "3" * 40
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux/WSL watcher lock")
+@pytest.mark.parametrize("candidate", ["3" * 40, None])
+def test_watch_restores_interrupted_rollback_before_polling_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, candidate: str | None
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    ids = dict(source_head_sha="1" * 40, base_sha="2" * 40, tested_candidate_sha="3" * 40)
+    active = tmp_path / "current/public"
+    active.mkdir(parents=True)
+    (active / "build.json").write_text(json.dumps(ids | {"freshness": "current"}))
+    (tmp_path / "state.json").write_text(json.dumps({"active": "current", "previous": "past"}))
+    journal = tmp_path / "switch.json"
+    journal.write_text(json.dumps({"old": "current", "new": "past"}))
+    calls = []
+    monkeypatch.setattr(preview, "stack", lambda slot, op, *args: calls.append((slot.name, op)))
+
+    def get_pr(number: int) -> dict[str, Any]:
+        assert not journal.exists()
+        assert calls == [("past", "stop"), ("current", "up")]
+        return {
+            "state": "open",
+            "head": {"repo": {"full_name": preview.REPO}, "sha": ids["source_head_sha"]},
+            "base": {"sha": ids["base_sha"]},
+            "merge_commit_sha": candidate,
+        }
+
+    def end_poll(seconds: int) -> None:
+        raise StopIteration
+
+    monkeypatch.setattr(preview, "get_pr", get_pr)
+    monkeypatch.setattr(preview.time, "sleep", end_poll)
+    with pytest.raises(StopIteration):
+        preview.watch(argparse.Namespace(pr=63), tmp_path)
+    assert json.loads((active / "build.json").read_text())["freshness"] == (
+        "current" if candidate else "stale"
+    )

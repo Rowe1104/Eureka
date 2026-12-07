@@ -647,13 +647,14 @@ def watch(args: argparse.Namespace, root: Path) -> None:
         try:
             with (root / "operator.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                state = json.loads((root / "state.json").read_text())
+                recover_switch(root, state)
                 pr = get_pr(args.pr)
                 if pr["state"] == "closed":
                     args.command = "clean"
                     operate(args, root)
                     return
                 ids = identity(pr)
-                state = json.loads((root / "state.json").read_text())
                 current = root / state["active"]
                 facts = json.loads((current / "public/build.json").read_text())
                 fresh = ids is not None and all(facts[k] == v for k, v in ids.items())
