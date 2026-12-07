@@ -30,6 +30,7 @@ const extra: Record<string, string> = {
   explanation: "解释",
   mode: "运行模式",
   engine_version: "引擎版本",
+  discovery_status: "发现状态",
   actual_cost: "实际费用",
   restart_condition: "重启条件",
   category: "类别",

@@ -259,6 +259,7 @@ test("fails closed on malformed discovery details", async () => {
   for (const discovery of [
     { ...candidate, actual_cost: "0" },
     { ...candidate, actual_cost: -1 },
+    { ...candidate, actual_cost: 1 },
     { ...candidate, engine_version: "" },
     { ...candidate, status: "retain" },
     { ...candidate, mode: "live" },

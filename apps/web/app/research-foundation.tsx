@@ -58,7 +58,7 @@ function RecordPayload({
         <Fields
           caption={t("Discovery", "发现")}
           row={{
-            status: t(...discoveryStatuses[discovery.status]),
+            discovery_status: t(...discoveryStatuses[discovery.status]),
             mode: t("Offline · synthetic", "离线 · 合成"),
             engine_version: discovery.engine_version,
             actual_cost: discovery.actual_cost ?? t("Unknown", "未知"),

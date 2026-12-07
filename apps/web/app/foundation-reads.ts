@@ -51,7 +51,7 @@ function isGoal(row: unknown): row is Goal {
 type Discovery = {
   engine_version: string;
   mode: "offline_synthetic";
-  actual_cost: number | null;
+  actual_cost: 0 | null;
   status: "candidate" | "rejected" | "waiting";
   barrier: {
     category: string;
@@ -67,10 +67,7 @@ function isDiscovery(value: unknown): value is Discovery {
     strings(value, "engine_version") &&
     mode === "offline_synthetic" &&
     (status === "candidate" || status === "rejected" || status === "waiting") &&
-    (actual_cost === null ||
-      (typeof actual_cost === "number" &&
-        Number.isFinite(actual_cost) &&
-        actual_cost >= 0)) &&
+    (actual_cost === null || actual_cost === 0) &&
     (barrier === null ||
       (isRow(barrier) &&
         strings(barrier, "category", "reason", "restart_condition")))
