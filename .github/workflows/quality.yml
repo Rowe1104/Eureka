@@ -19,7 +19,13 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # GitHub replaces even a *pending* run in the same group. Metadata-only
+  # events therefore need their own group, regardless of cancel-in-progress.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{
+      github.event.label && github.event.label.name != 'release-candidate' &&
+      !(github.event.pull_request.draft && github.event.label.name == 'ci-risk') &&
+      format('label-{0}', github.run_id) || (github.event.pull_request.draft && 'draft' || 'acceptance') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -31,8 +37,15 @@ env:
 
 jobs:
   plan:
+    if: >-
+      !github.event.label || github.event.label.name == 'release-candidate' ||
+      (github.event.pull_request.draft && github.event.label.name == 'ci-risk')
     runs-on: ubuntu-24.04
     outputs:
+      run_acceptance: >-
+        ${{ (!github.event.pull_request.draft ||
+        contains(github.event.pull_request.labels.*.name, 'release-candidate') ||
+        contains(github.event.pull_request.labels.*.name, 'ci-risk')) && 'true' || 'false' }}
       components: ${{ steps.plan.outputs.components }}
       run_components: ${{ steps.plan.outputs.run_components }}
       run_l2: ${{ steps.plan.outputs.run_l2 }}
@@ -47,6 +60,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check PR event routing
+        working-directory: .github/tests
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test quality.test.mjs
       - id: plan
         env:
           COMPOSE_MODE: ${{ inputs.compose_mode }}
@@ -64,7 +82,7 @@ jobs:
           retention-days: 14
 
   contracts:
-    name: validate
+    name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'validate' || 'Preflight contracts' }}
     needs: plan
     runs-on: ubuntu-24.04
     steps:
@@ -92,7 +110,7 @@ jobs:
   python:
     needs: plan
     if: needs.plan.outputs.run_python == 'true'
-    name: S0 Python
+    name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'S0 Python' || 'Preflight Python' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -126,7 +144,7 @@ jobs:
   web:
     needs: plan
     if: needs.plan.outputs.run_web == 'true'
-    name: S0 Web
+    name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'S0 Web' || 'Preflight Web' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -160,7 +178,7 @@ jobs:
 
   components:
     needs: plan
-    if: needs.plan.outputs.run_components == 'true'
+    if: needs.plan.outputs.run_acceptance == 'true' && needs.plan.outputs.run_components == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -198,7 +216,7 @@ jobs:
   compose_full:
     name: Compose (${{ matrix.lane }})
     needs: plan
-    if: needs.plan.outputs.distributed_write == 'true'
+    if: needs.plan.outputs.run_acceptance == 'true' && needs.plan.outputs.distributed_write == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +235,7 @@ jobs:
   compose_parts:
     name: Compose (${{ matrix.lane }})
     needs: [plan, components]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && needs.plan.outputs.distributed_write != 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_acceptance == 'true' && needs.plan.outputs.run_l2 == 'true' && needs.plan.outputs.distributed_write != 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -235,8 +253,10 @@ jobs:
           use-coverage: ${{ (matrix.lane == 'all' || matrix.lane == 'phases') && needs.components.result == 'success' }}
 
   compose:
-    name: S0 Compose
-    if: always()
+    name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'S0 Compose' || 'Preflight Compose' }}
+    if: &join_acceptance >-
+      always() && needs.plan.result != 'skipped' &&
+      (needs.plan.outputs.run_acceptance == 'true' || needs.plan.result != 'success')
     needs: [plan, contracts, components, compose_parts, compose_full]
     runs-on: ubuntu-24.04
     steps:
@@ -266,8 +286,8 @@ jobs:
           job: l2-system-acceptance
 
   gate:
-    name: Eureka Quality Gate
-    if: always()
+    name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'Eureka Quality Gate' || 'Preflight gate' }}
+    if: *join_acceptance
     needs: [plan, contracts, python, web, components, compose]
     runs-on: ubuntu-24.04
     steps:
