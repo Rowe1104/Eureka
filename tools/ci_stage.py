@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
+from xml.etree.ElementTree import ParseError
 
 from change_impact import classify_changes, git_changed_files, git_rev_parse
 from ci_groups import L1_JOB_BY_GROUP, L3_JOB, L4_JOB
@@ -114,6 +116,33 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
             raise ValueError(f"Invalid Compose receipt for {lane}")
 
 
+def write_compose_inputs(
+    data: dict[str, Any], diagnostics: Path, output: Path, ids: dict[str, str]
+) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if any(data.get(k) != v for k, v in ids.items()):
+            raise ValueError("L2 plan differs from this checkout")
+        result = dict(
+            **ids, **data["compose"], passed=True, covered=covered_cases(data, diagnostics)
+        )
+    except (KeyError, OSError, ParseError, TypeError, ValueError) as exc:
+        output.write_text(
+            json.dumps(
+                dict(
+                    **ids,
+                    passed=False,
+                    reason="component_coverage_unverified",
+                    error_type=type(exc).__name__,
+                ),
+                indent=2,
+            )
+            + "\n"
+        )
+        raise
+    output.write_text(json.dumps(result, indent=2) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -136,12 +165,7 @@ def main() -> None:
         verify_compose(args.receipts, identity())
     elif args.mode == "compose-inputs":
         data = json.loads(args.plan.read_text())
-        ids = identity()
-        if any(data.get(k) != v for k, v in ids.items()):
-            raise ValueError("L2 plan differs from this checkout")
-        inputs_data = dict(**ids, **data["compose"], covered=covered_cases(data, args.diagnostics))
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(inputs_data, indent=2) + "\n")
+        write_compose_inputs(data, args.diagnostics, args.output, identity())
     else:
         ids = identity()
         write_job_result(

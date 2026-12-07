@@ -389,7 +389,10 @@ def run_suite(
     if write_coverage is not None:
         if phase != "write" or groups:
             raise ValueError("Component coverage is only valid for the L2 write phase")
-        coverage = json.loads(write_coverage.read_text())["covered"]
+        manifest = json.loads(write_coverage.read_text())
+        if manifest["passed"] is not True:
+            raise ValueError("Unverified L2 coverage manifest")
+        coverage = manifest["covered"]
         credited = {node: coverage[node] for node in planned_isolated if node in coverage}
         planned_isolated = tuple(node for node in planned_isolated if node not in credited)
         print(
@@ -565,6 +568,13 @@ def run_suite(
     if leftover_dbs:
         integrity_errors.append(
             f"leftover test databases for run {run_id}: {', '.join(leftover_dbs)}"
+        )
+    if write_coverage is not None and (
+        set(observed_nodes) & credited.keys()
+        or set(observed_nodes) | credited.keys() != set(partition.serial + partition.isolated)
+    ):
+        integrity_errors.append(
+            "L2 write observations and credited nodes do not partition the collection"
         )
 
     total_passed = total_tests - total_failures - total_errors - total_skipped

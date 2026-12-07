@@ -15,6 +15,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
         (["apps/web/app/workspace.css"], False, set()),
         (["tools/check_visibility_compose.sh"], False, {"visibility"}),
         (["tools/check_method_pilot.py", "apps/web/app/workspace.css"], False, {"method"}),
+        (["tools/check_private.py"], False, {"study", "method"}),
         (["src/eureka/private_study.py"], False, {"study", "visibility", "method"}),
         (
             ["tools/check_study_compose.sh", "tools/check_method_pilot.py"],
@@ -36,6 +37,8 @@ def test_scenario_selection(
     )
     assert {name for name, row in selection["scenarios"].items() if row["selected"]} == expected
     assert all(row["reason"] for row in selection["scenarios"].values())
+    if paths == ["src/eureka/private_study.py"]:
+        assert selection["full_reason"]
 
 
 def test_credit_requires_same_candidate_success_and_known_component_semantics(
@@ -71,3 +74,10 @@ def test_credit_requires_same_candidate_success_and_known_component_semantics(
     )
     with pytest.raises(ValueError, match="Mismatched"):
         coverage.covered_cases(plan, tmp_path)
+    stage = importlib.import_module("ci_stage")
+    output = tmp_path / "negative" / "compose-inputs.json"
+    with pytest.raises(ValueError, match="Mismatched"):
+        stage.write_compose_inputs(plan, tmp_path, output, ids)
+    assert json.loads(output.read_text()) == dict(
+        **ids, passed=False, reason="component_coverage_unverified", error_type="ValueError"
+    )

@@ -5,16 +5,17 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 from typing import Any
 
+from change_impact import is_pure_markdown_doc
+
 SCIENCE = ("study", "method", "visibility")
 
-# The private study runner executes all three research families. M2 uses the
-# method proposal path in its missing-config case; M6 uses it in its method pilot.
+# The M2 Studio and M6 method Studio checkers both import the private HTTP client.
+# Visibility replays the snapshot directly through the private study service.
 CONSUMERS = {
     "study-harness": {"study"},
     "method-harness": {"method"},
     "visibility-harness": {"visibility"},
-    "method-model": {"study", "method"},
-    "study-runtime": set(SCIENCE),
+    "private-http-client": {"study", "method"},
     "studio-display": set(),
 }
 
@@ -24,11 +25,11 @@ INPUTS = {
     "tools/check_method_pilot.py": "method-harness",
     "tools/check_visibility_compose.sh": "visibility-harness",
     "docs/research-protocols/失败记录可见性-1.0.0.md.frozen": "visibility-harness",
-    "src/eureka/dare/postgres_methods.py": "method-model",
-    "src/eureka/dare/method_store.py": "method-model",
-    "src/eureka/dare/method_views.py": "method-model",
-    "src/eureka/private_study.py": "study-runtime",
-    "src/eureka/private_study_setup.py": "study-runtime",
+    "tools/check_private.py": "private-http-client",
+    "tools/check_studio.py": "study-harness",
+    "tools/check_method_gap.py": "study-harness",
+    "tools/check_failure_knowledge.py": "study-harness",
+    "tools/check_method_studio.py": "method-harness",
 }
 
 
@@ -37,11 +38,7 @@ def select_science(plan: dict[str, Any], *, release: bool) -> dict[str, Any]:
     reasons: dict[str, list[str]] = {name: [] for name in SCIENCE}
     full = "release_or_manual_validation" if release else plan["fail_closed_reason"]
     for path in paths:
-        if path in {"README.md", "AGENTS.md"} or (
-            path.startswith("docs/")
-            and path.endswith(".md")
-            and not path.startswith(("docs/standards/contracts/", "docs/research-protocols/"))
-        ):
+        if is_pure_markdown_doc(path):
             continue
         domain = INPUTS.get(path)
         if path.startswith("apps/web/app/") and PurePosixPath(path).suffix == ".css":
