@@ -2,6 +2,9 @@
 
 import argparse
 import json
+import os
+import sys
+from typing import cast
 from uuid import UUID
 
 from eureka.bounded_host import BoundedHost
@@ -44,8 +47,35 @@ def advance(deployment: Deployment, project: UUID) -> dict[str, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=UUID)
+    parser.add_argument("--orca", choices=("open", "reserve", "check", "finish", "block"))
     args = parser.parse_args()
-    print(json.dumps(advance(Deployment.load(), args.project)))
+    deployment = Deployment.load()
+    if args.orca:
+        from eureka.orca_study import BridgeEvidence, Operation, OrcaStudyHost
+
+        if (
+            os.environ.get("EUREKA_C1_DOMAIN") != "development"
+            or os.environ.get("EUREKA_PRIVATE_PREVIEW") == "1"
+            or args.project != deployment.config.ref("project")
+        ):
+            raise Rejected("development_c1_required")
+        deployment.check()
+        evidence = None
+        if args.orca in ("reserve", "finish"):
+            raw = sys.stdin.buffer.read(65537)
+            if len(raw) > 65536:
+                raise Rejected("orca_receipt_limit")
+            evidence = BridgeEvidence.model_validate_json(raw)
+        host = OrcaStudyHost(deployment.connections.pg, deployment.store)
+        view = host.command(
+            deployment.config.context("manager", "bounded/orca"),
+            deployment.config.ref("goal"),
+            cast(Operation, args.orca),
+            evidence,
+        )
+        print(view.model_dump_json())
+    else:
+        print(json.dumps(advance(deployment, args.project)))
 
 
 if __name__ == "__main__":

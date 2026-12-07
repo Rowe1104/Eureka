@@ -9,9 +9,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
+from orca_c1_client import check_profile, isolated_command
+from run_orca_c1 import result as read_receipt
+
 
 def probe(binary: str, scenario: str) -> dict[str, object]:
     calls: list[str] = []
+    tool_names: list[str] = []
+    sentinel = "local-private-instruction-5cd724"
 
     class Receiver(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -21,8 +26,18 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
             if self.path != "/v1/responses":
                 self.send_error(404)
                 return
-            # Do not inspect or retain headers, prompt bytes or identities.
-            self.rfile.read(int(self.headers["Content-Length"]))
+            # This dedicated receiver has no credentials and accepts only synthetic probe input.
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if sentinel.encode() in body:
+                raise AssertionError(
+                    "private input: "
+                    + ",".join(
+                        k for k in ("profile", "workspace") if (sentinel + k).encode() in body
+                    )
+                )
+            tool_names.extend(
+                str(t.get("name", t.get("type"))) for t in json.loads(body).get("tools", [])
+            )
             calls.append(self.path)
             if len(calls) > 2:
                 self.send_error(400)
@@ -72,12 +87,18 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
         workspace.mkdir()
         profile = Path(folder, "synthetic-profile")
         profile.mkdir()
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper()
-            in {"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TMP", "TEMP", "LANG"}
-        }
+        (workspace / "AGENTS.md").write_text(sentinel, encoding="utf-8")
+        guard = profile / "AGENTS.md"
+        guard.write_text(sentinel, encoding="utf-8")
+        try:
+            check_profile(profile)
+        except RuntimeError:
+            guard.unlink()
+        else:
+            raise AssertionError("profile instruction guard did not stop admission")
+        check_profile(profile)
+        names = {"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TMP", "TEMP", "LANG"}
+        env = {name: os.environ[name] for name in names if name in os.environ}
         env.update(
             CODEX_HOME=str(profile),
             HOME=folder,
@@ -101,31 +122,9 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                 "analytics.enabled": "false",
                 "web_search": '"disabled"',
             }
-            command = [
-                binary,
-                "exec",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--json",
-                "-m",
-                "gpt-6.2-sol",
-            ]
-            for feature in (
-                "shell_tool",
-                "unified_exec",
-                "multi_agent",
-                "apps",
-                "plugins",
-                "image_generation",
-                "memories",
-                "hooks",
-                "goals",
-            ):
-                command.extend(("--disable", feature))
+            command = isolated_command(binary)
+            if scenario != "success":
+                command.append("--ephemeral")
             for name, value in settings.items():
                 command.extend(("-c", f"{name}={value}"))
             try:
@@ -144,11 +143,18 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                 events = [
                     json.loads(s)["type"] for s in result.stdout.splitlines() if s.startswith("{")
                 ]
+                if scenario == "success":
+                    _, _, model, _, answer = read_receipt(
+                        result.stdout.encode(), workspace, env=env
+                    )
+                    if not model or answer != "ok":
+                        raise AssertionError("missing synthetic turn receipt")
                 return dict(
                     scenario=scenario,
                     inference_posts=len(calls),
                     exit_code=result.returncode,
                     events=events,
+                    advertised_tools=sorted(set(tool_names)),
                 )
             finally:
                 server.shutdown()
