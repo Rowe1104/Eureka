@@ -408,3 +408,25 @@ def test_turn_remains_bound_to_original_time_and_coverage(change: str) -> None:
     pg = Snapshot.model_validate(data)
     with pytest.raises(ValueError):
         reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+
+
+@pytest.mark.parametrize("copies", [(1, 2, 3), (2,)])
+def test_replayed_scientific_effects_are_rejected_even_with_new_versions(
+    copies: tuple[int, ...],
+) -> None:
+    data, evidence = orca_history()
+    records = data["records"]
+    for i, original in enumerate(copies):
+        records.append(
+            {
+                **records[original],
+                "version_ref": ref(50 + i),
+                "bounded_study": {
+                    **records[original]["bounded_study"],
+                    "previous_version_ref": records[-1]["version_ref"],
+                },
+            }
+        )
+    snapshot = Snapshot.model_validate(data)
+    with pytest.raises(ValueError):
+        reconcile(snapshot, snapshot, TransportEvidence.model_validate(evidence))

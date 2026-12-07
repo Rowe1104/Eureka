@@ -122,8 +122,8 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
     first = pg.records[0].bounded_study
     assert isinstance(first, OrcaStudy)
     prior: OrcaTurnReceipt | None = None
-    accepted: list[Proposal] = []
-    for record in pg.records:
+    accepted: Proposal | None = None
+    for index, record in enumerate(pg.records):
         study = record.bounded_study
         if not isinstance(study, OrcaStudy) or study.permission != first.permission:
             raise ValueError("mixed authority or deadline in a single turn")
@@ -157,9 +157,8 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 or (prior.thread_ref is not None and prior.thread_ref != turn.thread_ref)
             ):
                 raise ValueError("original reservation, submission or answer was replaced")
-        if isinstance(study.detail, Proposed) or (
-            study.round_number == 1 and isinstance(study.detail, Observed)
-        ):
+        intervention = index > 0 and isinstance(study.detail, Observed)
+        if intervention or isinstance(study.detail, Proposed):
             if (
                 turn.state != "answered"
                 or turn.ended_at is None
@@ -167,7 +166,17 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 or not (turn.ended_at <= record.recorded_at < study.permission.deadline)
             ):
                 raise ValueError("intervention lacks a timely completed answer")
+        if index > 0 and isinstance(study.detail, Observed):
+            preceding = pg.records[index - 1].bounded_study.detail
+            if (
+                not isinstance(preceding, Proposed)
+                or len(study.detail.observations) != 1
+                or study.detail.observations[0].trial != preceding.proposal.trial
+            ):
+                raise ValueError("measurement lacks its own immediately preceding proposal")
         if isinstance(study.detail, Proposed):
+            if accepted is not None:
+                raise ValueError("the same single-turn answer generated multiple proposals")
             receipt = study.detail.receipt
             if (
                 turn.usage.incremental_cost != 0
@@ -181,7 +190,7 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 or receipt.output_tokens != turn.usage.output_tokens
             ):
                 raise ValueError("intervention lacks the covered product turn")
-            accepted.append(study.detail.proposal)
+            accepted = study.detail.proposal
         prior = turn
     assert prior is not None
     if evidence is not None:
@@ -199,7 +208,7 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
             or evidence.thread_ref != prior.thread_ref
             or evidence.turn_ref != prior.turn_ref
             or evidence.usage != prior.usage
-            or any(proposal != evidence.proposal for proposal in accepted)
+            or (accepted is not None and accepted != evidence.proposal)
         ):
             raise ValueError("independent transport receipt or actual proposal differs")
         attempts = evidence.submit_attempts
