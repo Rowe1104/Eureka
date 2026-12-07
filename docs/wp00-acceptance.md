@@ -105,3 +105,13 @@ Windows Chrome 158.0.8127.108 登录第二版并打开 Operations。就绪数 1�
 |[主干前移后的 stale](evidence/wp00/preview-941c059b-stale.png)|`d83f135f162a119d21ea7b93406f3c989343870d569bef82545c338405b1ba19`|
 
 执行 `python3 tools/private_preview.py check-isolation --pr 63`。第二版自己的 PostgreSQL 及对象存储均通过，首版身份访问第二版的数据库、S3 及浏览器均被拒绝，两个实例网络和卷各自独立。执行 `python3 tools/private_preview.py rollback --pr 63` 恢复首版的项目、候选和两份原镜像摘要；Chrome 实际重登录首版，确认原投影、就绪数和退出后拒绝访问。交换主、对照实例重复隔离演练，三个拒绝结果和两个隔离结果均通过。演练使用独立的临时合成环境，未读取真实 Research 数据或凭据。
+
+### 中断后的恢复
+
+在隔离合成实例上执行真实回退，在 `activate` 已停止第二版 Web、已写入 `switch.json` 后注入进程退出 73。Docker 回读 Web 为 exited。只重新启动 `python3 tools/private_preview.py watch --pr 63`，watch 在首次持锁时恢复原 Web 为 healthy、清除日志。授权页面读模型仍为第二版原项目、原候选、原镜像及 ready。针对“当前候选仍有效”和“GitHub 暂无候选”的两项回归在修复前均失败；修复后 16 项控制器用例和 10 项 Compose 影响用例通过。[返修和真实 Docker 恢复记录](https://github.com/Rowe1104/Eureka/pull/63#discussion_r4821717745)
+
+## 适用范围与回退
+
+- 私有 Studio 位于本机回环地址。操作者私有终端可用 `python3 tools/private_preview.py code --pr N` 取得访问码。新版本须由成功的同候选 Gate 启动；回退前停止 watch，再用 `rollback --pr N` 恢复对应实例的原项目、镜像和卷。宿主停机期间 watch 不运行，重启后可继续核对或清理已关闭 PR。
+- CI 保留 `bash tools/check_compose.sh all` 全量入口。编排回退由负责人在独立 PR 恢复上一已验证版本并重跑原 required checks。main 现用保护规则保持原配置，正式切换 required checks 需另行授权。
+- 测试及预览使用合成数据和本机私有基础设施。真实 Research、生产、付费模型、公开入口为 NOT RUN；受保护的隐藏机制基准为 NOT_IMPLEMENTED，归属 WP-02/03。以上运行没有启动 WP-01 或正式 DEV-028 L3/G0-D。
