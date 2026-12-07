@@ -34,6 +34,7 @@ class Program(Contract):
     scope: Text
     category: Literal["primary", "derived"]
     account_refs: tuple[UUID, ...] = Field(max_length=100)
+    goal_event_ref: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ResearchUnit(Contract):
@@ -313,9 +314,17 @@ class ResearchDraft(Contract):
     schema_version: Literal["1.0.0"] = "1.0.0"
     goal_ref: UUID
     record_id: UUID
-    source_refs: tuple[UUID, ...] = Field(min_length=1, max_length=100)
+    source_refs: tuple[UUID, ...] = Field(max_length=100)
     links: tuple[Link, ...] = Field(default=(), max_length=100)
     payload: Payload
+
+    @model_validator(mode="after")
+    def requires_provenance(self) -> Self:
+        if not self.source_refs and not (
+            isinstance(self.payload, Program) and self.payload.goal_event_ref is not None
+        ):
+            raise ValueError("a material source or an exact Program root event is required")
+        return self
 
 
 class ManifestReceipt(Contract):

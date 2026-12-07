@@ -61,6 +61,9 @@ def downgrade() -> None:
                       AND jsonb_array_length(payload#>'{discovery,knowledge_versions}')>0) THEN
                 RAISE EXCEPTION 'discovery knowledge dependencies exist; restore compatible application';
             END IF;
+            IF EXISTS(SELECT FROM research_version WHERE kind='program' AND payload ? 'goal_event_ref') THEN
+                RAISE EXCEPTION 'event-anchored discovery Program exists; restore compatible application';
+            END IF;
         END $$;
     """)
     _view(LEGACY_EDGES)

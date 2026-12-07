@@ -42,10 +42,15 @@ def challenge(ctx: DiscoveryInput, rule: Rule, candidate: Candidate) -> Discover
             "Multiple equally simple functions fit the visible observations",
             "Vary one correlated input independently",
         )
-    if ctx.conditions and not candidate.falsifiers:
+    for index, alternative in enumerate(candidate.alternative_predictions):
+        if not ctx.conditions or any(
+            key in alternative and value != alternative[key]
+            for key, value in candidate.predictions.items()
+        ):
+            continue
         return barrier(
             "unidentifiable",
-            "No supplied query separates the primary and competing predictions",
-            "Supply a condition with distinguishable observable predictions",
+            f"No supplied query distinguishes competing explanation {index + 1}",
+            "Supply an observable condition that distinguishes each competing explanation",
         )
     return None

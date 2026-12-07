@@ -252,11 +252,12 @@ class DiscoveryHost(PostgresResearchFoundation):
                 *,
                 stable: UUID | None = None,
                 revision: int = 1,
+                sources_for_record: tuple[UUID, ...] = source_ids,
             ) -> Link:
                 draft = ResearchDraft(
                     goal_ref=spec.goal,
                     record_id=stable or uuid5(run, label),
-                    source_refs=source_ids,
+                    source_refs=sources_for_record,
                     links=links,
                     payload=payload,
                 )
@@ -275,8 +276,9 @@ class DiscoveryHost(PostgresResearchFoundation):
                 if program_row
                 else write(
                     "program",
-                    Program(scope=title, category="primary", account_refs=()),
+                    Program(scope=title, category="primary", account_refs=(), goal_event_ref=event),
                     stable=spec.goal,
+                    sources_for_record=(),
                 )
             )
             unit = write(

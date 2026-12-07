@@ -214,8 +214,7 @@ def make_candidate(ctx: DiscoveryInput, rule: Rule, rivals: list[Rule]) -> Candi
     )
     effect: Literal["effect", "no_effect"] | None = None
     if len(primary_values) == len(ctx.conditions) and primary_values and reference is not None:
-        control = next(iter(primary_values.values())) if len(primary_values) > 1 else reference
-        effect = "effect" if any(v != control for v in primary_values.values()) else "no_effect"
+        effect = "effect" if any(v != reference for v in primary_values.values()) else "no_effect"
     return Candidate(
         payload=payload,
         source_refs=ctx.source_refs,

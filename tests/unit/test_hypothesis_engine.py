@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.research_foundation import MechanismHypothesis
 from eureka.discovery_host import _parse
-from eureka.hypothesis_engine import DiscoveryInput, discover
+from eureka.hypothesis_engine import Condition, DiscoveryInput, discover
 
 
 def context(values: tuple[int, ...], **extra: object) -> DiscoveryInput:
@@ -64,6 +64,19 @@ def test_absent_authority_conflicting_and_existing_rules() -> None:
         res = discover(cfg)
         assert res.candidate is None and res.barrier
         assert res.barrier.category == category and res.barrier.restart_condition
+
+
+def test_fixed_effect_anchor_and_each_rival_distinguishable() -> None:
+    ctx = context((2, 4, 6))
+    queries = (Condition(id="q1", features={"size": 3}), Condition(id="q2", features={"size": 3}))
+    for count in (1, 2):
+        candidate = discover(ctx.model_copy(update={"conditions": queries[:count]})).candidate
+        assert candidate and candidate.effect == "effect"
+    res = discover(
+        ctx.model_copy(update={"conditions": (Condition(id="q1", features={"size": 1}),)})
+    )
+    assert res.candidate is None and res.barrier and res.barrier.category == "unidentifiable"
+    assert res.attempts[0].candidate.alternative_predictions == ({"q1": 2}, {"q1": 4})
 
 
 def test_confounding_revision_and_closed_input() -> None:

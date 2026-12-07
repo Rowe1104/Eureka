@@ -14,6 +14,7 @@ from alembic.config import Config
 from mypy_boto3_s3 import S3Client
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+from psycopg.types.json import Jsonb
 from sqlalchemy.exc import ProgrammingError
 
 from eureka import private_foundation_assets as assets
@@ -183,6 +184,92 @@ def test_discovery_records_and_replay(database: str, objects: tuple[S3Client, S3
         command.downgrade(Config("alembic.ini"), "m019_research_foundation")
     with pytest.raises(Rejected):
         host.run(enriched_ctx, enriched)
+
+
+def test_disjoint_discovery_sources_share_only_goal(
+    database: str, objects: tuple[S3Client, S3Client]
+) -> None:
+    admin, proxy = objects
+    raw = b'{"schema_version":"wp02.observations.v1","outcome":"total","rows":[{"features":{"n":0},"value":2},{"features":{"n":2},"value":8}]}'
+
+    def put(project: UUID, ref: UUID, visibility: str) -> tuple[str, str, int]:
+        version = admin.put_object(
+            Bucket=MATERIALS, Key=f"{project}/{ref}", Body=raw, ContentType="application/json"
+        )["VersionId"]
+        return version, hashlib.sha256(raw).hexdigest(), len(raw)
+
+    case = setup_case(database, material_object=put)
+    host = DiscoveryHost(database, MaterialStore(proxy, QUARANTINE, MATERIALS))
+    pack = uuid4()
+    with psycopg.connect(database) as db:
+        db.execute(
+            """INSERT INTO research_pack SELECT project_id,%s,policy_id,protocol,
+            jsonb_set(profile,'{source_refs}',%s),baseline_type,output_schema,max_seconds,caps,derivation_limit
+            FROM research_pack WHERE (project_id,id)=(%s,%s)""",
+            (
+                pack,
+                Jsonb([str(case.source), str(case.restricted)]),
+                case.ctx.project,
+                case.goal.pack,
+            ),
+        )
+    goal = replace(
+        case.goal,
+        pack=pack,
+        coverage=(case.goal.coverage[0], replace(case.goal.coverage[1], source=case.restricted)),
+    )
+    staff = replace(
+        next_command(case.ctx, 0), actor=actor(database, governance=True), grant=uuid4()
+    )
+    host.issue_grant(
+        next_command(case.ctx, 0),
+        Consent(
+            staff.grant,
+            staff.actor,
+            1,
+            (Scope.READ, Scope.ADMIN, Scope.RESEARCH_READ),
+            datetime.now(UTC) + timedelta(hours=1),
+        ),
+        materials=MaterialConsent(
+            "synthetic", "local", "selected_inputs", (), 0, (case.source, case.restricted)
+        ),
+    )
+    event = PostgresResearch(database).create_goal(next_command(staff, 0), goal)
+    for root in (
+        Program(scope="private text", category="primary", account_refs=(), goal_event_ref=event),
+        Program(scope=goal.question, category="primary", account_refs=(), goal_event_ref=uuid4()),
+    ):
+        with pytest.raises(Rejected, match="invalid_program_root"):
+            host.record_research_version(
+                next_command(staff, 0),
+                ResearchDraft(goal_ref=goal.id, record_id=goal.id, source_refs=(), payload=root),
+            )
+    spec = DiscoveryRequest(
+        goal=goal.id,
+        sources=(case.restricted,),
+        method_ref=case.method,
+        conditions=(Condition(id="q1", features={"n": 3}),),
+    )
+    private = host.run(next_command(staff, 0), spec)
+    public = host.run(
+        next_command(case.ctx, 0), spec.model_copy(update={"sources": (case.source,)})
+    )
+    token = uuid4().hex
+    reads = ResearchReads(
+        database,
+        case.ctx.project,
+        uuid4().hex,
+        (credential(case.ctx, token, (Scope.RESEARCH_READ,)),),
+    )
+    rows = reads.research_foundation(token, "", goal.id)["records"]
+    assert {r["version_ref"] for r in rows if r["kind"] == "context_manifest"} == {str(public)}
+    assert str(private) not in json.dumps(rows) and str(case.restricted) not in json.dumps(rows)
+    (program,) = [r for r in rows if r["kind"] == "program"]
+    assert program["source_refs"] == [] and program["payload"]["goal_event_ref"] == str(event)
+    assert (
+        next(r for r in rows if r["version_ref"] == str(public))["payload"]["discovery"]["status"]
+        == "candidate"
+    )
 
 
 def test_research_chain_and_protective_rollback(

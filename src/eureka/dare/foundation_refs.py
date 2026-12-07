@@ -37,6 +37,26 @@ def readable(db: Connection, ctx: CommandContext, ids: Iterable[UUID]) -> bool:
     return True
 
 
+def require_visible_goal(db: Connection, ctx: CommandContext, goal: UUID) -> None:
+    sources = db.execute(
+        "SELECT DISTINCT source_id FROM planned_window WHERE (project_id,goal_id)=(%s,%s)",
+        (ctx.project, goal),
+    ).fetchall()
+    if not any(readable(db, ctx, [source]) for (source,) in sources):
+        raise Rejected("material_scope")
+
+
+def version_ancestry(db: Connection, ctx: CommandContext, ref: UUID) -> tuple[bool, list[UUID]]:
+    (goal,) = _one(
+        db.execute(
+            "SELECT goal_ref FROM research_version WHERE (project_id,version_ref)=(%s,%s)",
+            (ctx.project, ref),
+        )
+    )
+    require_visible_goal(db, ctx, goal)
+    return ancestors(db, ctx.project, ref)
+
+
 def ancestors(db: Connection, project: UUID, ref: UUID) -> tuple[bool, list[UUID]]:
     """Withdrawal of an exact dependency invalidates subsequent use of its descendants."""
     return _one(
@@ -140,17 +160,13 @@ def validate_draft(
     claim_version: UUID | None = None
     project = ctx.project
     goal = draft.goal_ref
-    (goal_event,) = _one(
+    goal_event, goal_title = _one(
         db.execute(
-            "SELECT created_event FROM research_goal WHERE (project_id,id)=(%s,%s)", (project, goal)
+            "SELECT created_event,question FROM research_goal WHERE (project_id,id)=(%s,%s)",
+            (project, goal),
         )
     )
-    goal_sources = db.execute(
-        "SELECT DISTINCT source_id FROM planned_window WHERE (project_id,goal_id)=(%s,%s)",
-        (project, goal),
-    ).fetchall()
-    if not any(readable(db, ctx, [source]) for (source,) in goal_sources):
-        raise Rejected("material_scope")
+    require_visible_goal(db, ctx, goal)
     ids = list(draft.source_refs)
     if len(set(ids)) != len(ids) or len({link.version_ref for link in draft.links}) != len(
         draft.links
@@ -183,6 +199,15 @@ def validate_draft(
     if isinstance(payload, Program):
         if draft.record_id != goal:
             raise Rejected("invalid_program")
+        if payload.goal_event_ref is not None and (
+            payload.goal_event_ref != goal_event
+            or payload.category != "primary"
+            or payload.account_refs
+            or payload.scope != goal_title.strip()
+            or draft.source_refs
+            or ctx.expected_version != 0
+        ):
+            raise Rejected("invalid_program_root")
         for account in payload.account_refs:
             _one(
                 db.execute(
