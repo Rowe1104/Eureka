@@ -3,6 +3,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      compose_mode:
+        description: Compose runner layout for same-commit comparisons
+        type: choice
+        options: [parallel, serial]
+        default: parallel
       bounded_synthetic:
         description: Run bounded synthetic recovery validation on main
         type: boolean
@@ -165,9 +170,14 @@ jobs:
         with:
           job: ${{ matrix.stage }}
 
-  compose:
-    name: S0 Compose
+  compose_parts:
+    name: Compose (${{ matrix.lane }})
     needs: plan
+    if: needs.plan.outputs.run_l2 == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.compose_mode == 'serial' && '["all"]' || '["science","phases"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -175,17 +185,49 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - if: needs.plan.outputs.run_l2 == 'true'
-        env:
+      - env:
           EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
-        run: bash tools/check_compose.sh
+          LANE: ${{ matrix.lane }}
+        run: bash tools/check_compose.sh "$LANE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always() && needs.plan.outputs.run_l2 == 'true'
+        if: always()
         with:
-          name: diagnostics-l2-${{ github.sha }}-${{ github.run_attempt }}
+          name: diagnostics-l2-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
           path: ci-diagnostics/
           if-no-files-found: error
           retention-days: 14
+      - env:
+          LANE: ${{ matrix.lane }}
+        run: python3 tools/ci_stage.py record "$LANE" --output "$RUNNER_TEMP/compose-receipt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compose-receipt-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compose-receipt/
+          if-no-files-found: error
+          retention-days: 14
+
+  compose:
+    name: S0 Compose
+    if: always()
+    needs: [plan, compose_parts]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - if: needs.plan.outputs.run_l2 == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: compose-receipt-*-${{ github.sha }}-${{ github.run_attempt }}
+          path: compose-receipts
+          merge-multiple: true
+      - env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          RUN_L2: ${{ needs.plan.outputs.run_l2 }}
+          PARTS_RESULT: ${{ needs.compose_parts.result }}
+          COMPOSE_MODE: ${{ inputs.compose_mode || 'parallel' }}
+        run: python3 tools/ci_stage.py verify-compose --receipts compose-receipts
       - if: needs.plan.outputs.run_l2 == 'true'
         uses: ./.github/actions/ci-receipt
         with:
