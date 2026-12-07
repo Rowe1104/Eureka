@@ -450,6 +450,7 @@ def test_operator_binds_running_images_and_research_project(
         ("WP-01", ["--wp01-preview"], [1, 2]),
         ("WP-02", [], [2, 4]),
         ("WP-03", ["--wp03-preview"], [2, 4]),
+        ("WP-04", ["--bounded-goal"], None),
     ],
 )
 def test_prepare_calls_study_bootstrap_with_bound_build(
@@ -457,7 +458,7 @@ def test_prepare_calls_study_bootstrap_with_bound_build(
     monkeypatch: pytest.MonkeyPatch,
     package: str,
     flags: list[str],
-    scores: list[int],
+    scores: list[int] | None,
 ) -> None:
     monkeypatch.syspath_prepend(str(TOOLS))
     monkeypatch.delenv("EUREKA_PREVIEW_IPV4_POOL", raising=False)
@@ -497,11 +498,15 @@ def test_prepare_calls_study_bootstrap_with_bound_build(
         "-m",
         "eureka.private_bootstrap",
         *flags,
-        "--study",
+        *(["--study"] if scores is not None else []),
     ]
-    observed = json.loads(call[-1])
-    assert [observed["previous"], observed["current"]] == [1, 2]
-    assert [observed["previous_score"], observed["current_score"]] == scores
+    if scores is not None:
+        observed = json.loads(call[-1])
+        assert [observed["previous"], observed["current"]] == [1, 2]
+        assert [observed["previous_score"], observed["current_score"]] == scores
+    else:
+        assert call[-1] == "Study how permitted input arrangements affect observed work"
+        assert "COMPOSE_PROFILES='study'" in (slot / "preview.env").read_text().splitlines()
     stamp = json.loads((mount / "build.json").read_text())
     assert stamp["tested_candidate_sha"] == ids["tested_candidate_sha"]
     assert (stamp["work_package"], stamp["data_type"], stamp["freshness"]) == (

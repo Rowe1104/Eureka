@@ -35,6 +35,8 @@ PYTHONPATH=src python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/stu
 
 逐场景记录 PASS / FAIL / NOT RUN、观察值、分母、时间、候选和证据路径。公开开发对象只有 15 种长度和三种顺序，开发测试枚举全部 45 个条件。开发演练和已见输入只能用于工程对账。在独立程序行为、产品模型回执、封存和独立评判分别取得实际证据前，保留对应项待测。Preview 启停、更新及回退沿用[开发环境指南](development.md)。
 
+对已通过正式 Gate 的指定候选执行 `python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --work-package WP-04 --port "$PORT"`。每个新 slot 的引导仅安装上层目标和有界对象，正常 study 服务随该 slot 启停。登录后从“研究 → 科研基础”打开目标并核对观测与等待。这个零产品提交的 Preview 使用自己的数据卷，实际 C1 回执及账号不导入 Preview。
+
 ## 冻结接口上的工程基线
 
 工程基线 `e18621019fc6f51f6af00e988ad1d0af51b926a6`，验收工具首版 `d47da402a563b134c03b28c308ac0a9e2296a6fa`。18 个定向用例通过，其中已有小程序用例实际遍历 45/45 个合法条件。独立临时栈 `eureka-wp04c-376378f47a` 在 PostgreSQL 16.16 与 S3 兼容的 SeaweedFS 4.56 上通过 12 个既有底层回归，包括并发抢占最后的额度、提交后丢失响应与并发重启、撤权与同键对账、未知占额、租约换代及 S3 授权边界。执行命令如下。上述证据不覆盖后续 WP-04 宿主集成。
