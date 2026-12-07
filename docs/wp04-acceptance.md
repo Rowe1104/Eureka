@@ -4,6 +4,8 @@
 
 ## 可以独立重复的检查
 
+下一阶段由负责人选择是否授权同对象工程准备、C2 和首次留出，分别签收，不自动发起科研或开封。[决定草案 0.1](research-protocols/wp04-first-holdout-decision-0.1.md)
+
 在工程依赖环境中运行以下命令。第一个命令只执行公开开发例和冻结对象；第二个消费操作者从两个独立入口采得的私有 JSON。运行前绑定实际 Gate 候选、同一 Preview 项目、目标和运行，待记录静止后取全量快照。
 
 ```sh
@@ -14,6 +16,8 @@ PYTHONPATH=src python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/stu
 对 e1529 的产品运行，两份历史还要为每个版本取真实 `recorded_at`。先核查完整授权窗内全部项目的 PG 预留/命令与实际出站提交清单，再将授权记录、出口日志及 Orca 原始回执独立整理为第三份 JSON。运行 `python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/studio.json" --orca-evidence "$OUT/orca.json"`。其中 `submit_attempts` 是每次 Eureka 实际向 Orca 提交的时间戳（含重发），完整日志中没有提交用空列表，未取得日志用 null。另取 `run_ref`、`request_ref`、实际传输原文的 `request_sha256` / `response_sha256`、`confirmed_submissions`、`actual_model`、`orca_session_ref`、`orca_terminal_ref`、`thread_ref`、`turn_ref`、`ended_at`、`stop_outcome`、独立从已核摘要回答提取的 `proposal` 及完整 `usage`。字段不可见保留 null。不能从 PG 复制这份凭证。协议 1.2 的后台请求数和整轮用量只在最终态列一次。工具核对实际观测与事前提案、判词，独立核对原文摘要及实际执行仍由操作者签收。缺少独立日志时只报告已核查的投影字段。
 
 两份输入均含 `candidate_sha`、`project_id`、`goal_ref`、`run_ref` 和 `records`。从真实 PG 的项目/目标版本表独立读取该 run 的全部 context_manifest，每条记录取 `version_ref` 和 `payload.bounded_study`（后者放入同名字段）。Studio 通过已登录浏览器的授权读取入口取同项目、同目标全部页，保留同一 run 的版本。分别核对页尾、总数和数据库事务快照，排除读取中状态改变的情形。两份文件均限定至该 run，不能通过复制第一份生成第二份。
+
+实际 @2 运行从同一目标下的 @1 产品等待版本延续。两份输入另取这个确切版本为 `predecessor`（结构同单条 record），保留首个 @2 事件的原始 `previous_version_ref`。校验目标派生的两个运行标识、旧版阻断等待及其与新版首条的直接链接。跨运行的前序记录不计入本轮请求、观测或问题分母。
 
 工具按前序精确版本重建历史，核对范围、唯一版本和每笔判断的事前预测/实际条件/判词，区分初始读数、执行判断、候选、等待以及两种渠道的已结算、未发送、仍未知请求。未知请求按原键获得可信结算后，未决数减一，已结算数加一，`reconciled` 标记其中经对账的子集。同一笔结算不能再入账。相同试验的重算、替身请求和重复事件不增加独立科学单位。两份历史相同只能证明投影一致；还需从源头查验 S3 字节、实际执行与渠道回执。
 

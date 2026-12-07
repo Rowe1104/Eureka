@@ -6,7 +6,7 @@ from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -63,6 +63,7 @@ class Snapshot(BaseModel):
     goal_ref: UUID
     run_ref: UUID
     records: Annotated[list[Record], Field(min_length=1)]
+    predecessor: Record | None = None
 
     @model_validator(mode="after")
     def complete_chain(self) -> Self:
@@ -76,7 +77,25 @@ class Snapshot(BaseModel):
                 raise ValueError("foreign run or fork")
             by_parent[study.previous_version_ref] = row
         ordered: list[Record] = []
-        current = by_parent.get(None)
+        first_parent = None
+        if self.predecessor is not None:
+            anchor = self.predecessor
+            old = anchor.bounded_study
+            if (
+                not isinstance(old, BoundedStudy)
+                or old.run_ref != uuid5(self.goal_ref, "bounded-study@1/product")
+                or not isinstance(old.detail, Waiting)
+                or old.permission.status != "blocked"
+                or self.run_ref != uuid5(self.goal_ref, "C1-130-e1529")
+                or anchor.version_ref in rows
+            ):
+                raise ValueError("invalid previous-run authority anchor")
+            first_parent = anchor.version_ref
+        current = by_parent.get(first_parent)
+        if self.predecessor is not None and (
+            current is None or not isinstance(current.bounded_study, OrcaStudy)
+        ):
+            raise ValueError("the new run does not extend the anchored version")
         while current is not None:
             ordered.append(current)
             current = by_parent.get(current.version_ref)

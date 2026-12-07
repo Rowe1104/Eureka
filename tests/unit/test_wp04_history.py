@@ -1,6 +1,6 @@
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import pytest
 
@@ -320,3 +320,33 @@ def test_unknown_send_consumes_only_slot_and_never_implies_a_confirmed_submissio
     bad = Snapshot.model_validate(data)
     with pytest.raises(ValueError, match="replaced"):
         reconcile(bad, bad)
+
+
+@pytest.mark.parametrize("problem", [None, "omitted", "wrong_id", "other_goal", "wrong_parent"])
+def test_v2_root_uses_previous_exact_project_goal_wait(problem: str | None) -> None:
+    data, _ = orca_history()
+    goal = UUID(data["goal_ref"])
+    run = str(uuid5(goal, "C1-130-e1529"))
+    data["run_ref"] = run
+    for row in data["records"]:
+        row["bounded_study"]["run_ref"] = run
+    anchor = history()["records"][-1]
+    anchor["version_ref"] = ref(20)
+    anchor["bounded_study"]["run_ref"] = str(uuid5(goal, "bounded-study@1/product"))
+    anchor["bounded_study"]["permission"]["status"] = "blocked"
+    data["records"][0]["bounded_study"]["previous_version_ref"] = anchor["version_ref"]
+    data["predecessor"] = anchor
+    if problem == "omitted":
+        del data["predecessor"]
+    elif problem == "wrong_id":
+        anchor["version_ref"] = ref(21)
+    elif problem == "other_goal":
+        anchor["bounded_study"]["run_ref"] = ref(21)
+    elif problem == "wrong_parent":
+        anchor["bounded_study"]["detail"] = data["records"][0]["bounded_study"]["detail"]
+    if problem:
+        with pytest.raises(ValueError):
+            Snapshot.model_validate(data)
+    else:
+        snapshot = Snapshot.model_validate(data)
+        assert reconcile(snapshot, snapshot)["slots_consumed"] == 1
