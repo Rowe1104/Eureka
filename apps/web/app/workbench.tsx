@@ -232,9 +232,8 @@ function Studio({
       {preview && (
         <details className="preview-build" open>
           <summary>
-            {t("Private preview", "私有预览")} ·{" "}
-            {String(preview.work_package)} · PR #
-            {String(preview.pr)} · {String(preview.data_type)}
+            {t("Private preview", "私有预览")} · {String(preview.work_package)}{" "}
+            · PR #{String(preview.pr)} · {String(preview.data_type)}
           </summary>
           <dl>
             {[
