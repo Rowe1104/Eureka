@@ -17,7 +17,7 @@ python tools/check_contracts.py
 cd apps/web && npm ci && npm run format:check && npm run lint && npm run typecheck && npm run build && npm test
 ```
 
-在仓库根目录运行隔离集成：`bash tools/check_compose.sh`。PR 必须核对最终 SHA 对应 Engineering quality、Compose acceptance、适用 Contract validation 和独立审查；纯文档 PR 的 Compose 按既有规则跳过，不能宣称重新验收运行。
+隔离集成入口为 `bash tools/check_compose.sh`。全量工程验证由 Actions 执行。PR 按下方验证范围核对 Engineering quality 的计划、实测候选、回执与独立审查；纯文档记录实际文件检查及 Compose 不适用原因。
 
 ## 正常私有业务宿主
 
@@ -195,6 +195,17 @@ python3 tools/private_preview.py discover --pr "$PR"
 生成侧纯函数为 `eureka.hypothesis_engine.discover(DiscoveryInput)`。观测使用 `{"schema_version":"wp02.observations.v1","outcome":"score","rows":[{"features":{"x":0},"value":2},{"features":{"x":1},"value":4}]}`。查询 `[{"id":"q1","features":{"x":2}}]` 的线性候选输出 6，零效应竞争预测 2，受容量限制的竞争预测 4。返回的 `candidate` 包含 WP-01 假设、精确来源、按查询 ID 的整数预测、依次对应竞争解释的预测和反驳值。效应比较始终以同一规则在首条观测输入上的预测为对照。每种竞争解释都须与主预测在至少一个给定查询上可区分。缺少所需特征或结果为非整数时保留缺失。研究范围为有界离线整数观测，模型调用次数和实际费用为零，未知费用单独记为空值。
 
 ## PR 的验证范围
+
+| 事件 | Engineering quality 的实际范围 |
+| --- | --- |
+| Draft 新开、推送、重开 | 校验合并候选、分类，执行契约及适用的 Python/Web 快检。计划保留所有适用项，延期的实库和 Compose 留待 Ready 验收。 |
+| Draft 提前验证 | 为本 PR 加 `ci-risk` 标签，执行当前变更适用的实库、Compose 及其余门禁；保留标签时后续推送继续验证，移除后恢复默认。需要完整发布候选范围时使用 `release-candidate`。 |
+| 转 Ready、直接开 Ready、Ready 推送或重开 | 每次按该事件的 head、base、实测 merge SHA 重建计划与回执。相同 head 的 Draft 转 Ready 也实际重跑全部适用项，并行请求云审。 |
+| 增删 `release-candidate` | 按事件后的标签集合重算。保留时强制完整范围，移除后恢复当前阶段和其余标签对应的计划。 |
+| 普通标签增删 | 独立并发组内跳过执行，保留当前候选的运行及必选检查。Ready 的 `ci-risk` 也按普通标签处理。 |
+| 手动运行 | Actions → Engineering quality → Run workflow，选择分支与已有选项；核对该提交和第一父提交。主干 Contract validation 继续独立运行。 |
+
+Draft 和手动验证的汇总检查使用 `Preflight` 名称。合并按 Ready 运行核对 GitHub Actions 的 S0 Compose、S0 Python、S0 Web 及 Eureka Quality Gate，查看适用项的实际结果与不适用理由。工作包指定完整三阶段时确保使用完整计划，并逐阶段核对日志。
 
 普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
 
