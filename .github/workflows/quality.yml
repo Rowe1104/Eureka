@@ -1,8 +1,13 @@
 name: Engineering quality
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
     inputs:
+      comparison_change:
+        description: Optional historical change SHA for impact replay on a frozen benchmark branch
+        type: string
+        default: ''
       compose_mode:
         description: Compose runner layout for same-commit comparisons
         type: choice
@@ -39,6 +44,8 @@ jobs:
       - id: plan
         env:
           LONG_RUN: ${{ inputs.bounded_synthetic }}
+          COMPARISON_CHANGE: ${{ inputs.comparison_change }}
+          RELEASE_CANDIDATE: ${{ contains(github.event.pull_request.labels.*.name, 'release-candidate') }}
         run: |
           args=()
           if [[ "$LONG_RUN" == true ]]; then args+=(--long-run); fi
@@ -158,6 +165,7 @@ jobs:
             bash tools/ci_bounded_study.sh
           else
             bash tools/ci_component.sh "$STAGE"
+            python3 tools/ci_stage.py record "$STAGE" --output "$EUREKA_CI_DIAGNOSTICS"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -172,8 +180,8 @@ jobs:
 
   compose_parts:
     name: Compose (${{ matrix.lane }})
-    needs: plan
-    if: needs.plan.outputs.run_l2 == 'true'
+    needs: [plan, components]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -185,8 +193,19 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: plan-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-plan
+      - if: matrix.lane != 'science' && needs.components.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: diagnostics-l1-*-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-components
+      - run: python3 tools/ci_stage.py compose-inputs --plan ci-plan/plan.json --diagnostics ci-components --output ci-diagnostics/compose-inputs.json
       - env:
           EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
+          EUREKA_COMPOSE_SELECTION: ${{ github.workspace }}/ci-diagnostics/compose-inputs.json
           LANE: ${{ matrix.lane }}
         run: bash tools/check_compose.sh "$LANE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
