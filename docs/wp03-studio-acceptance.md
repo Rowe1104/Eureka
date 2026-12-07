@@ -36,7 +36,7 @@ python3 "$OPERATOR" code --pr "$PR" |
 ```sh
 python3 "$OPERATOR" code --pr "$PR" |
   python tools/check_mechanism_browser.py --chromium "$CHROMIUM" --port "$PORT" \
-    --export "$OUT/persistence.json" --out "$OUT/browser"
+    --export "$OUT/persistence.json" --receipt "$OUT/mechanism.json" --out "$OUT/browser"
 python3 "$OPERATOR" stop --pr "$PR"
 ```
 

@@ -13,6 +13,35 @@ from playwright.sync_api import Locator, Page, expect, sync_playwright
 Row = dict[str, Any]
 
 
+def check_run(export: Row, command: Row) -> None:
+    (goal,) = export["goals"]
+    if any(export[k] != command[k] for k in ("project_id", "tested_candidate_sha")):
+        raise ValueError("Command receipt belongs to a different Preview")
+    if goal["item"]["goal_ref"] != command["goal_ref"]:
+        raise ValueError("Command receipt belongs to a different research goal")
+    versions = {r["version_ref"]: r["kind"] for r in goal["records"]}
+    for key, kind in (
+        ("context_ref", "context_manifest"),
+        ("hypothesis_ref", "mechanism_hypothesis"),
+        ("plan_ref", "experiment_plan"),
+        ("manifest_ref", "research_manifest"),
+    ):
+        if versions.get(command[key]) != kind:
+            raise ValueError(f"Missing command version {key} in persistence")
+    cohorts = {}
+    for receipt in goal["receipts"]:
+        if receipt["manifest_version_ref"] != command["manifest_ref"]:
+            continue
+        result = receipt["payload"].get("counter_result")
+        if result:
+            cohort = result["cohort"]
+            if cohort in cohorts:
+                raise ValueError("Duplicate persisted result for a command cohort")
+            cohorts[cohort] = {k: v for k, v in result.items() if k != "observations"}
+    if not cohorts or cohorts != command["cohorts"]:
+        raise ValueError("Command result summaries differ from the persisted cohorts")
+
+
 def check_cell(cell: Locator, value: object) -> None:
     if value is None:
         expect(cell).to_have_text("Not provided")
@@ -61,6 +90,12 @@ def navigate(page: Page, output: Path, export: Row) -> Row:
         identity = page.locator(".studio table.fields").first
         check_fields(identity, {"version_ref": record["version_ref"], "sha256": record["sha256"]})
         expect(page.locator(".studio h3")).to_contain_text(f"Revision {record['revision']}")
+        if record["source_refs"]:
+            check_grid(
+                page.get_by_role("table", name="Source versions", exact=True),
+                record["source_refs"],
+                ("id", "version", "sha256", "visibility"),
+            )
 
     def follow(version_ref: str) -> None:
         relation = page.get_by_role("button", name=re.compile(re.escape(version_ref) + "$"))
@@ -110,7 +145,15 @@ def navigate(page: Page, output: Path, export: Row) -> Row:
         check_grid(arms, plan["payload"]["arms"], ("name", "allocation", "intervention"))
         shot(f"plan-{plan_ref}")
         follow(panel["hypothesis_ref"])
-        expect(page.get_by_role("table", name="Competing explanations", exact=True)).to_be_visible()
+        hypothesis = records[panel["hypothesis_ref"]]["payload"].copy()
+        alternatives = hypothesis.pop("alternatives")
+        check_fields(page.get_by_role("table", name="Mechanism hypothesis", exact=True), hypothesis)
+        check_grid(
+            page.get_by_role("table", name="Competing explanations", exact=True),
+            alternatives,
+            ("explanation", "prediction"),
+        )
+        shot(f"hypothesis-{panel['hypothesis_ref']}")
         page.get_by_role("button", name="Back", exact=True).click()
         exact_version(plan)
         follow(panel["review_ref"])
@@ -127,6 +170,9 @@ def navigate(page: Page, output: Path, export: Row) -> Row:
             manifest["payload"],
         )
         run = page.get_by_role("region", name=f"Receipt {receipt['receipt_ref']}", exact=True)
+        check_fields(
+            run.get_by_role("table").first, {k: v for k, v in receipt.items() if k != "payload"}
+        )
         payload = receipt["payload"].copy()
         result = payload.pop("counter_result").copy()
         observations = result.pop("observations")
@@ -162,6 +208,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--export", type=Path, required=True)
+    parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--chromium", type=Path, required=True)
     args = parser.parse_args()
@@ -169,6 +216,7 @@ def main() -> None:
     if not code or not 1024 <= args.port <= 65535:
         parser.error("Pipe the synthetic browser code and supply a loopback port")
     export = json.loads(args.export.read_bytes())
+    check_run(export, json.loads(args.receipt.read_bytes()))
     args.out.mkdir(parents=True, exist_ok=False)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=str(args.chromium))
@@ -179,6 +227,7 @@ def main() -> None:
         login.fill(code)
         login.press("Enter")
         expect(page.locator(".studio .byline")).to_contain_text(export["project_id"])
+        expect(page.locator(".studio .byline")).to_contain_text("Synthetic data")
         report = navigate(page, args.out, export)
         page.locator(".byline button").click()
         expect(login).to_be_visible()
