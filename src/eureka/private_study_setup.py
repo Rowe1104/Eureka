@@ -121,6 +121,7 @@ def install(
     put: Callable[[PrivateConfig, str, bytes], str],
     *,
     method_trial: bool = False,
+    mechanism: bool = False,
 ) -> Goal:
     from eureka.private_bootstrap import write_private
 
@@ -130,8 +131,12 @@ def install(
         if observation
         else json.dumps(visibility.source()).encode()
     )
-    protocol = PROTOCOL if observation else visibility.PROTOCOL
+    protocol = (
+        "counter-intervention@1" if mechanism else PROTOCOL if observation else visibility.PROTOCOL
+    )
     caps = CAPS if observation else dict.fromkeys(CAPS, visibility.TARGET * 2)
+    if mechanism:
+        caps = {"action": 150, "world_tick": 150 * 62}
     program_caps = CONFIGURATION_CAPS if method_trial else caps
     seconds = 60 if observation else visibility.BATCH_SECONDS
     schema = c.ref("study/observation-schema")
@@ -201,82 +206,28 @@ def install(
                 "INSERT INTO confirmation_role VALUES (%s,%s,%s,1,%s,%s,%s)",
                 (project, ctx.actor, ctx.grant, who, who + "-service", who + "@1"),
             )
-    # Admit the program through the same signed membership, material consent and capability
-    # intersection used at registration. Its implementation kind is bound by this host.
-    owner = c.context("owner")
+    task_types: tuple[str, ...] = ("observe", "rescore", "confirm")
+    if method_trial:
+        task_types += (CONFIGURATION_TASK,)
+    if mechanism:
+        task_types = ("observe", "counter_panel")
+    grant = _enroll(db, c, policy, arc, caps, program_caps, seconds, "program", task_types)
+    write_private(STUDY_STATE / "study-program.grant", str(grant).encode())
     actor = c.ref("program")
-    capabilities = ["measure", "isolated_validation"]
-    db.execute(
-        "INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (actor, c.ref("program/team"))
-    )
-    db.execute(
-        "INSERT INTO agent VALUES (%s,%s,'paired-program','1','{}',%s,'offline')",
-        (actor, owner.actor, capabilities),
-    )
-    limits = dict(
-        max_tasks=6,
-        max_concurrent_tasks=1,
-        max_actions=caps["action"],
-        max_runtime_seconds=seconds,
-        max_upload_bytes=8192,
-        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in program_caps.items()],
-    )
-    conditions = {
-        k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
-    }
-    conditions["input"] = "fixed"
-    token = c.owner_token.get_secret_value()
-    member = Enrollment(
-        owner,
-        digest(token),
-        actor,
-        policy,
-        limits,
-        ("counter",),
-        MATERIAL_POLICY,
-        DESTINATION,
-        c.ref("program/attestation"),
-        conditions,
-        ("observe", "rescore", "confirm", CONFIGURATION_TASK)
-        if method_trial
-        else ("observe", "rescore", "confirm"),
-        ("tasks:read", "tasks:work", "sessions:manage"),
-    )
-    signed = dict(
-        project_id=str(project),
-        policy_version=str(policy),
-        mode="timed",
-        expires_at=c.expires.isoformat(),
-        scopes=list(member.allowed_scopes),
-        allowed_tools=["counter"],
-        limits=limits,
-        data_scope=dict(
-            policy_ref=MATERIAL_POLICY,
-            destination_ref=DESTINATION,
-            input_mode="public_inputs",
-            allowed_artifact_kinds=["structured_observation"],
-        ),
-    )
-    ticket = bootstrap(db, member, authenticate(db, member, token, c.ref("study/consent")), signed)
-    subject = authenticate(db, member, ticket["bootstrap_token"], c.ref("study/register"))
-    registration(
-        db,
-        member,
-        subject,
-        dict(
-            protocol_version="1.0",
-            client_name="private-paired-program",
-            client_version="1",
-            tools=["counter"],
-            capabilities=capabilities,
-            limits=limits,
-        ),
-        executor_kind="controlled_program",
-    )
-    write_private(STUDY_STATE / "study-program.grant", str(subject.ctx.grant).encode())
+    if mechanism:
+        _enroll(
+            db, c, policy, arc, caps, program_caps, seconds, "replicator", ("counter_replication",)
+        )
+        db.execute(
+            """INSERT INTO budget_account(project_id,id,kind,scope_ref,unit_ref,precision_digits,
+            window_ref,starts_at,ends_at,limit_units) VALUES (%s,%s,'actor_slot',%s,'slot',0,%s,'-infinity','infinity',1)""",
+            (project, c.ref("wp03/replica-slot"), c.ref("replicator"), c.ref("study/window")),
+        )
     accounts = {"action": action_limit, "world_tick": caps["world_tick"], "slot": 1}
     if method_trial:
         accounts["method_attempt"] = CONFIGURATION_ATTEMPTS
+    if mechanism:
+        accounts.update(action=action_limit, world_tick=2 * caps["world_tick"] + 1)
     for unit, limit in accounts.items():
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(
@@ -298,6 +249,8 @@ def install(
         if observation
         else ["observe", "confirm"]
     )
+    if mechanism:
+        names = ["observe", "counter_panel", "counter_replication"]
     if method_trial:
         names.append(CONFIGURATION_LAB)
     source = c.ref("study/source")
@@ -318,6 +271,17 @@ def install(
         )
         if method_trial and name == "observe":
             template_caps["method_attempt"] = 0
+        output_schema = policy
+        if mechanism and name != "observe":
+            from eureka.counter_experiment import output_fields
+
+            output_schema = c.ref("wp03/schema/" + name)
+            db.execute(
+                "INSERT INTO material_schema VALUES (%s,%s,'structured_observation',%s)",
+                (project, output_schema, Jsonb(output_fields(name))),
+            )
+            template_caps = caps
+            requirements.update(verification="counter-intervention@1")
         if method:
             db.execute(
                 "INSERT INTO approved_method VALUES (%s,%s,%s,%s,%s,'obs@1',%s)",
@@ -347,7 +311,7 @@ def install(
                 required,
                 MATERIAL_POLICY,
                 DESTINATION,
-                policy,
+                output_schema,
             ),
         )
         if formal:
@@ -380,9 +344,103 @@ def install(
     )
     return Goal(
         c.ref("goal"),
-        "Does the score change persist on the same input under independent rescoring?"
+        "Does a per-item increment explain the observed response on unseen input lengths?"
+        if mechanism
+        else "Does the score change persist on the same input under independent rescoring?"
         if observation
         else visibility.QUESTION,
         c.ref("study/pack"),
-        (Coverage("synthetic-counter@1", "initial", c.created, source, protocol),),
+        (
+            Coverage(
+                "synthetic-counter@1",
+                "initial",
+                c.expires if mechanism else c.created,
+                source,
+                protocol,
+            ),
+        ),
     )
+
+
+def _enroll(
+    db: Connection,
+    c: PrivateConfig,
+    policy: UUID,
+    arc: dict[str, Any],
+    caps: dict[str, int],
+    program_caps: dict[str, int],
+    seconds: int,
+    who: str,
+    task_types: tuple[str, ...],
+) -> UUID:
+    # Admit the program through the same signed membership, material consent and capability
+    # intersection used at registration. Its implementation kind is bound by this host.
+    owner = c.context("owner")
+    project, actor = c.ref("project"), c.ref(who)
+    capabilities = ["measure", "isolated_validation"]
+    db.execute(
+        "INSERT INTO actor VALUES (%s,%s,'agent',false,false)", (actor, c.ref(who + "/team"))
+    )
+    db.execute(
+        "INSERT INTO agent VALUES (%s,%s,'paired-program','1','{}',%s,'offline')",
+        (actor, owner.actor, capabilities),
+    )
+    limits = dict(
+        max_tasks=6,
+        max_concurrent_tasks=1,
+        max_actions=caps["action"],
+        max_runtime_seconds=seconds,
+        max_upload_bytes=8192,
+        resource_caps=[dict(unit_ref=k, maximum=n) for k, n in program_caps.items()],
+    )
+    conditions = {
+        k: v for k, v in arc["objects"][arc["bindings"]["conditions"]].items() if k != "independent"
+    }
+    conditions["input"] = "fixed"
+    token = c.owner_token.get_secret_value()
+    member = Enrollment(
+        owner,
+        digest(token),
+        actor,
+        policy,
+        limits,
+        ("counter",),
+        MATERIAL_POLICY,
+        DESTINATION,
+        c.ref(who + "/attestation"),
+        conditions,
+        task_types,
+        ("tasks:read", "tasks:work", "sessions:manage"),
+    )
+    signed = dict(
+        project_id=str(project),
+        policy_version=str(policy),
+        mode="timed",
+        expires_at=c.expires.isoformat(),
+        scopes=list(member.allowed_scopes),
+        allowed_tools=["counter"],
+        limits=limits,
+        data_scope=dict(
+            policy_ref=MATERIAL_POLICY,
+            destination_ref=DESTINATION,
+            input_mode="public_inputs",
+            allowed_artifact_kinds=["structured_observation"],
+        ),
+    )
+    ticket = bootstrap(db, member, authenticate(db, member, token, c.ref(who + "/consent")), signed)
+    subject = authenticate(db, member, ticket["bootstrap_token"], c.ref(who + "/register"))
+    registration(
+        db,
+        member,
+        subject,
+        dict(
+            protocol_version="1.0",
+            client_name="private-paired-program",
+            client_version="1",
+            tools=["counter"],
+            capabilities=capabilities,
+            limits=limits,
+        ),
+        executor_kind="controlled_program",
+    )
+    return subject.ctx.grant

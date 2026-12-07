@@ -1,0 +1,129 @@
+"""Execute the installed finite counter under the claimed task's lease and reserved resources."""
+
+import json
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from eureka.counter_experiment import METHOD, TASKS, delivery, run_panel
+from eureka.dare.counter_contracts import Cohort
+from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.domain.execution import Attempt
+from eureka.dare.foundation_refs import checked_sources, version_ancestry
+from eureka.dare.postgres import _digest, _one
+from eureka.dare.postgres_budget import Entry, _post, settle_evidence
+from eureka.dare.postgres_execution import PostgresExecution
+from eureka.dare.research_foundation import ExperimentPlan
+
+
+class CounterExecution(PostgresExecution):
+    def panel(
+        self,
+        ctx: CommandContext,
+        workflow: UUID,
+        task: UUID,
+        attempt: Attempt,
+        manifest: UUID,
+        cohort: Cohort,
+        source: UUID,
+        code_sha256: str,
+    ) -> bytes:
+        issued = self.context(ctx, workflow, task, attempt)
+        if issued.truncated or tuple(i.ref for i in issued.items) != (source,):
+            raise Rejected("counter_material_mismatch")
+        with self._live(ctx, workflow, task, attempt) as (db, live):
+            # Bind this exact permit, installed method and prospective manifest. The program
+            # receives only the stimulus and arm order, never database access or predictions.
+            payload, package, package_digest = _one(
+                db.execute(
+                    """
+                SELECT p.payload,i.package,t.package_sha256 FROM task t
+                JOIN research_intent i ON (i.project_id,i.id)=(t.project_id,t.package_ref)
+                JOIN research_version m ON (m.project_id,m.goal_ref,m.version_ref)=(i.project_id,i.goal_id,%s)
+                CROSS JOIN LATERAL jsonb_array_elements(m.links) l
+                JOIN research_version p ON p.project_id=m.project_id AND p.version_ref=(l->>'version_ref')::uuid
+                JOIN approved_method a ON (a.project_id,a.id,a.policy_id)=(i.project_id,(i.package->>'method')::uuid,t.policy_id)
+                JOIN research_template tpl ON (tpl.project_id,tpl.id,tpl.method_id)=(a.project_id,(i.package->>'template')::uuid,a.id)
+                WHERE (t.project_id,t.id)=(%s,%s) AND m.kind='research_manifest' AND p.kind='experiment_plan'
+                    AND tpl.task_type=%s AND tpl.protocol=%s AND a.spec_sha256=i.package->>'method_sha256'
+                    AND m.payload->'code'->>'sha256'=%s""",
+                    (manifest, ctx.project, task, TASKS[cohort], METHOD, code_sha256),
+                )
+            )
+            if (
+                package_digest != _digest(package)
+                or package.get("discriminator") != str(manifest)
+                or package.get("verification") != METHOD
+            ):
+                raise Rejected("counter_freeze_mismatch")
+            withdrawn, sources = version_ancestry(db, ctx, manifest)
+            checked_sources(db, ctx, sources)
+            if withdrawn:
+                raise Rejected("withdrawn_reference")
+            panel = ExperimentPlan.model_validate(payload).counter_panel
+            if panel is None:
+                raise Rejected("counter_plan_required")
+            assignments = [
+                (a.unit, a.length, tuple(a.order)) for a in panel.assignments if a.cohort == cohort
+            ]
+            previous = db.execute(
+                """SELECT run_id,output FROM counter_measurement
+                WHERE (project_id,manifest_ref,cohort)=(%s,%s,%s)""",
+                (ctx.project, manifest, cohort),
+            ).fetchone()
+            if previous:
+                if previous[0] != attempt.run:
+                    raise Rejected("counter_already_measured")
+                return json.dumps(
+                    delivery(previous[1]), sort_keys=True, separators=(",", ":")
+                ).encode()
+            amounts = {
+                "action": sum(len(arms) for _, _, arms in assignments),
+                "world_tick": sum(n * len(arms) for _, n, arms in assignments),
+            }
+            accounts = db.execute(
+                """SELECT a.id,a.unit_ref,r.remaining-r.unknown_held
+                FROM reservation r JOIN budget_account a ON (a.project_id,a.id)=(r.project_id,r.account_id)
+                WHERE (r.project_id,r.run_id)=(%s,%s) AND a.kind='resource' AND NOT r.closed
+                    AND a.starts_at<=clock_timestamp() AND clock_timestamp()<a.ends_at
+                ORDER BY a.id FOR UPDATE OF a,r""",
+                (ctx.project, attempt.run),
+            ).fetchall()
+            if {unit for _, unit, _ in accounts} != amounts.keys() or any(
+                available < amounts[unit] for _, unit, available in accounts
+            ):
+                raise Rejected("counter_budget_required")
+            output = run_panel(assignments)
+            db.execute(
+                "INSERT INTO counter_measurement VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    ctx.project,
+                    attempt.run,
+                    manifest,
+                    cohort,
+                    amounts["action"],
+                    amounts["world_tick"],
+                    Jsonb(output),
+                ),
+            )
+            for account, unit, _ in accounts:
+                n = amounts[unit]
+                db.execute(
+                    """UPDATE reservation SET unknown_held=unknown_held+%s
+                    WHERE (project_id,run_id,account_id)=(%s,%s,%s)""",
+                    (n, ctx.project, attempt.run, account),
+                )
+                _post(
+                    db,
+                    ctx,
+                    live.policy,
+                    attempt.run,
+                    account,
+                    Entry("unknown", attempt.run, n, unknown=n),
+                )
+                evidence = uuid4()
+                db.execute(
+                    "SELECT counter_meter_evidence(%s,%s,%s)", (attempt.run, account, evidence)
+                )
+                settle_evidence(db, ctx, live.policy, evidence)
+        return json.dumps(delivery(output), sort_keys=True, separators=(",", ":")).encode()

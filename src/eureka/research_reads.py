@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -35,6 +36,9 @@ _EVENT_PAGE = 20
 
 class ResearchReads(OfflineEvidence):
     """Same trusted enrollment/staff boundary as the per-record evidence adapter."""
+
+    # Private composition may bind an additional read-only grant for selected experimental outputs.
+    result_materials: tuple[UUID, UUID] | None = None
 
     @_retry_contention
     def browser_entry(self, bearer: str) -> Fields:
@@ -223,6 +227,20 @@ class ResearchReads(OfflineEvidence):
             if call.rid != str(ctx.project):
                 raise Rejected("not_found")
             db.execute("SELECT set_config('eureka.actor_id',%s,true)", (str(ctx.actor),))
+            if (
+                call.op == "research_foundation"
+                and self.result_materials
+                and ctx.actor == self.result_materials[0]
+            ):
+                material_grant = self.result_materials[1]
+                if db.execute(
+                    "SELECT FROM grant_record WHERE (project_id,id,actor_id)=(%s,%s,%s)",
+                    (ctx.project, material_grant, ctx.actor),
+                ).fetchone():
+                    ctx = replace(ctx, grant=material_grant)
+                    selected = _grants(db, ctx)[ctx.grant]
+                    _authorize(db, ctx, selected, Scope.RESEARCH_READ)
+                    expires = min(expires, selected.expires_at)
             as_of: datetime = db.execute("SELECT transaction_timestamp()").fetchall()[0][0]
             partition = json.dumps(
                 [
