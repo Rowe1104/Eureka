@@ -257,7 +257,12 @@ def test_junit_export_drops_captured_material_and_preserves_failure(
     source = tmp_path / "raw.xml"
     target = tmp_path / "safe.xml"
     source.write_text(
-        '<testsuites><testsuite tests="1"><testcase classname="test_ci" name="failure"><failure message="SECRET">SECRET</failure><system-out>SECRET</system-out></testcase></testsuite></testsuites>'
+        '<testsuites><testsuite tests="1"><testcase classname="test_ci" name="failure">'
+        '<properties><property name="create_db_s" value="0.125000"/>'
+        '<property name="test_call_s" value="SECRET"/>'
+        '<property name="unrelated" value="0.125000"/></properties>'
+        '<failure message="SECRET">SECRET</failure><system-out>SECRET</system-out>'
+        "</testcase></testsuite></testsuites>"
     )
     runner.export_junit(source, target)
     result = target.read_text()
@@ -265,3 +270,6 @@ def test_junit_export_drops_captured_material_and_preserves_failure(
     assert "system-out" not in result
     assert 'classname="test_ci"' in result
     assert "<failure" in result
+    assert 'name="create_db_s" value="0.125000"' in result
+    assert "test_call_s" not in result
+    assert "unrelated" not in result

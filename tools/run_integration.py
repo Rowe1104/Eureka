@@ -6,6 +6,7 @@ import argparse
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,9 @@ TARGET_LOCK_UTILIZATION = 0.65
 MEMORY_MB_PER_WORKER = 1536
 VALID_PHASES = frozenset({"empty", "write", "persisted"})
 PHASE_SKIP_ISOLATED = frozenset({"empty", "persisted"})
+TEST_TIMINGS = frozenset(
+    {"create_db_lock_s", "create_db_s", "upgrade_fixture_s", "test_call_s", "drop_db_roles_s"}
+)
 
 
 @dataclass(frozen=True)
@@ -339,6 +343,15 @@ def resolve_phase(raw_phase: str | None) -> tuple[str, bool]:
 def export_junit(source: Path, target: Path) -> None:
     """Export test identity, timing and verdict without tracebacks, SQL or captured data."""
     root = ET.parse(source).getroot()
+    timings = {
+        case: [
+            {"name": name, "value": value}
+            for prop in case.findall("properties/property")
+            if (name := prop.get("name", "")) in TEST_TIMINGS
+            and re.fullmatch(r"[0-9]{1,8}\.[0-9]{6}", value := prop.get("value", ""))
+        ]
+        for case in root.iter("testcase")
+    }
     for node in root.iter():
         node.text = None
         node.tail = None
@@ -356,6 +369,12 @@ def export_junit(source: Path, target: Path) -> None:
         for child in list(node):
             if child.tag not in {"testsuite", "testcase", "error", "failure", "skipped"}:
                 node.remove(child)
+    for case, measurements in timings.items():
+        if measurements:
+            props = ET.Element("properties")
+            for measurement in measurements:
+                ET.SubElement(props, "property", measurement)
+            case.insert(0, props)
     ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
 
 
