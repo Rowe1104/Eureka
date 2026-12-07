@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: b5f1b7f90470af5c51c8dade5c51447ff3b7841e
+          ref: 58b068e181a22ee10de5ee6ac1868e27c9766705
           fetch-depth: 2
           persist-credentials: false
       - name: Prepare matching runtime images and full write manifest
@@ -40,7 +40,7 @@ jobs:
           docker compose --env-file .env.test.example -f compose.yaml -p eureka-write2-pull config --images | sort -u > "$evidence/compose-images.txt"
           GITHUB_SHA=$(git rev-parse HEAD) GITHUB_EVENT_NAME=workflow_dispatch GITHUB_OUTPUT="$RUNNER_TEMP/benchmark-plan.out" \
             python3 tools/ci_stage.py plan --output "$RUNNER_TEMP/benchmark-plan"
-          python3 tools/ci_stage.py compose-inputs --plan "$RUNNER_TEMP/benchmark-plan/plan.json" --diagnostics "$RUNNER_TEMP/no-credit" --output "$evidence/compose-inputs.json"
+          GITHUB_SHA=$(git rev-parse HEAD) GITHUB_EVENT_NAME=workflow_dispatch python3 tools/ci_stage.py compose-inputs --plan "$RUNNER_TEMP/benchmark-plan/plan.json" --diagnostics "$RUNNER_TEMP/no-credit" --output "$evidence/compose-inputs.json"
       - name: Run same-candidate pair with separate cold builders
         env:
           SAMPLE_ORDER: ${{ matrix.order }}
