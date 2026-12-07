@@ -1,5 +1,6 @@
 """Trusted native one-turn Codex client. Uses the logged-in product, with no credential export."""
 
+import ctypes
 import json
 import os
 import shutil
@@ -84,13 +85,42 @@ def check_profile(profile: Path) -> None:
             raise RuntimeError("global_instructions_not_isolated")
 
 
+def death_job(proc: subprocess.Popen[bytes]) -> Any:
+    """Closing the controller (including abnormal exit) terminates the child process tree."""
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    # The extended information structure on 64-bit Windows starts with two
+    # LARGE_INTEGER limits and the DWORD LimitFlags; its documented size is 144.
+    if ctypes.sizeof(ctypes.c_void_p) != 8 or not job:
+        raise RuntimeError("windows_job_unavailable")
+    limits = ctypes.create_string_buffer(144)
+    ctypes.c_uint32.from_buffer(limits, 16).value = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel.SetInformationJobObject(
+        job, 9, limits, len(limits)
+    ) or not kernel.AssignProcessToJobObject(job, int(proc._handle)):
+        kernel.CloseHandle(job)
+        raise RuntimeError("windows_job_assignment_failed")
+    return lambda: kernel.CloseHandle(job)
+
+
 def metadata(
     cwd: Path, methods: list[tuple[str, dict[str, object]]], *, env: dict[str, str] | None = None
 ) -> list[dict[str, Any]]:
     binary = shutil.which("codex.exe") or shutil.which("codex")
     if binary is None:
         raise RuntimeError("codex_unavailable")
-    allowed = {"account/read", "account/rateLimits/read", "thread/read"}
+    allowed = {"account/read", "account/rateLimits/read", "thread/read", "thread/turns/list"}
     if any(method not in allowed for method, _ in methods):
         raise ValueError("unsupported metadata method")
     with subprocess.Popen(
@@ -103,6 +133,7 @@ def metadata(
         text=True,
         encoding="utf-8",
     ) as proc:
+        close_tree = death_job(proc) if os.name == "nt" else proc.kill
         watchdog = Timer(18, proc.kill)
         watchdog.start()
         try:
@@ -138,7 +169,8 @@ def metadata(
             return result[1:]
         finally:
             watchdog.cancel()
-            proc.kill()
+            close_tree()
+            proc.wait(timeout=5)
 
 
 def account(cwd: Path, account_ref: str) -> dict[str, object]:

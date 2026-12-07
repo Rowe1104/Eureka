@@ -34,7 +34,10 @@ from .test_events import drain
 from .test_research_reads import credential
 
 
-def test_single_orca_turn_host(database: str, objects: tuple[S3Client, S3Client]) -> None:
+@pytest.mark.parametrize("late", [False, True])
+def test_single_orca_turn_host(
+    database: str, objects: tuple[S3Client, S3Client], monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
     config = enroll(database, "Observe the work performed on different local integer inputs")
     ctx, goal = config.context("manager"), config.ref("goal")
     host = OrcaStudyHost(database, MaterialStore(objects[1], QUARANTINE, MATERIALS))
@@ -76,6 +79,27 @@ def test_single_orca_turn_host(database: str, objects: tuple[S3Client, S3Client]
     )
     with pytest.raises(Rejected, match="answer_mismatch"):
         host.command(ctx, goal, "finish", done.model_copy(update={"answer": "{}"}))
+    missing = BridgeEvidence.model_validate(
+        {
+            **done.model_dump(),
+            "receipt": {**turn, "usage": {**turn["usage"], "incremental_cost": None}},
+        }
+    )
+    unresolved = host.command(ctx, goal, "finish", missing)
+    assert (
+        isinstance(unresolved.study.detail, Waiting)
+        and unresolved.study.detail.reason == "orca_outcome_unresolved"
+    )
+    changed = BridgeEvidence.model_validate(
+        {**done.model_dump(), "receipt": {**turn, "usage": {**turn["usage"], "input_tokens": 99}}}
+    )
+    with pytest.raises(Rejected, match="receipt_conflict"):
+        host.command(ctx, goal, "finish", changed)
+    if late:
+        monkeypatch.setattr(
+            "eureka.orca_study._clock",
+            lambda _: reserved.study.permission.deadline + timedelta(seconds=1),
+        )
     final = host.command(ctx, goal, "finish", done)
     assert final == host.command(ctx, goal, "finish", done)
     assert final.study.turn.slots_consumed == 1 and final.study.turn.usage.backend_requests is None
@@ -87,10 +111,19 @@ def test_single_orca_turn_host(database: str, objects: tuple[S3Client, S3Client]
         WHERE project_id=%s AND record_id=%s ORDER BY revision""",
             (ctx.project, final.study.run_ref),
         ).fetchall()
+    if late:
+        assert (
+            isinstance(final.study.detail, Waiting)
+            and final.study.detail.reason == "orca_window_expired"
+        )
+        assert all(r[0] not in ("proposed", "judged") for r in result)
+        return
     assert [r[0] for r in result] == [
         "observed",
         "waiting",
         "orca_turn",
+        "orca_turn",
+        "waiting",
         "orca_turn",
         "proposed",
         "observed",

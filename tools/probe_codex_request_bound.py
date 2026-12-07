@@ -123,7 +123,7 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                 "web_search": '"disabled"',
             }
             command = isolated_command(binary)
-            if scenario!="success":
+            if scenario != "success":
                 command.append("--ephemeral")
             for name, value in settings.items():
                 command.extend(("-c", f"{name}={value}"))
@@ -143,9 +143,11 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                 events = [
                     json.loads(s)["type"] for s in result.stdout.splitlines() if s.startswith("{")
                 ]
-                if scenario=="success":
-                    _,_,model,_,answer=read_receipt(result.stdout.encode(),workspace,env=env)
-                    if not model or answer!="ok":
+                if scenario == "success":
+                    _, _, model, _, answer = read_receipt(
+                        result.stdout.encode(), workspace, env=env
+                    )
+                    if not model or answer != "ok":
                         raise AssertionError("missing synthetic turn receipt")
                 return dict(
                     scenario=scenario,

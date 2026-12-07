@@ -30,6 +30,7 @@ from eureka.dare.bounded_contracts import (
     Text,
     TurnUsage,
     UsageReceipt,
+    Waiting,
 )
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
@@ -267,7 +268,27 @@ class OrcaStudyHost(BoundedHost):
                     not evidence.answer or sha256_text(evidence.answer) != turn.response_sha256
                 ):
                     raise Rejected("orca_answer_mismatch")
-                reconcile = entry.turn.state == "send_unknown" and turn.state == "answered"
+                enrich = (
+                    entry.turn.state == turn.state == "answered"
+                    and entry.turn != turn
+                    and entry.turn.model_dump(exclude={"usage"})
+                    == turn.model_dump(exclude={"usage"})
+                    and all(
+                        value is None or value == getattr(turn.usage, key)
+                        for key, value in entry.turn.usage.model_dump().items()
+                    )
+                )
+                reconcile = (
+                    entry.turn.state == "send_unknown" and turn.state == "answered"
+                ) or enrich
+                if (
+                    enrich
+                    and isinstance(entry.detail, Waiting)
+                    and entry.detail.reason not in ("orca_outcome_unresolved", "orca_usage_unknown")
+                ):
+                    # Supplemental measurements cannot reopen an already completed experiment.
+                    write(turn, entry.detail)
+                    return TurnView(version_ref=previous, study=entry)
                 if entry.turn.state != "reserved" and not reconcile:
                     if entry.turn != turn:
                         raise Rejected("orca_receipt_conflict")

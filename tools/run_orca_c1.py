@@ -1,7 +1,6 @@
 """Windows operator bridge for the single e1529 submission through an isolated Orca terminal."""
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -15,7 +14,15 @@ from threading import Timer
 from typing import Any
 from uuid import UUID
 
-from orca_c1_client import MODEL, account, check_profile, isolated_command, metadata, product_env
+from orca_c1_client import (
+    MODEL,
+    account,
+    check_profile,
+    death_job,
+    isolated_command,
+    metadata,
+    product_env,
+)
 
 AUTHORITY = "C1-130-e1529"
 
@@ -124,35 +131,6 @@ def verify_coverage(path: Path, pinned: str, account_ref: str) -> dict[str, Any]
     return fact
 
 
-def death_job(proc: subprocess.Popen[bytes]) -> Any:
-    """Closing the controller (including abnormal exit) terminates the child process tree."""
-    from ctypes import wintypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    job = kernel.CreateJobObjectW(None, None)
-    # The extended information structure on 64-bit Windows starts with two
-    # LARGE_INTEGER limits and the DWORD LimitFlags; its documented size is 144.
-    if ctypes.sizeof(ctypes.c_void_p) != 8 or not job:
-        raise RuntimeError("windows_job_unavailable")
-    limits = ctypes.create_string_buffer(144)
-    ctypes.c_uint32.from_buffer(limits, 16).value = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not kernel.SetInformationJobObject(
-        job, 9, limits, len(limits)
-    ) or not kernel.AssignProcessToJobObject(job, int(proc._handle)):
-        kernel.CloseHandle(job)
-        raise RuntimeError("windows_job_assignment_failed")
-    return lambda: kernel.CloseHandle(job)
-
-
 def single_process(
     argv: list[str],
     prompt: bytes,
@@ -208,17 +186,82 @@ def result(
     usages = [r["usage"] for r in rows if r["type"] == "turn.completed"]
     if len(threads) != 1 or len(usages) != 1 or sum(r["type"] == "turn.started" for r in rows) != 1:
         raise ValueError("unexpected_turn_count")
-    thread = metadata(
-        workspace, [("thread/read", {"threadId": threads[0], "includeTurns": True})], env=env
-    )[0]["thread"]
+    thread, turn, answer = completed_thread(workspace, threads[0], env=env)
+    return thread["id"], turn["id"], thread["model"], usages[0], answer
+
+
+def completed_thread(
+    workspace: Path, thread_id: str, *, env: dict[str, str] | None = None
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    summary, page = metadata(
+        workspace,
+        [
+            ("thread/read", {"threadId": thread_id}),
+            ("thread/turns/list", {"threadId": thread_id, "itemsView": "full", "limit": 2}),
+        ],
+        env=env,
+    )
+    thread = summary["thread"]
     if (
-        thread["id"] != threads[0]
-        or len(thread["turns"]) != 1
+        thread["id"] != thread_id
+        or page.get("nextCursor")
+        or len(page["data"]) > 1
         or Path(thread["cwd"]).resolve() != workspace.resolve()
         or thread.get("model") != MODEL
     ):
         raise ValueError("provider_thread_mismatch")
-    turn = thread["turns"][0]
+    if not page["data"]:
+        # 0.174 can return an empty paginated projection for a completed exec.
+        # Its official exact-thread metadata also supplies the file of this research thread.
+        path = Path(thread["path"])
+        if (
+            thread["source"] != "exec"
+            or thread.get("sessionId") != thread_id
+            or not path.name.endswith("-" + str(UUID(thread_id)) + ".jsonl")
+            or path.stat().st_size > 4_000_000
+        ):
+            raise ValueError("research_transcript_not_bound")
+        starts, contexts, ends = [], [], []
+        token_usage = {}
+        with path.open(encoding="utf-8") as f:
+            header = json.loads(next(f))
+            if (
+                header["type"] != "session_meta"
+                or header["payload"]["id"] != thread_id
+                or Path(header["payload"]["cwd"]).resolve() != workspace.resolve()
+            ):
+                raise ValueError("research_transcript_not_bound")
+            for line in f:
+                row = json.loads(line)
+                data = row["payload"]
+                if row["type"] == "turn_context":
+                    contexts.append((data.get("turn_id"), data.get("model")))
+                elif row["type"] == "event_msg" and data.get("type") == "task_started":
+                    starts.append(data["turn_id"])
+                elif row["type"] == "event_msg" and data.get("type") == "task_complete":
+                    ends.append((data["turn_id"], row["timestamp"], data.get("last_agent_message")))
+                elif row["type"] == "event_msg" and data.get("type") == "token_count":
+                    token_usage = (data.get("info") or {}).get("total_token_usage") or token_usage
+        if (
+            len(starts) != 1
+            or len(ends) != 1
+            or starts[0] != ends[0][0]
+            or set(contexts) != {(starts[0], MODEL)}
+        ):
+            raise ValueError("unverified_research_turn")
+        turn_id, ended, answer = ends[0]
+        if not isinstance(answer, str) or not 0 < len(answer.encode()) <= 16384:
+            raise ValueError("missing_final_answer")
+        return (
+            thread,
+            {
+                "id": turn_id,
+                "completedAt": datetime.fromisoformat(ended).timestamp(),
+                "usage": token_usage,
+            },
+            answer,
+        )
+    turn = page["data"][0]
     messages = [
         i["text"]
         for i in turn["items"]
@@ -226,7 +269,7 @@ def result(
     ]
     if turn["status"] != "completed" or not messages or len(messages[-1].encode()) > 16384:
         raise ValueError("missing_final_answer")
-    return thread["id"], turn["id"], thread["model"], usages[0], messages[-1]
+    return thread, turn, messages[-1]
 
 
 def run_reserved(root: Path, journal: TrialJournal) -> None:
@@ -274,6 +317,7 @@ def run_reserved(root: Path, journal: TrialJournal) -> None:
             check,
             product_env(),
         )
+        completed_at = utc().isoformat()
         rows = [json.loads(s) for s in raw.splitlines() if s.strip()]
         journal.fact(
             "exec_receipt",
@@ -296,6 +340,7 @@ def run_reserved(root: Path, journal: TrialJournal) -> None:
             journal.fact("quota_after", {"status": "unknown"})
         turn.update(
             state="answered",
+            ended_at=completed_at,
             confirmed_submissions=1,
             thread_ref=thread,
             turn_ref=turn_id,
@@ -329,17 +374,73 @@ def run_reserved(root: Path, journal: TrialJournal) -> None:
                 "reason": str(exc)[:160] if isinstance(exc, RuntimeError) else "unresolved",
             },
         )
-    turn["ended_at"] = utc().isoformat()
+    if not turn["ended_at"]:
+        turn["ended_at"] = utc().isoformat()
     delivery = {**evidence, "receipt": turn, "answer": answer}
     journal.fact("delivery", delivery)
     persisted = host(container, project, "finish", delivery)
     journal.fact("persisted", persisted)
 
 
+def reconcile(root: Path, journal: TrialJournal) -> dict[str, Any]:
+    """Read only the original completed native thread; this path never invokes Codex exec."""
+    original = journal.last("delivery")
+    spec = journal.last("reservation")
+    saved = journal.last("exec_receipt")
+    if not original or not spec or not saved or saved["exit_code"] != 0:
+        raise RuntimeError("completed_exec_receipt_required")
+    old = original["receipt"]
+    if old["state"] == "answered" and all(
+        old["usage"][k] is not None for k in ("input_tokens", "output_tokens", "incremental_cost")
+    ):
+        return original
+    if (
+        old["state"] not in ("send_unknown", "answered")
+        or len(saved["threads"]) != 1
+        or len(saved["usage"]) != 1
+        or saved["events"].count("turn.started") != 1
+        or saved["events"].count("turn.completed") != 1
+    ):
+        raise RuntimeError("exact_turn_receipt_required")
+    workspace = root / "workspace"
+    thread, turn, answer = completed_thread(workspace, saved["threads"][0])
+    quota = account(workspace, original["account_ref"])
+    journal.fact("quota_after", quota)
+    usage = {
+        **(turn.get("usage") or {}),
+        **{k: v for k, v in saved["usage"][0].items() if v is not None},
+    }
+    receipt = {
+        **original["receipt"],
+        "state": "answered",
+        "confirmed_submissions": 1,
+        "thread_ref": thread["id"],
+        "turn_ref": turn["id"],
+        "actual_model": thread["model"],
+        "response_sha256": digest(answer.encode()),
+        "stop_outcome": "not_needed",
+        "ended_at": old["ended_at"]
+        if old["state"] == "answered"
+        else datetime.fromtimestamp(turn["completedAt"], UTC).isoformat(),
+        "usage": {
+            "input_tokens": usage.get("input_tokens"),
+            "cached_input_tokens": usage.get("cached_input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "reasoning_output_tokens": usage.get("reasoning_output_tokens"),
+            "backend_requests": None,
+            "incremental_cost": 0,
+        },
+    }
+    delivery = {**original, "receipt": receipt, "answer": answer}
+    journal.fact("delivery", delivery)
+    return delivery
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute-reservation", action="store_true")
     parser.add_argument("--probe-terminal", action="store_true")
+    parser.add_argument("--reconcile", action="store_true")
     parser.add_argument("--container")
     parser.add_argument("--project")
     parser.add_argument("--account")
@@ -348,6 +449,14 @@ def main() -> None:
     root = Path(os.environ["LOCALAPPDATA"]) / "Eureka" / "research" / AUTHORITY
     root.mkdir(parents=True, exist_ok=True)
     journal = TrialJournal(root)
+    if args.reconcile:
+        delivery = reconcile(root, journal)
+        spec = journal.last("reservation")
+        assert spec
+        persisted = host(spec["container"], spec["project"], "finish", delivery)
+        journal.fact("persisted", persisted)
+        print(json.dumps(persisted))
+        return
     if args.probe_terminal:
         workspace = root / "workspace"
         fact = {
