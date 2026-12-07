@@ -12,6 +12,7 @@ from mypy_boto3_s3 import S3Client
 from sqlalchemy.exc import DBAPIError
 
 from eureka.bounded_host import BoundedHost
+from eureka.bounded_practice import PracticeHost
 from eureka.dare.bounded_contracts import (
     Judged,
     ModelInput,
@@ -24,6 +25,7 @@ from eureka.dare.bounded_contracts import (
 from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_events import EventWorker
+from eureka.dare.practice_contracts import PracticeInput, Predictions
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.orca_study import BridgeEvidence, OrcaStudyHost, sha256_text
 from eureka.private_bootstrap import install_project, source_version
@@ -177,7 +179,7 @@ class Double:
         return self.replies.get(request_ref) if self.reconciled else None
 
 
-def enroll(database: str, title: str) -> PrivateConfig:
+def enroll(database: str, title: str, *, practice: bool = False) -> PrivateConfig:
     now = datetime.now(UTC)
     c = PrivateConfig.model_validate(
         dict(
@@ -201,8 +203,121 @@ def enroll(database: str, title: str) -> PrivateConfig:
         )
     )
     with psycopg.connect(database) as db:
-        install_project(db, c, source_version(c), None, 2, False, False, bounded_goal=title)
+        install_project(
+            db,
+            c,
+            source_version(c),
+            None,
+            2,
+            False,
+            False,
+            bounded_goal=title,
+            bounded_practice=practice,
+        )
     return c
+
+
+def test_bounded_practice(database: str, objects: tuple[S3Client, S3Client]) -> None:
+    c = enroll(database, "Exercise local ordering in development", practice=True)
+    other = enroll(database, "Keep the original study private")
+    store = MaterialStore(objects[1], QUARANTINE, MATERIALS)
+    drain(EventWorker(database))
+    manager, staff, goal = c.context("manager"), c.context("staff"), c.ref("goal")
+    host = PracticeHost(database, store)
+    spec = PracticeInput(
+        purpose="development_practice",
+        slot=uuid4(),
+        ranks=(2, 0, 3, 1),
+        predictions=Predictions(primary=5, rival=6),
+    )
+    with pytest.raises(Rejected, match="development_practice_required"):
+        host.allocate(other.context("manager"), other.ref("goal"), spec)
+    with pytest.raises(Rejected, match="practice_requires_bounded_observation"):
+        host.allocate(manager, goal, spec)
+    with pytest.raises(Rejected, match="practice_channel_forbidden"):
+        OrcaStudyHost(database, store).command(manager, goal, "open")
+    baseline = host.run(manager, goal)
+    with pytest.raises(Rejected):
+        host.allocate(staff, goal, spec)
+    with pytest.raises(Rejected):
+        host.allocate(other.context("manager"), goal, spec)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        versions = list(
+            pool.map(
+                lambda _: PracticeHost(database, store).allocate(manager, goal, spec), range(2)
+            )
+        )
+    allocated = versions[0]
+    assert allocated == versions[1]
+    with pytest.raises(Rejected, match="practice_reading_pending"):
+        host.blind(staff, goal, spec.slot)
+    with pytest.raises(Rejected, match="duplicate_practice_condition"):
+        host.allocate(manager, goal, spec.model_copy(update={"slot": uuid4()}))
+    with pytest.raises(Rejected, match="practice_slot_conflict"):
+        host.allocate(manager, goal, spec.model_copy(update={"ranks": (1, 3, 0, 2)}))
+    with pytest.raises(Rejected, match="practice_allocation_mismatch"):
+        host.measure(manager, goal, spec.slot, uuid4())
+    with pytest.raises(Rejected):
+        host.measure(staff, goal, spec.slot, allocated)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        measured = list(
+            pool.map(
+                lambda _: PracticeHost(database, store).measure(
+                    manager, goal, spec.slot, allocated
+                ),
+                range(2),
+            )
+        )
+    recovered = PracticeHost(database, store)
+    assert measured[0] == measured[1] == recovered.measure(manager, goal, spec.slot, allocated)
+    assert recovered.allocate(manager, goal, spec) == allocated
+    assert recovered.run(manager, goal) == baseline
+    assert recovered.blind(staff, goal, spec.slot).model_dump(mode="json") == {
+        "purpose": "development_practice",
+        "slot": str(spec.slot),
+        "predictions": {"primary": 5, "rival": 6},
+        "comparisons": 5,
+        "verdict": "primary_only",
+    }
+    with pytest.raises(Rejected):
+        recovered.blind(c.context("owner"), goal, spec.slot)
+    with pytest.raises(Rejected):
+        recovered.exposure(staff, goal)
+    exposure = recovered.exposure(manager, goal)
+    assert isinstance(exposure["records"], list)
+    allocation, reading = exposure["records"]
+    assert allocation["version_ref"] == reading["allocation_version"] == str(allocated)
+    assert allocation["ranks"] == [2, 0, 3, 1]
+    assert reading["version_ref"] == str(measured[0])
+    with host.authorized(manager) as db:
+        assert db.execute("SELECT count(*) FROM bounded_engineering_slot").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM research_version WHERE payload#>>'{bounded_study,schema_version}'='bounded-study@2'"
+        ).fetchone() == (0,)
+        binding = host.enrollment(db, manager, goal)
+        assert exposure["source"] == {
+            "id": str(binding.source.id),
+            "sha256": binding.source.sha256,
+            "version": binding.source.version,
+            "visibility": "public",
+        }
+    token = uuid4().hex
+    reads = ResearchReads(
+        database,
+        manager.project,
+        uuid4().hex,
+        (credential(staff, token, (Scope.RESEARCH_READ, Scope.OPERATIONS_READ)),),
+    )
+    records = reads.research_foundation(token, "", goal)["records"]
+    assert {str(allocated), str(measured[0])}.isdisjoint(r["version_ref"] for r in records)
+    assert any(r["version_ref"] == str(baseline) for r in records)
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE grant_record SET revoked_at=clock_timestamp() WHERE (project_id,id)=(%s,%s)",
+            (manager.project, manager.grant),
+        )
+    with pytest.raises(Rejected):
+        recovered.measure(manager, goal, spec.slot, allocated)
 
 
 @pytest.mark.parametrize("scenario", ["replay", "timeout", "deadline", "revoked"])

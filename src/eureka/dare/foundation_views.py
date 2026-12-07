@@ -59,7 +59,8 @@ def foundation_page(
         records = cur.execute(
             """SELECT project_id,goal_ref,kind,record_id,version_ref,revision,
             schema_version,sha256,actor_ref,recorded_at,source_refs,payload,links FROM research_version
-            WHERE (project_id,goal_ref)=(%s,%s) ORDER BY recorded_at,version_ref""",
+            WHERE (project_id,goal_ref)=(%s,%s) AND NOT (payload ? 'bounded_practice')
+            ORDER BY recorded_at,version_ref""",
             (ctx.project, goal),
         ).fetchall()
         for row in records:

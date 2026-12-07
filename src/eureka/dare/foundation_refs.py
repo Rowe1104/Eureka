@@ -176,12 +176,15 @@ def validate_draft(
     if not REQUIRED_LINKS[payload.kind] <= roles or (isinstance(payload, Program) and draft.links):
         raise Rejected("missing_dependency")
     for link in draft.links:
-        _one(
+        (practice,) = _one(
             db.execute(
-                "SELECT 1 FROM research_version WHERE (project_id,goal_ref,kind,version_ref)=(%s,%s,%s,%s)",
+                """SELECT payload ? 'bounded_practice' FROM research_version
+                WHERE (project_id,goal_ref,kind,version_ref)=(%s,%s,%s,%s)""",
                 (project, goal, link.role, link.version_ref),
             )
         )
+        if practice and not (isinstance(payload, ContextManifest) and payload.bounded_practice):
+            raise Rejected("practice_dependency_forbidden")
         withdrawn, inherited = ancestors(db, project, link.version_ref)
         if withdrawn:
             raise Rejected("withdrawn_reference")

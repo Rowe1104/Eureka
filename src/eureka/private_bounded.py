@@ -7,6 +7,8 @@ import sys
 from typing import cast
 from uuid import UUID
 
+from pydantic import ValidationError
+
 from eureka.bounded_host import BoundedHost
 from eureka.dare.domain.authority import Rejected
 from eureka.private_bounded_setup import PROTOCOL
@@ -44,13 +46,62 @@ def advance(deployment: Deployment, project: UUID) -> dict[str, str]:
     )
 
 
+def _practice_input() -> bytes:
+    data = sys.stdin.buffer.read(4097)
+    if len(data) > 4096:
+        raise Rejected("practice_input_limit")
+    return data
+
+
+def _practice(deployment: Deployment, args: argparse.Namespace) -> None:
+    from eureka.bounded_practice import PracticeHost
+    from eureka.dare.practice_contracts import PracticeInput
+
+    config = deployment.config
+    if os.environ.get("EUREKA_PRIVATE_PREVIEW") == "1" or args.project != config.ref("project"):
+        raise Rejected("development_practice_required")
+    deployment.check()
+    host = PracticeHost(deployment.connections.pg, deployment.store)
+    goal = config.ref("goal")
+    manager = config.context("manager", f"bounded/practice/{args.practice}")
+    match args.practice:
+        case "allocate":
+            try:
+                spec = PracticeInput.model_validate_json(_practice_input())
+            except ValidationError:
+                raise Rejected("invalid_practice_input") from None
+            ref = host.allocate(manager, goal, spec)
+            print(json.dumps({"slot": str(spec.slot), "allocation_version": str(ref)}))
+        case "measure":
+            ref = host.measure(manager, goal, args.slot, args.allocation_version)
+            print(json.dumps({"slot": str(args.slot), "result_version": str(ref)}))
+        case "blind":
+            reviewer = config.context("staff", "bounded/practice/blind")
+            print(host.blind(reviewer, goal, args.slot).model_dump_json())
+        case "exposure":
+            print(json.dumps(host.exposure(manager, goal)))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=UUID)
-    parser.add_argument("--orca", choices=("open", "reserve", "check", "finish", "block"))
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--orca", choices=("open", "reserve", "check", "finish", "block"))
+    operation.add_argument("--practice", choices=("allocate", "measure", "blind", "exposure"))
+    parser.add_argument("--slot", type=UUID)
+    parser.add_argument("--allocation-version", type=UUID)
     args = parser.parse_args()
+    if (args.slot is not None) != (args.practice in ("measure", "blind")) or (
+        args.allocation_version is not None
+    ) != (args.practice == "measure"):
+        parser.error("measure requires --slot and --allocation-version; blind requires --slot")
     deployment = Deployment.load()
-    if args.orca:
+    if args.practice:
+        try:
+            _practice(deployment, args)
+        except Rejected as exc:
+            raise SystemExit(str(exc)) from None
+    elif args.orca:
         from eureka.orca_study import BridgeEvidence, Operation, OrcaStudyHost
 
         if (
