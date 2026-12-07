@@ -11,6 +11,8 @@ python -m pytest -q tests/unit/test_wp04_history.py tests/unit/test_bounded_stud
 PYTHONPATH=src python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/studio.json"
 ```
 
+对 e1529 的产品运行，两份历史还要为每个版本取真实 `recorded_at`。先核查完整授权窗内全部项目的 PG 预留/命令与实际出站提交清单，再将授权记录、出口日志及 Orca 原始回执独立整理为第三份 JSON。运行 `python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/studio.json" --orca-evidence "$OUT/orca.json"`。其中 `submit_attempts` 是每次 Eureka 实际向 Orca 提交的时间戳（含重发），完整日志中没有提交用空列表，未取得日志用 null。另取 `run_ref`、`request_ref`、实际传输原文的 `request_sha256` / `response_sha256`、`confirmed_submissions`、`actual_model`、`orca_session_ref`、`orca_terminal_ref`、`thread_ref`、`turn_ref`、`ended_at`、`stop_outcome`、独立从已核摘要回答提取的 `proposal` 及完整 `usage`。字段不可见保留 null。不能从 PG 复制这份凭证。协议 1.2 的后台请求数和整轮用量只在最终态列一次。工具核对实际观测与事前提案、判词，独立核对原文摘要及实际执行仍由操作者签收。缺少独立日志时只报告已核查的投影字段。
+
 两份输入均含 `candidate_sha`、`project_id`、`goal_ref`、`run_ref` 和 `records`。从真实 PG 的项目/目标版本表独立读取该 run 的全部 context_manifest，每条记录取 `version_ref` 和 `payload.bounded_study`（后者放入同名字段）。Studio 通过已登录浏览器的授权读取入口取同项目、同目标全部页，保留同一 run 的版本。分别核对页尾、总数和数据库事务快照，排除读取中状态改变的情形。两份文件均限定至该 run，不能通过复制第一份生成第二份。
 
 工具按前序精确版本重建历史，核对范围、唯一版本和每笔判断的事前预测/实际条件/判词，区分初始读数、执行判断、候选、等待以及两种渠道的已结算、未发送、仍未知请求。未知请求按原键获得可信结算后，未决数减一，已结算数加一，`reconciled` 标记其中经对账的子集。同一笔结算不能再入账。相同试验的重算、替身请求和重复事件不增加独立科学单位。两份历史相同只能证明投影一致；还需从源头查验 S3 字节、实际执行与渠道回执。
@@ -45,3 +47,17 @@ python -m pytest -q \
 ```
 
 测试使用新数据库、对象卷、本次生成的临时凭据和内部网络，未映射宿主端口。启动/退出时 Linux 可用字节分别为 971503824896 / 971454812160，承载 VHDX 的 C 盘为 41658687488 / 41658281984，工作区 D 盘为 263208443904 / 263208390656。首次临时运行的标识被 YAML 当作科学记数法，12 个用例在夹具初始化即报错；为标识加引号后以全新栈重测。两个栈的容器、卷、网络及 IPAM 预留均已按项目清理。
+
+## 首次零产品提交的宿主与 Studio 联调
+
+开发组合提交 `5e63af6ca7ce2b523f7ed922f43594f7b00a5168` 的两个父提交为宿主 `3c9c9026703360b247103adf156be35c525935b5` 和 Studio `8c21ad3333f6ed28f013bec2ef50629466667f4e`，源码树 `3a8081a58adac1579e119a578204e126f10597ef`。本次基于历史 @1 工程路径，正常产品入口尚无传输实现。使用两个候选的原 Dockerfile 构建，启动新私有项目 PG、S3 与拒绝账本。迁移 m022，ARP 1.0。运行 ID `eureka-wp04c-studio-c404e80ddd`，回环端口 19685。宿主只收到上层目标，bootstrap 使用 `--bounded-goal`，由 Worker、Recovery、private-study 自动推进。
+
+| 实测项目 | 结果 |
+| --- | --- |
+| 正常程序与持久等待 | 初始读数 2 条，后继状态 `product_coverage_unavailable`。产品已发送 0、未发送回执 1、该未发送请求输入/输出 tokens 0/0、新增费用 0；工程表中调用、预留和结算各 0。产品全局已用额度未知。科研问题 0、实际干预 0。 |
+| 独立 PG/S3 与浏览器 | PG 读取同一运行的 2 个 context 版本，按授权的物理 S3 版本回读程序快照 1160 字节，SHA-256 为 `45984d76d5be38e1ec0538c6ef8d180264983b19b2fb37a9d931836825326097`。Chrome 158.0.8127.108 登录私有 Studio，打开获准目标，沿“初始观测→后继等待”核查实际读数、原因、未发送与费用。浏览器实际收到的完整目标页与 PG 对账，后续轮询、退出、刷新及无效访问码拒绝通过。 |
+| 重启和重放 | 重启本项目 Worker 与 private-study，按原项目再读宿主。两个正常入口回执逐字一致，PG/S3 前后完整导出的 SHA-256 同为 `9ae3c0f7574cf879be34ac7e2377d61ec137bcfd8a0737e08b5d694bc3717e83`。 |
+| 实库工程替身 | 另起 `eureka-wp04c-0d2501b972`，以同一组合源码执行 `tests/integration/test_bounded_host.py`，并发重放、计费未知后原键查询、共享 30 分钟截止及撤权 4/4 PASS。工程回归中的 8 次替身结算仅反映 @1。首轮测试容器缺少公开契约目录，收集失败；只读挂载候选的 docs 后通过。 |
+| 本轮未测 | @2 一轮授权的真实提交与独立回执、真实回答到干预、独立科研评判、正式留出、最终 Gate 候选和双 slot 回退。 |
+
+两种镜像的 ID 分别为 `sha256:61f4cfca37ce5fd86abc8a651519f06ac1cc554e49c65e2c6bef6bcf61b27c8f` 和 `sha256:966339bd11dd82e1122b43086be5a1e6fc7bffe7e3c64955c4edc5f963a6be14`。私有原始记录位于执行者工作区 `.local/wp04c-130/combo-3c9c902-8c21ad3/`，含启动命令、PG 与浏览器分别采集的 JSON、三张真实截图及重启回执。测试前 Linux/C/D 盘可用字节为 971503271936 / 41696116736 / 263208087552，退出后为 969377411072 / 41663655936 / 263186325504。已按本次项目身份移除容器、数据卷、网络、IPAM 预留、凭据及两个临时镜像标签，私有证据保留。

@@ -3,17 +3,22 @@
 import argparse
 import json
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from eureka.dare.bounded_contracts import (
     BoundedStudy,
     Judged,
     Observed,
+    OrcaStudy,
+    OrcaTurnReceipt,
+    Proposal,
     Proposed,
+    TurnUsage,
     UsageReceipt,
     Waiting,
 )
@@ -22,7 +27,31 @@ from eureka.dare.bounded_contracts import (
 class Record(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_ref: UUID
-    bounded_study: BoundedStudy
+    recorded_at: AwareDatetime | None = None
+    bounded_study: Annotated[BoundedStudy | OrcaStudy, Field(discriminator="schema_version")]
+
+
+class TransportEvidence(BaseModel):
+    """Private independent egress log and Orca receipt for one closed observation window."""
+
+    model_config = ConfigDict(extra="forbid")
+    run_ref: UUID
+    request_ref: UUID
+    request_sha256: str
+    # One timestamp per outbound submit (including retransmissions). Null denotes missing logs.
+    submit_attempts: list[AwareDatetime] | None
+    confirmed_submissions: Annotated[int, Field(strict=True, ge=0)] | None
+    actual_model: str | None
+    orca_session_ref: str | None
+    orca_terminal_ref: str | None
+    thread_ref: str | None
+    turn_ref: str | None
+    ended_at: AwareDatetime | None
+    response_sha256: str | None
+    stop_outcome: Literal["not_needed", "confirmed", "unknown"] | None
+    # Independent extraction from the exact answer bytes referenced by response_sha256.
+    proposal: Proposal | None
+    usage: TurnUsage
 
 
 class Snapshot(BaseModel):
@@ -57,7 +86,108 @@ class Snapshot(BaseModel):
         return self
 
 
-def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
+def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, int | None]:
+    first = pg.records[0].bounded_study
+    assert isinstance(first, OrcaStudy)
+    prior: OrcaTurnReceipt | None = None
+    accepted: list[Proposal] = []
+    for record in pg.records:
+        study = record.bounded_study
+        if not isinstance(study, OrcaStudy) or study.permission != first.permission:
+            raise ValueError("mixed authority or deadline in a single turn")
+        turn = study.turn
+        if turn.slots_consumed:
+            if turn.reserved_at is None or not (
+                timedelta(0) < study.permission.deadline - turn.reserved_at <= timedelta(minutes=30)
+            ):
+                raise ValueError("reservation outside the authorized window")
+            if turn.ended_at is not None and turn.ended_at < turn.reserved_at:
+                raise ValueError("completion predates reservation")
+        if prior is not None and prior.slots_consumed:
+            if (
+                turn.slots_consumed != 1
+                or turn.request_ref != prior.request_ref
+                or turn.request_sha256 != prior.request_sha256
+                or turn.reserved_at != prior.reserved_at
+                or (prior.confirmed_submissions == 1 and turn.confirmed_submissions != 1)
+                or (
+                    prior.state in {"send_unknown", "submitted", "answered"}
+                    and turn.state == "reserved"
+                )
+                or (prior.state == "answered" and turn.state != "answered")
+                or (
+                    prior.response_sha256 is not None
+                    and prior.response_sha256 != turn.response_sha256
+                )
+                or (prior.turn_ref is not None and prior.turn_ref != turn.turn_ref)
+                or (prior.thread_ref is not None and prior.thread_ref != turn.thread_ref)
+            ):
+                raise ValueError("original reservation, submission or answer was replaced")
+        if isinstance(study.detail, Proposed) or (
+            study.round_number == 1 and isinstance(study.detail, Observed)
+        ):
+            if (
+                turn.state != "answered"
+                or turn.ended_at is None
+                or record.recorded_at is None
+                or not (turn.ended_at <= record.recorded_at < study.permission.deadline)
+            ):
+                raise ValueError("intervention lacks a timely completed answer")
+        if isinstance(study.detail, Proposed):
+            receipt = study.detail.receipt
+            if (
+                turn.usage.incremental_cost != 0
+                or receipt.channel != "product_gpt"
+                or receipt.request_ref != turn.request_ref
+            ):
+                raise ValueError("intervention lacks the covered product turn")
+            accepted.append(study.detail.proposal)
+        prior = turn
+    assert prior is not None
+    if evidence is not None:
+        if (
+            evidence.run_ref != pg.run_ref
+            or evidence.request_ref != prior.request_ref
+            or evidence.request_sha256 != prior.request_sha256
+            or evidence.confirmed_submissions != prior.confirmed_submissions
+            or evidence.response_sha256 != prior.response_sha256
+            or evidence.stop_outcome != prior.stop_outcome
+            or evidence.ended_at != prior.ended_at
+            or evidence.actual_model != prior.actual_model
+            or evidence.orca_session_ref != prior.orca_session_ref
+            or evidence.orca_terminal_ref != prior.orca_terminal_ref
+            or evidence.thread_ref != prior.thread_ref
+            or evidence.turn_ref != prior.turn_ref
+            or evidence.usage != prior.usage
+            or any(proposal != evidence.proposal for proposal in accepted)
+        ):
+            raise ValueError("independent transport receipt or actual proposal differs")
+        attempts = evidence.submit_attempts
+        if attempts is not None:
+            if len(attempts) > prior.slots_consumed or (
+                prior.confirmed_submissions == 1 and not attempts
+            ):
+                raise ValueError("missing or duplicate host-to-Orca submission")
+            for attempt in attempts:
+                if prior.reserved_at is None or not (
+                    prior.reserved_at <= attempt < first.permission.deadline
+                ):
+                    raise ValueError("submission outside the authorized window")
+    return {
+        "slots_consumed": prior.slots_consumed,
+        "confirmed_submissions": prior.confirmed_submissions,
+        "observed_submit_attempts": (
+            len(evidence.submit_attempts)
+            if evidence is not None and evidence.submit_attempts is not None
+            else None
+        ),
+        **prior.usage.model_dump(),
+    }
+
+
+def reconcile(
+    pg: Snapshot, studio: Snapshot, evidence: TransportEvidence | None = None
+) -> dict[str, int | None]:
     if pg != studio:
         raise ValueError("candidate, scope or exact Studio history differs from PostgreSQL")
     totals: Counter[str] = Counter(
@@ -113,7 +243,7 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
                 totals["proposals"] += 1
             else:
                 totals["waits"] += 1
-            if receipt is not None:
+            if receipt is not None and isinstance(study, BoundedStudy):
                 prior = requests.get(receipt.request_ref)
                 if prior is not None:
                     if (
@@ -134,6 +264,23 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
                         raise ValueError("product dispatch without recorded coverage")
                 requests[receipt.request_ref] = receipt
                 totals[f"{receipt.channel}_{receipt.disposition}"] += 1
+    if isinstance(pg.records[0].bounded_study, OrcaStudy):
+        # The same whole-turn receipt can appear on many scientific records.
+        return {
+            **{
+                key: totals[key]
+                for key in (
+                    "observation_rows",
+                    "initial_observation_rows",
+                    "judged_trials",
+                    "proposals",
+                    "waits",
+                )
+            },
+            **verify_turn(pg, evidence),
+        }
+    if evidence is not None or any(isinstance(r.bounded_study, OrcaStudy) for r in pg.records):
+        raise ValueError("unexpected single-turn evidence or mixed study versions")
     return dict(totals)
 
 
@@ -141,10 +288,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("postgres", type=Path)
     parser.add_argument("studio", type=Path)
+    parser.add_argument("--orca-evidence", type=Path)
     args = parser.parse_args()
     pg = Snapshot.model_validate_json(args.postgres.read_bytes())
     studio = Snapshot.model_validate_json(args.studio.read_bytes())
-    print(json.dumps(reconcile(pg, studio), sort_keys=True))
+    evidence = (
+        TransportEvidence.model_validate_json(args.orca_evidence.read_bytes())
+        if args.orca_evidence
+        else None
+    )
+    print(json.dumps(reconcile(pg, studio, evidence), sort_keys=True))
 
 
 if __name__ == "__main__":

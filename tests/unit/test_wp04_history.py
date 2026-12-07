@@ -6,7 +6,7 @@ import pytest
 
 with pytest.MonkeyPatch.context() as workspace:
     workspace.syspath_prepend(str(Path(__file__).resolve().parents[2]))
-    from tools.check_wp04_history import Snapshot, reconcile
+    from tools.check_wp04_history import Snapshot, TransportEvidence, reconcile
 
 
 def ref(number: int) -> str:
@@ -57,6 +57,7 @@ def history() -> dict[str, Any]:
                 "version_ref": ref(i + 1),
                 "bounded_study": {
                     "run_ref": ref(102),
+                    "schema_version": "bounded-study@1",
                     "previous_version_ref": ref(i) if i else None,
                     "round_number": int(i > 0),
                     "permission": {
@@ -177,3 +178,145 @@ def test_same_key_unknown_reconciles_once_without_a_second_dispatch(drift: str |
         counts = reconcile(snapshot, snapshot)
         assert counts["product_gpt_settled"] == counts["product_gpt_reconciled"] == 1
         assert counts["product_gpt_unknown"] == counts["engineering_double_settled"] == 0
+
+
+def orca_history() -> tuple[dict[str, Any], dict[str, Any]]:
+    data = history()
+    start = "2026-01-01T00:00:00Z"
+    end = "2026-01-01T00:01:00Z"
+    usage = {
+        "input_tokens": 11,
+        "cached_input_tokens": 2,
+        "output_tokens": 5,
+        "reasoning_output_tokens": 1,
+        "backend_requests": None,
+        "incremental_cost": 0,
+    }
+    turn = dict(
+        request_ref=ref(10),
+        state="answered",
+        slots_consumed=1,
+        confirmed_submissions=1,
+        account_ref="fixture",
+        coverage_ref="fixture",
+        actual_model="fixture",
+        orca_session_ref="session",
+        orca_terminal_ref=None,
+        thread_ref="thread",
+        turn_ref="turn",
+        reserved_at=start,
+        ended_at=end,
+        stop_outcome="not_needed",
+        request_sha256="e" * 64,
+        response_sha256="f" * 64,
+        usage=usage,
+    )
+    for i, row in enumerate(data["records"]):
+        row["recorded_at"] = end if i else start
+        study = row["bounded_study"]
+        study.update(
+            schema_version="bounded-study@2",
+            permission={"deadline": "2026-01-01T00:30:00Z"},
+            turn=turn.copy(),
+        )
+        if i == 0:
+            study["turn"].update(
+                state="reserved",
+                confirmed_submissions=None,
+                ended_at=None,
+                turn_ref=None,
+                response_sha256=None,
+                stop_outcome=None,
+                usage=dict.fromkeys(usage),
+            )
+        if study["detail"]["event"] == "proposed":
+            study["detail"]["receipt"]["channel"] = "product_gpt"
+    evidence = {
+        k: turn[k]
+        for k in (
+            "request_ref",
+            "request_sha256",
+            "confirmed_submissions",
+            "actual_model",
+            "orca_session_ref",
+            "orca_terminal_ref",
+            "thread_ref",
+            "turn_ref",
+            "ended_at",
+            "response_sha256",
+            "stop_outcome",
+            "usage",
+        )
+    }
+    evidence.update(
+        run_ref=data["run_ref"],
+        submit_attempts=[start],
+        proposal=data["records"][1]["bounded_study"]["detail"]["proposal"],
+    )
+    return data, evidence
+
+
+@pytest.mark.parametrize("backend", [None, 12])
+def test_whole_turn_usage_once_for_multiple_versions(backend: int | None) -> None:
+    data, evidence = orca_history()
+    evidence["usage"]["backend_requests"] = backend
+    pg = Snapshot.model_validate(data)
+    counts = reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+    assert (
+        counts["confirmed_submissions"] == counts["slots_consumed"] == counts["judged_trials"] == 1
+    )
+    assert counts["observed_submit_attempts"] == 1 and counts["backend_requests"] == backend
+    assert counts["input_tokens"] == 11 and counts["output_tokens"] == 5
+
+
+@pytest.mark.parametrize(
+    "failure", ["resend", "late", "meter", "answer", "proposal", "reservation"]
+)
+def test_independent_turn_audit_detects_divergence(failure: str) -> None:
+    data, evidence = orca_history()
+    if failure == "resend":
+        evidence["submit_attempts"] *= 2
+    elif failure == "late":
+        data["records"][2]["recorded_at"] = "2026-01-01T00:30:00Z"
+    elif failure == "meter":
+        evidence["usage"] = {**evidence["usage"], "output_tokens": 6}
+    elif failure == "answer":
+        evidence["response_sha256"] = "b" * 64
+    elif failure == "proposal":
+        evidence["proposal"] = {**evidence["proposal"], "question": "unrelated answer"}
+    else:
+        data["records"][1]["bounded_study"]["turn"]["request_ref"] = ref(999)
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError):
+        reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+
+
+def test_unknown_send_consumes_only_slot_and_never_implies_a_confirmed_submission() -> None:
+    data, _ = orca_history()
+    row = data["records"][0]
+    next_turn = {**row["bounded_study"]["turn"], "state": "send_unknown", "stop_outcome": "unknown"}
+    waiting = {
+        **row["bounded_study"],
+        "turn": next_turn,
+        "previous_version_ref": row["version_ref"],
+        "detail": {"event": "orca_turn"},
+    }
+    data["records"] = [row, {"version_ref": ref(2), "bounded_study": waiting}]
+    pg = Snapshot.model_validate(data)
+    counts = reconcile(pg, pg)
+    assert counts["slots_consumed"] == 1
+    assert counts["confirmed_submissions"] is None and counts["backend_requests"] is None
+    assert counts["input_tokens"] is None and counts["incremental_cost"] is None
+    data["records"].append(
+        {
+            "version_ref": ref(3),
+            "bounded_study": {
+                **waiting,
+                "previous_version_ref": ref(2),
+                "turn": {**next_turn, "state": "reserved"},
+            },
+        }
+    )
+    bad = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="replaced"):
+        reconcile(bad, bad)
