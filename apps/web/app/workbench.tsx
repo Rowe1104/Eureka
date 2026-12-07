@@ -7,7 +7,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { query, screens, type Row, type Screen } from "./data";
+import { isRow, query, screens, type Row, type Screen } from "./data";
 import { useEssence } from "./essence";
 import { ResearchEvents } from "./events";
 import Governance, { initialDraft } from "./governance";
@@ -65,6 +65,7 @@ type Session = {
   views: Set<Screen>;
   signal: AbortSignal;
   participation: string | null;
+  preview: Row | null;
   eventAuthorization: string | null;
 };
 
@@ -105,6 +106,7 @@ function Studio({
 }) {
   const { t } = useEssence(),
     [screen, setScreen] = useState(session.landing),
+    [preview, setPreview] = useState(session.preview),
     [positions, setPositions] = useState<Partial<Record<Screen, Position>>>({}),
     [draft, setDraft] = useState(initialDraft);
   const move = useCallback(
@@ -140,8 +142,11 @@ function Studio({
             (entry.can_manage_executors === true) !== session.manageExecutors ||
             views.size !== session.views.size ||
             [...views].some((view) => !session.views.has(view)))
-        )
+        ) {
           leave(new WorkspaceError("REVOKED"));
+        } else if (!signal.aborted) {
+          setPreview(isRow(entry.preview) ? entry.preview : null);
+        }
       } catch (e) {
         const err = failure(e);
         if (
@@ -224,6 +229,35 @@ function Studio({
           </button>
         </span>
       </div>
+      {preview && (
+        <details className="preview-build" open>
+          <summary>
+            {t("Private preview", "私有预览")} · {String(preview.work_package)}{" "}
+            · PR #{String(preview.pr)} · {String(preview.data_type)}
+          </summary>
+          <dl>
+            {[
+              ["status", t("Backend", "后端")],
+              ["freshness", t("Candidate status", "候选状态")],
+              ["tested_candidate_sha", t("Tested candidate", "实测候选")],
+              ["source_head_sha", t("PR head", "源提交")],
+              ["base_sha", t("Base", "基线")],
+              ["migration", t("Migration", "迁移版本")],
+              ["protocol", t("Protocol", "协议")],
+              ["runtime_image", t("Runtime image ID", "运行镜像 ID")],
+              ["web_image", t("Web image ID", "Web 镜像 ID")],
+              ["updated_at", t("Updated", "更新时间")],
+            ].map(([field, label]) => (
+              <div key={field}>
+                <dt>{label}</dt>
+                <dd>
+                  <code>{String(preview[field])}</code>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
       <nav className="groups" aria-label={t("Studio sections", "科研空间分区")}>
         {available.map((g) => (
           <button
@@ -344,6 +378,7 @@ export default function Workbench({
       form.current?.reset();
       setSession({
         access,
+        preview: isRow(r.preview) ? r.preview : null,
         name: r.identity,
         project: r.project_id,
         landing:
@@ -383,7 +418,7 @@ export default function Workbench({
             "使用项目负责人通过私密通道发放的个人访问码。",
           )}
         </p>
-        <form ref={form} onSubmit={enter}>
+        <form ref={form} method="post" onSubmit={enter}>
           <label>
             {t("Personal access code", "个人访问码")}
             <input
