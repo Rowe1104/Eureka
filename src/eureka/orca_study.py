@@ -7,11 +7,13 @@ from datetime import timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid5
 
+from psycopg import Connection
 from pydantic import Field, ValidationError
 
 from eureka.bounded_host import (
     BoundedHost,
     Detail,
+    Enrollment,
     independent_judgment,
     model_input,
     read_trial,
@@ -35,6 +37,7 @@ from eureka.dare.bounded_contracts import (
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
 from eureka.dare.postgres import _clock, _one
+from eureka.dare.practice_contracts import PRACTICE
 from eureka.dare.research_foundation import ContextManifest, Link, ResearchDraft
 from eureka.discovery_host import _VersionCommands
 
@@ -83,6 +86,12 @@ class TurnView(Frozen):
 
 
 class OrcaStudyHost(BoundedHost):
+    def enrollment(self, db: Connection, ctx: CommandContext, goal: UUID) -> Enrollment:
+        binding = super().enrollment(db, ctx, goal)
+        if binding.window_policy == PRACTICE:
+            raise Rejected("practice_channel_forbidden")
+        return binding
+
     def command(
         self, ctx: CommandContext, goal: UUID, op: Operation, evidence: BridgeEvidence | None = None
     ) -> TurnView:

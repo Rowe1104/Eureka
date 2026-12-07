@@ -41,7 +41,7 @@ from eureka.dare.research_foundation import (
     ResearchUnit,
 )
 from eureka.discovery_host import _VersionCommands
-from eureka.private_bounded_setup import PROTOCOL, archive
+from eureka.private_bounded_setup import LEGACY_SOURCE_SHA256, PROTOCOL, archive
 from eureka.research_sdk.bounded_sort import SUBJECT, measure
 
 Detail = Observed | Proposed | Judged | Waiting
@@ -54,6 +54,7 @@ class Enrollment:
     title: str
     event: UUID
     source: MaterialObject
+    window_policy: str
 
 
 def read_trial(trial: Trial) -> Reading:
@@ -138,7 +139,8 @@ class BoundedHost(PostgresResearchFoundation):
     def enrollment(self, db: Connection, ctx: CommandContext, goal: UUID) -> Enrollment:
         row = db.execute(
             """SELECT g.question,g.created_event,a.id,coalesce(r.physical_version,a.object_version),
-                a.sha256,a.byte_length,a.media_type,a.schema_id FROM research_goal g
+                a.sha256,a.byte_length,a.media_type,a.schema_id,p.profile->>'window_policy_ref'
+            FROM research_goal g
             JOIN research_pack p ON (p.project_id,p.id)=(g.project_id,g.pack_id)
             JOIN project cur ON (cur.id,cur.policy_id)=(p.project_id,p.policy_id)
             JOIN approved_method m ON (m.project_id,m.policy_id,m.protocol,m.output_schema)=
@@ -153,10 +155,10 @@ class BoundedHost(PostgresResearchFoundation):
             AND p.caps='{"action":10}'::jsonb AND p.derivation_limit=8 AND p.max_seconds=1800""",
             (ctx.project, goal, PROTOCOL, SUBJECT, SUBJECT),
         ).fetchone()
-        if not row or row[4] != self.source_hash:
+        if not row or row[4] not in (self.source_hash, LEGACY_SOURCE_SHA256):
             raise Rejected("bounded_enrollment_required")
         checked_sources(db, ctx, [row[2]])
-        return Enrollment(goal, row[0], row[1], MaterialObject(*row[2:]))
+        return Enrollment(goal, row[0], row[1], MaterialObject(*row[2:8]), row[8])
 
     def run_id(self, goal: UUID) -> UUID:
         return uuid5(goal, PROTOCOL + ("/engineering" if self.double is not None else "/product"))
