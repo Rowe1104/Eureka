@@ -151,4 +151,30 @@ Development、Preview、Research 使用独立 Compose 项目、环境、身份�
 
 ## WP-00 CI 与研发预览规范
 
-当前已实现的 CI 仍为 Contract validation、Engineering quality、Compose acceptance 三个工作流。后续重组必须遵循 [WP-00 专项规范](05-WP-00-CI与研发预览基础设施规范.md)：先测量再调优，保留完整 Compose 验收；失败重跑不能代替根因修复；Development、Preview、Research 逻辑隔离。该规范是待实施要求，不代表当前已经具备私有自动 Preview 或 L0～L4 工作流。
+Engineering quality 在一个合并候选上运行 L0、适用的 L1～L3 和稳定聚合 Gate。main 的契约 push 检查继续独立运行。分组、失败证据、14 天保留期、手动 L4 和实测锁资源见 [CI 基线与映射](wp00-ci-baseline.md)。
+
+### 在本机预览已验证的 PR
+
+在仅供私有开发使用的 Linux/WSL 主机运行以下命令。需要 Python 3.12、可访问本机 Unix socket 的 Docker/Compose，以及对本仓库有读取权限的已登录 GitHub CLI。首次同步指定 PR 和成功的 Engineering quality run ID。部署器复核当前 PR 的源、基线和合并候选，以及对应 attempt 的 Gate、工件摘要和判定。构建源来自 GitHub 的该候选归档，启动前再次比对 PR。默认浏览器地址为 `http://127.0.0.1:3000/studio`，端口占用时显式传入 `--port`。
+
+```bash
+python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --port 3000
+python3 tools/private_preview.py status --pr "$PR"
+python3 tools/private_preview.py code --pr "$PR"   # 仅在负责人私有终端读取
+python3 tools/private_preview.py watch --pr "$PR"  # 仅跟踪已启动的这个 PR
+```
+
+在 Studio 输入本次访问码，打开“运行 / 运行看板”，核对实际项目、投影水位、任务数及展开的构建详情。详情包含源、基线、实测候选、实查的运行/Web 镜像配置摘要、迁移头、ARP 版本、合成类型、服务就绪和更新时间。退出、刷新后验证需要重新登录。自动浏览器验收从标准输入读取访问码，截图和仅含合成状态的报告写入指定目录。
+
+```bash
+python3 tools/private_preview.py code --pr "$PR" | node tools/check_studio_browser.mjs http://127.0.0.1:3000/studio "$OUT" "$CANDIDATE"
+python3 tools/private_preview.py rollback --pr "$PR"
+python3 tools/private_preview.py check-isolation --pr "$PR"
+python3 tools/private_preview.py stop --pr "$PR"
+python3 tools/private_preview.py sync --pr "$PR" --run "$RUN"
+python3 tools/private_preview.py clean --pr "$PR"  # 已关闭的 PR
+```
+
+隔离演练需要两个已通过 Gate 的合成版本。它临时启动前一个版本作为外部环境对照，实查两个 Compose 项目的数据库项目 ID、网络和卷，并验证外部版本的数据库密码、S3 身份与浏览器码均被当前实例拒绝。演练结束重新停止对照实例。真实 Research 不参与该验证。
+
+每个候选使用新的 Compose project、私有配置、数据库和独占的对象/拒绝账本卷。引导程序生成独立项目、预算、身份与浏览器会话。部署配置与凭据位于操作者的 `~/.local/state/eureka/preview/<PR>/`，工作区服务只挂载公开构建信息和本实例的私有配置。Development 沿用开发者自选项目和开发 env；Research 使用负责人另行批准的固定版本、专用身份及私有卷，预览工具的资源选择器只接受自己创建的 Preview。Studio 在预览中只读。更新先完成新隔离栈的引导，再切换 Web 并核对授权读模型；失败时恢复前一实例。回退复用原来验证过的镜像、配置与数据卷。watch 每分钟核对选定 PR 的状态、标记过期候选并仅在新候选通过 Gate 后替换，PR 关闭后清理本 PR 的卷与凭据。中止 watch 后应手动执行 sync 或 clean。停止回退后的实例或 watch 可避免自动返回较新候选。

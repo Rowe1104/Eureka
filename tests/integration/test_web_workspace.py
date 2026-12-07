@@ -2,6 +2,7 @@
 
 import json
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -62,6 +63,7 @@ def compose_case(
     creds: tuple[StaffCredential, ...],
     tokens: dict[str, str],
     refs: dict[str, str],
+    preview_status: Callable[[], Fields] | None = None,
 ) -> WebCase:
     project = host.member.owner.project
     key = secrets.token_hex(32)
@@ -74,6 +76,7 @@ def compose_case(
         evidence,
         Governance(database, project, key, creds),
         tuple(BrowserIdentity(name, digest(codes[name]), token) for name, token in tokens.items()),
+        preview_status=preview_status,
     )
     return WebCase(app, codes, refs)
 
@@ -474,3 +477,25 @@ async def test_governance_workspace(governance_case: WebCase) -> None:
     result = await case.call("approver", "publish", **pub)
     assert result["judgment_ref"] == ref and result["publication_ref"]
     assert await case.call("approver", "publish", **pub) == result
+
+
+@pytest.mark.anyio
+async def test_preview_entry_checks_current_grant_and_hides_writes(
+    database: str, participant: Participant
+) -> None:
+    operator = secrets.token_urlsafe()
+    token, _ = await participant.join()
+    case = compose_case(
+        database,
+        participant.host,
+        (credential(participant.trial.ctx, operator, (Scope.OPERATIONS_READ,), frozenset()),),
+        {"operator": operator, "agent": token},
+        {},
+        preview_status=lambda: {"data_type": "synthetic"},
+    )
+    await case.call("foreign", "entry", 401)
+    assert "preview" not in await case.call("agent", "entry")
+    entry = await case.call("operator", "entry")
+    assert entry["preview"] == {"data_type": "synthetic"}
+    assert not entry["can_manage_executors"] and not entry["can_publish"]
+    await case.call("operator", "publish", 403, ref=str(uuid4()))

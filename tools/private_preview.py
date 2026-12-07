@@ -1,0 +1,591 @@
+"""Operate a loopback-only Studio for a CI-verified Eureka pull-request candidate (Linux/WSL)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO = "Rowe1104/Eureka"
+SHA = re.compile(r"[0-9a-f]{40}")
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+
+
+def run(*args: str, capture: bool = False, cwd: Path | None = None) -> str:
+    # Compose must not inherit credentials, paths, profiles or image overrides from another stack.
+    env = {
+        k: os.environ[k]
+        for k in ("HOME", "PATH", "LANG", "WSL_INTEROP", "WSL_DISTRO_NAME")
+        if k in os.environ
+    }
+    result = subprocess.run(
+        args, env=env, cwd=cwd, stdout=subprocess.PIPE if capture else None, text=True, check=True
+    )
+    return result.stdout.strip() if capture else ""
+
+
+def gh_api(path: str) -> bytes:
+    gh = shutil.which("gh") or shutil.which("gh.exe")
+    if gh is None:
+        raise RuntimeError(
+            "Install or connect the authenticated GitHub CLI for this private repository"
+        )
+    return subprocess.check_output([gh, "api", f"repos/{REPO}/{path}"])
+
+
+def get_pr(pr: int) -> dict[str, Any]:
+    return json.loads(gh_api(f"pulls/{pr}"))
+
+
+def identity(pr: dict[str, Any]) -> dict[str, str]:
+    if pr["state"] != "open" or pr["head"]["repo"]["full_name"] != REPO:
+        raise ValueError("Preview requires an open, trusted same-repository PR")
+    ids = dict(
+        source_head_sha=pr["head"]["sha"],
+        base_sha=pr["base"]["sha"],
+        tested_candidate_sha=pr["merge_commit_sha"],
+    )
+    if not all(isinstance(s, str) and SHA.fullmatch(s) for s in ids.values()):
+        raise ValueError("GitHub has no merge candidate for the PR")
+    if ids["tested_candidate_sha"] == ids["source_head_sha"]:
+        raise ValueError("Source-only checkout cannot be deployed")
+    return ids
+
+
+def verify_gate(pr: int, run_id: int, ids: dict[str, str]) -> None:
+    info = json.loads(gh_api(f"actions/runs/{run_id}"))
+    if (
+        info["event"] != "pull_request"
+        or info["path"] != ".github/workflows/quality.yml"
+        or info["conclusion"] != "success"
+        or info["head_sha"] != ids["source_head_sha"]
+        or not any(row["number"] == pr for row in info["pull_requests"])
+    ):
+        raise ValueError("The specified Actions run has not verified this PR")
+    attempt = info["run_attempt"]
+    jobs = json.loads(gh_api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"))["jobs"]
+    if [j["conclusion"] for j in jobs if j["name"] == "Eureka Quality Gate"] != ["success"]:
+        raise ValueError("Missing successful Eureka Quality Gate on the selected attempt")
+    name = f"verdict-{ids['tested_candidate_sha']}-{attempt}"
+    artifacts = json.loads(gh_api(f"actions/runs/{run_id}/artifacts?name={name}"))["artifacts"]
+    if len(artifacts) != 1 or artifacts[0]["expired"]:
+        raise ValueError("Candidate verdict is missing or expired")
+    data = gh_api(f"actions/artifacts/{artifacts[0]['id']}/zip")
+    if artifacts[0].get("digest") != "sha256:" + hashlib.sha256(data).hexdigest():
+        raise ValueError("Verdict artifact digest mismatch")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        verdict = json.loads(archive.read("verdict.json"))
+    if (
+        verdict.get("passed") is not True
+        or verdict.get("head_only") is not False
+        or verdict.get("event_name") != "pull_request"
+        or any(verdict.get(k) != v for k, v in ids.items())
+    ):
+        raise ValueError("Gate verdict differs from the current merge candidate")
+
+
+def write_json(path: Path, data: dict[str, Any], *, public: bool = False) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write((json.dumps(data, indent=2) + "\n").encode())
+        if public:
+            os.fchmod(handle.fileno(), 0o644)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(handle.name, path)
+
+
+def stack(slot: Path, *args: str, capture: bool = False) -> str:
+    src = slot / "src"
+    owner = json.loads((slot / "owner.json").read_text())
+    if owner["project"] != f"eureka-preview-{slot.parent.name}-{slot.name}":
+        raise ValueError("Preview ownership marker differs from its slot")
+    return run(
+        *DOCKER,
+        "compose",
+        "-p",
+        owner["project"],
+        "--env-file",
+        str(slot / "preview.env"),
+        "-f",
+        str(src / "compose.yaml"),
+        "-f",
+        str(src / "compose.private.yaml"),
+        "-f",
+        str(src / "compose.preview.yaml"),
+        *args,
+        capture=capture,
+    )
+
+
+def set_freshness(slot: Path, fresh: bool) -> None:
+    path = slot / "public/build.json"
+    facts = json.loads(path.read_text())
+    label = "current" if fresh else "stale"
+    if facts["freshness"] != label:
+        facts["freshness"] = label
+        write_json(path, facts, public=True)
+
+
+def prepare(
+    root: Path, pr: int, ids: dict[str, str], port: int, run_id: int, work_package: str
+) -> Path:
+    name = ids["tested_candidate_sha"][:12] + "-" + secrets.token_hex(4)
+    slot = root / name
+    slot.mkdir(mode=0o700)
+    project = f"eureka-preview-{pr}-{name}"
+    for kind in ("volume", "network"):
+        if run(
+            *DOCKER,
+            kind,
+            "ls",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            capture=True,
+        ):
+            raise ValueError(f"Existing Docker {kind} for new preview")
+    write_json(
+        slot / "owner.json",
+        dict(project=project, port=port, run_id=run_id, candidate=ids["tested_candidate_sha"]),
+    )
+    src = slot / "src"
+    src.mkdir()
+    with tarfile.open(
+        fileobj=io.BytesIO(gh_api("tarball/" + ids["tested_candidate_sha"])), mode="r:gz"
+    ) as tar:
+        files = tar.getmembers()
+        prefix = files[0].name.split("/")[0] + "/"
+        for member in files:
+            if member.name == prefix[:-1]:
+                continue
+            if not member.name.startswith(prefix) or not (member.isfile() or member.isdir()):
+                raise ValueError("Unexpected candidate archive member")
+            member.name = member.name[len(prefix) :]
+            tar.extract(member, src, filter="data")
+    images = {}
+    for component, context, options in (
+        ("runtime", src, ["--target", "runtime"]),
+        ("web", src / "apps/web", []),
+    ):
+        tag = f"{project}-{component}:{ids['tested_candidate_sha']}"
+        labels = [arg for key, value in ids.items() for arg in ("--label", f"eureka.{key}={value}")]
+        run(
+            *DOCKER,
+            "build",
+            *options,
+            *labels,
+            "--label",
+            "eureka.event=pull_request",
+            "-t",
+            tag,
+            str(context),
+        )
+        images[component + "_image"] = run(
+            *DOCKER, "image", "inspect", "--format", "{{.Id}}", tag, capture=True
+        )
+    public = slot / "public"
+    public.mkdir(mode=0o755)
+    public.chmod(
+        0o755
+    )  # Only public build facts are mounted into the non-root workspace container.
+    write_json(
+        public / "build.json",
+        dict(
+            pr=pr,
+            **ids,
+            **images,
+            work_package=work_package,
+            data_type="synthetic",
+            freshness="current",
+            updated_at=datetime.now(UTC).isoformat(),
+        ),
+        public=True,
+    )
+    env = dict(
+        POSTGRES_DB="preview_" + secrets.token_hex(6),
+        POSTGRES_USER="preview_" + secrets.token_hex(6),
+        WEB_PORT=str(port),
+        PREVIEW_BUILD_DIR=str(public),
+        PREVIEW_RUNTIME_IMAGE=images["runtime_image"],
+        PREVIEW_WEB_IMAGE=images["web_image"],
+    )
+    for key in (
+        "POSTGRES_PASSWORD",
+        "RECOVERY_PASSWORD",
+        "EVENT_WORKER_PASSWORD",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
+        "MATERIAL_ACCESS_KEY",
+        "MATERIAL_SECRET_KEY",
+        "TEST_VAULT_PASSWORD",
+    ):
+        env[key] = secrets.token_hex(24)
+    (slot / "preview.env").write_text("".join(f"{k}='{v}'\n" for k, v in env.items()))
+    try:
+        stack(slot, "up", "-d", "--no-build", "--wait", "postgres", "objects", "deny-vault")
+        for service in ("migrate", "material-buckets", "private-bootstrap"):
+            stack(slot, "run", "--rm", "--no-deps", service)
+        stack(
+            slot,
+            "up",
+            "-d",
+            "--no-build",
+            "--wait",
+            "api",
+            "private-objects",
+            "private-workspace",
+            "worker",
+            "recovery",
+        )
+    except BaseException:
+        stack(slot, "down", "--volumes")
+        raise
+    return slot
+
+
+def browser_code(slot: Path) -> str:
+    return stack(
+        slot,
+        "exec",
+        "-T",
+        "api",
+        "python",
+        "-m",
+        "eureka.private_runtime",
+        "browser-code",
+        capture=True,
+    )
+
+
+def inspect_live(slot: Path) -> dict[str, Any]:
+    owner = json.loads((slot / "owner.json").read_text())
+    facts = json.loads((slot / "public/build.json").read_text())
+    for service, key in (("web", "web_image"), ("private-workspace", "runtime_image")):
+        container = stack(slot, "ps", "-q", service, capture=True)
+        if run(*DOCKER, "inspect", "--format", "{{.Image}}", container, capture=True) != facts[key]:
+            raise ValueError(f"Unexpected running {service} image")
+    address = stack(slot, "port", "web", "3000", capture=True)
+    if address != f"127.0.0.1:{owner['port']}":
+        raise ValueError("Unexpected Preview browser binding")
+    req = urllib.request.Request(
+        "http://" + address + "/workspace",
+        data=b'{"view":"entry"}',
+        headers={
+            "Content-Type": "application/json",
+            "Origin": "http://" + address,
+            "Authorization": "Bearer " + browser_code(slot),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        entry = json.load(response)
+    if not all(entry["preview"].get(k) == v for k, v in facts.items() if k != "updated_at"):
+        raise ValueError("Studio read model differs from the verified build")
+    return dict(
+        url="http://" + address + "/studio", project=entry["project_id"], **entry["preview"]
+    )
+
+
+def isolation(current: Path, control: Path) -> dict[str, Any]:
+    """Use a second disposable synthetic release as the foreign environment."""
+    own = json.loads((current / "owner.json").read_text())
+    other = json.loads((control / "owner.json").read_text())
+    for kind in ("volume", "network"):
+        resources = [
+            set(
+                run(
+                    *DOCKER,
+                    kind,
+                    "ls",
+                    "-q",
+                    "--filter",
+                    "label=com.docker.compose.project=" + o["project"],
+                    capture=True,
+                ).split()
+            )
+            for o in (own, other)
+        ]
+        if not all(resources) or resources[0] & resources[1]:
+            raise ValueError(f"Preview shares {kind} resources with the control")
+    stack(control, "up", "--no-build", "-d", "--wait", "api")
+    try:
+        ids = [
+            stack(
+                s,
+                "exec",
+                "-T",
+                "postgres",
+                "sh",
+                "-ec",
+                'psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT id FROM project"',
+                capture=True,
+            )
+            for s in (current, control)
+        ]
+        if len(set(ids)) != 2 or not all(re.fullmatch("[0-9a-f-]{36}", s) for s in ids):
+            raise ValueError("Expected independent single-project data sets")
+        foreign = dict(
+            line.split("=", 1) for line in (control / "preview.env").read_text().splitlines()
+        )
+        secrets_for_test = {
+            k: foreign[k].strip("'")
+            for k in ("POSTGRES_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY")
+        }
+        # Stream temporary synthetic credentials to the isolated checker, never pass them as CLI arguments.
+        container = stack(current, "ps", "-q", "private-workspace", capture=True)
+        check = """
+import json, os, sys
+import boto3, psycopg
+from botocore.exceptions import ClientError
+from eureka.private_config import PrivateConfig, Connections
+from psycopg.conninfo import make_conninfo
+creds = json.load(sys.stdin)
+dsn = Connections.runtime(PrivateConfig.load()).pg
+try:
+    psycopg.connect(make_conninfo(dsn, password=creds["POSTGRES_PASSWORD"])).close()
+except psycopg.OperationalError as exc:
+    if "password authentication failed" not in str(exc):
+        raise RuntimeError("Unexpected database refusal") from None
+else:
+    raise RuntimeError("Foreign database credential accepted")
+s3 = boto3.client("s3",endpoint_url=os.environ["S3_ENDPOINT"],region_name="us-east-1",
+                  aws_access_key_id=creds["S3_ACCESS_KEY"],aws_secret_access_key=creds["S3_SECRET_KEY"])
+try:
+    s3.list_buckets()
+except ClientError as exc:
+    if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 403:
+        raise RuntimeError("Unexpected object-store refusal") from None
+else:
+    raise RuntimeError("Foreign object-store credential accepted")
+"""
+        subprocess.run(
+            [*DOCKER, "exec", "-i", container, "python", "-c", check],
+            input=json.dumps(secrets_for_test),
+            text=True,
+            check=True,
+        )
+        origin = "http://127.0.0.1:" + str(own["port"])
+        request = urllib.request.Request(
+            origin + "/workspace",
+            data=b'{"view":"entry"}',
+            headers={
+                "Authorization": "Bearer " + browser_code(control),
+                "Origin": origin,
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10):
+                raise ValueError("Foreign browser credential was accepted")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+        return dict(
+            environment="disposable synthetic control",
+            project_ids=ids,
+            database_denied=True,
+            object_store_denied=True,
+            browser_denied=True,
+            networks_disjoint=True,
+            volumes_disjoint=True,
+        )
+    finally:
+        stack(control, "stop")
+
+
+def activate(root: Path, state: dict[str, Any], slot: Path, *, fresh: bool) -> dict[str, Any]:
+    current = root / state["active"] if state.get("active") else None
+    write_json(root / "switch.json", {"old": current.name if current else None, "new": slot.name})
+    try:
+        if current and current != slot:
+            stack(current, "stop", "web")
+        set_freshness(slot, fresh)
+        stack(slot, "up", "-d", "--no-build", "--wait", "--wait-timeout", "150")
+        status = inspect_live(slot)
+        if current and current != slot:
+            stack(current, "stop")
+            set_freshness(current, False)
+        write_json(
+            root / "state.json",
+            dict(
+                active=slot.name,
+                previous=current.name if current and current != slot else state.get("previous"),
+            ),
+        )
+    except BaseException:
+        recover_switch(root, state)
+        raise
+    (root / "switch.json").unlink()
+    return status
+
+
+def recover_switch(root: Path, state: dict[str, Any]) -> None:
+    journal = root / "switch.json"
+    if not journal.is_file():
+        return
+    switch = json.loads(journal.read_text())
+    if state.get("active") != switch["new"]:
+        stack(root / switch["new"], "stop")
+        if switch["old"]:
+            stack(root / switch["old"], "up", "-d", "--no-build", "--wait")
+    journal.unlink()
+
+
+def operate(args: argparse.Namespace, root: Path) -> None:
+    statefile = root / "state.json"
+    state = json.loads(statefile.read_text()) if statefile.exists() else {}
+    recover_switch(root, state)
+    current = root / state["active"] if state.get("active") else None
+    if args.command == "check-isolation":
+        if current is None or not state.get("previous"):
+            raise ValueError("Isolation drill needs two separately verified synthetic releases")
+        print(json.dumps(isolation(current, root / state["previous"]), indent=2))
+        return
+    if args.command == "stop":
+        if current:
+            stack(current, "stop")
+        return
+    if args.command == "code":
+        if not current:
+            raise ValueError("No active preview")
+        print(browser_code(current))
+        return
+    pr = get_pr(args.pr)
+    if args.command == "clean" or (args.command == "sync" and pr["state"] == "closed"):
+        if pr["state"] != "closed":
+            raise ValueError("Cleanup requires a closed PR")
+        for marker in root.glob("*/owner.json"):
+            slot = marker.parent
+            if (slot / "preview.env").exists():
+                stack(slot, "down", "--volumes")
+            owner = json.loads(marker.read_text())
+            if owner["project"] != f"eureka-preview-{args.pr}-{slot.name}" or not SHA.fullmatch(
+                owner["candidate"]
+            ):
+                raise ValueError("Cleanup ownership mismatch")
+            for component in ("runtime", "web"):
+                tag = f"{owner['project']}-{component}:{owner['candidate']}"
+                if run(*DOCKER, "image", "ls", "-q", tag, capture=True):
+                    run(*DOCKER, "image", "rm", tag)
+            shutil.rmtree(slot)
+        statefile.unlink(missing_ok=True)
+        print("Closed PR preview removed")
+        return
+    ids = identity(pr)
+    if current:
+        facts = json.loads((current / "public/build.json").read_text())
+        fresh = all(facts[k] == v for k, v in ids.items())
+        set_freshness(current, fresh)
+    if args.command == "status":
+        if not current:
+            raise ValueError("No active preview")
+        result = inspect_live(current)
+    elif args.command == "rollback":
+        if not state.get("previous"):
+            raise ValueError("No previously verified release")
+        slot = root / state["previous"]
+        past = json.loads((slot / "public/build.json").read_text())
+        result = activate(root, state, slot, fresh=all(past[k] == v for k, v in ids.items()))
+    elif current and fresh:
+        result = activate(root, state, current, fresh=True)
+    else:
+        if not args.run:
+            raise ValueError("Supply --run with the successful candidate Quality Gate run ID")
+        verify_gate(args.pr, args.run, ids)
+        slot = prepare(root, args.pr, ids, args.port, args.run, args.work_package)
+        if identity(get_pr(args.pr)) != ids:
+            stack(slot, "stop")
+            raise ValueError("PR changed during build; active preview was preserved")
+        result = activate(root, state, slot, fresh=True)
+    print(json.dumps(result, indent=2))
+
+
+def watch(args: argparse.Namespace, root: Path) -> None:
+    """Maintain only an explicitly started PR on this private host; retry on the next observation."""
+    import fcntl
+
+    if not (root / "state.json").is_file():
+        raise ValueError("Start a verified release with sync before watching this PR")
+    while True:
+        try:
+            with (root / "operator.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                pr = get_pr(args.pr)
+                if pr["state"] == "closed":
+                    args.command = "clean"
+                    operate(args, root)
+                    return
+                ids = identity(pr)
+                state = json.loads((root / "state.json").read_text())
+                current = root / state["active"]
+                facts = json.loads((current / "public/build.json").read_text())
+                fresh = all(facts[k] == v for k, v in ids.items())
+                set_freshness(current, fresh)
+                if not fresh:
+                    runs = json.loads(
+                        gh_api(
+                            "actions/workflows/quality.yml/runs?event=pull_request&status=success&head_sha="
+                            + ids["source_head_sha"]
+                        )
+                    )
+                    for candidate in runs["workflow_runs"]:
+                        if not any(p["number"] == args.pr for p in candidate["pull_requests"]):
+                            continue
+                        try:
+                            verify_gate(args.pr, candidate["id"], ids)
+                        except ValueError:
+                            continue
+                        args.command, args.run = "sync", candidate["id"]
+                        args.work_package = facts["work_package"]
+                        args.port = json.loads((current / "owner.json").read_text())["port"]
+                        operate(args, root)
+                        break
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Preview reconciliation deferred: {type(exc).__name__}", flush=True)
+        time.sleep(60)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command",
+        choices=["sync", "status", "code", "rollback", "stop", "clean", "watch", "check-isolation"],
+    )
+    parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--run", type=int)
+    parser.add_argument("--work-package", default="WP-00")
+    parser.add_argument("--port", type=int, default=3000)
+    args = parser.parse_args()
+    if not re.fullmatch(r"WP-[0-9]{2}", args.work_package):
+        parser.error("Invalid work package ID")
+    if args.pr < 1 or not 1024 <= args.port <= 65535:
+        parser.error("Invalid PR or non-privileged loopback port")
+    import fcntl
+
+    os.umask(0o077)
+    root = Path.home() / ".local/state/eureka/preview" / str(args.pr)
+    root.mkdir(parents=True, exist_ok=True)
+    if args.command == "watch":
+        watch(args, root)
+        return
+    with (root / "operator.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        operate(args, root)
+
+
+if __name__ == "__main__":
+    main()

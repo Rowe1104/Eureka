@@ -18,3 +18,7 @@ Eureka 不训练大型模型、不预设科学结论。DARE 确定性控制内�
 - [正式机器契约](docs/standards/contracts/README.md)：ARP/OpenAPI 1.0、EVP、事件及状态机。
 
 默认真实模型费用为零，未经批准不调用外部模型、不上传私有材料、不开放平台、不改变科学判据。默认 API 的 /healthz 仅表示进程存活；私有业务宿主按运行手册启动。公众 Observatory 在没有有效发布投影时保持空态。
+
+## 私有候选预览
+
+通过 Engineering quality 的 PR 合并候选可在本机隔离启动真实 Studio。参见[启动、验收、更新与回退](docs/development.md#在本机预览已验证的-pr)和[验证层级与命令](docs/wp00-ci-baseline.md)。

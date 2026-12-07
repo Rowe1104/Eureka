@@ -1,0 +1,89 @@
+"""Preview release identity, artifact binding and interrupted activation."""
+
+import hashlib
+import importlib
+import io
+import json
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[2] / "tools"
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "head_only", "base", "candidate", "failure", "artifact", "other_pr"]
+)
+def test_preview_requires_the_real_pr_candidate_verdict(
+    fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    ids = dict(source_head_sha="1" * 40, base_sha="2" * 40, tested_candidate_sha="3" * 40)
+    verdict = dict(**ids, event_name="pull_request", head_only=False, passed=True)
+    if fault == "head_only":
+        verdict["head_only"] = True
+    if fault in {"base", "candidate"}:
+        verdict["base_sha" if fault == "base" else "tested_candidate_sha"] = "a" * 40
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr("verdict.json", json.dumps(verdict))
+    blob = out.getvalue()
+    responses: dict[str, Any] = {
+        "actions/runs/7": dict(
+            event="pull_request",
+            path=".github/workflows/quality.yml",
+            conclusion="success",
+            head_sha=ids["source_head_sha"],
+            pull_requests=[{"number": 1 if fault == "other_pr" else 2}],
+            run_attempt=1,
+        ),
+        "actions/runs/7/attempts/1/jobs?per_page=100": {
+            "jobs": [
+                dict(
+                    name="Eureka Quality Gate",
+                    conclusion="failure" if fault == "failure" else "success",
+                )
+            ]
+        },
+        f"actions/runs/7/artifacts?name=verdict-{ids['tested_candidate_sha']}-1": {
+            "artifacts": [
+                dict(
+                    id=5,
+                    expired=False,
+                    digest="wrong"
+                    if fault == "artifact"
+                    else "sha256:" + hashlib.sha256(blob).hexdigest(),
+                )
+            ]
+        },
+    }
+
+    def api(path: str) -> bytes:
+        return blob if path == "actions/artifacts/5/zip" else json.dumps(responses[path]).encode()
+
+    monkeypatch.setattr(preview, "gh_api", api)
+    if fault == "none":
+        preview.verify_gate(2, 7, ids)
+    else:
+        with pytest.raises(ValueError):
+            preview.verify_gate(2, 7, ids)
+
+
+def test_interrupted_replacement_restores_previous_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    calls: list[tuple[str, str]] = []
+
+    def stack(slot: Path, *args: str) -> None:
+        calls.append((slot.name, args[0]))
+
+    monkeypatch.setattr(preview, "stack", stack)
+    (tmp_path / "switch.json").write_text(json.dumps(dict(old="old", new="new")))
+    preview.recover_switch(tmp_path, dict(active="old"))
+    assert calls == [("new", "stop"), ("old", "up")]
+    assert not (tmp_path / "switch.json").exists()

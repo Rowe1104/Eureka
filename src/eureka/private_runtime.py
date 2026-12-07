@@ -11,17 +11,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from os import environ
+from pathlib import Path
+from typing import Literal
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
 import psycopg
 import uvicorn
+import yaml  # type: ignore[import-untyped]
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.fernet import InvalidToken
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from eureka.api import health
 from eureka.arp_evidence import OfflineEvidence, StaffCredential
@@ -61,6 +65,22 @@ def port(name: str) -> int:
     if not 1 <= result <= 65535:
         raise ValueError("Invalid loopback port")
     return result
+
+
+class PreviewBuild(BaseModel):
+    """Non-secret facts written by the local deployer after inspecting both built images."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    pr: int = Field(gt=0)
+    work_package: str = Field(pattern=r"^WP-[0-9]{2}$")
+    data_type: Literal["synthetic"]
+    source_head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    tested_candidate_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    runtime_image: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    web_image: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    freshness: Literal["current", "stale"]
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -275,13 +295,31 @@ def create_private_apps(
     api, storage = create_offline_apps(
         arp, CONTRACT, origin, objects_origin, evidence=evidence, reads=reads, governance=governance
     )
+    status_reader: Callable[[], dict[str, object]] | None = None
+    if environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+        build_file = Path("/run/eureka-preview/build.json")
+        protocol_version = str(yaml.safe_load(CONTRACT.read_bytes())["info"]["version"])
+
+        def preview_status() -> dict[str, object]:
+            build = PreviewBuild.model_validate_json(build_file.read_bytes())
+            deployment.check()
+            return dict(
+                **build.model_dump(mode="json"),
+                migration=", ".join(sorted(deployment.heads)),
+                protocol=f"ARP {protocol_version}",
+                status="ready",
+            )
+
+        status_reader = preview_status
+
     workspace = create_workspace(
         studio_reads,
         arp,
         evidence,
         governance,
         identities,
-        participation_url=f"{origin}/participate",
+        participation_url=None if status_reader else f"{origin}/participate",
+        preview_status=status_reader,
     )
     for app in (api, storage, workspace):
         app.add_api_route("/healthz", health)
