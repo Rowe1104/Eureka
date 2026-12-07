@@ -4,7 +4,7 @@ from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentSpec
-from eureka.dare.domain.research_foundation import EvidenceProfile
+from eureka.dare.research_foundation import EvidenceProfile
 from eureka.dare.foundation_refs import ancestors, checked_sources
 
 

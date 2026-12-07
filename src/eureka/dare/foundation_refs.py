@@ -6,7 +6,7 @@ from uuid import UUID
 from psycopg import Connection
 
 from eureka.dare.domain.authority import CommandContext, Rejected
-from eureka.dare.domain.research_foundation import (
+from eureka.dare.research_foundation import (
     REQUIRED_LINKS,
     ContextManifest,
     EvidenceProfile,

@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.materials import MaterialObject
-from eureka.dare.domain.research_foundation import (
+from eureka.dare.research_foundation import (
     ManifestReceipt,
     ResearchDraft,
     ResearchManifest,

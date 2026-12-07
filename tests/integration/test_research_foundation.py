@@ -21,7 +21,7 @@ from eureka.dare.domain.claims import (
     JudgmentDisposition,
     JudgmentSpec,
 )
-from eureka.dare.domain.research_foundation import (
+from eureka.dare.research_foundation import (
     Arm,
     CodeSnapshot,
     ContextManifest,
