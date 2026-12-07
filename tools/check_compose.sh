@@ -14,6 +14,7 @@ private_project="eureka-m1-$suffix"
 test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "$test_project")
 dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "$dev_project")
 private_pid=
+built_images=()
 diagnostics=${EUREKA_CI_DIAGNOSTICS:-}
 selection=${EUREKA_COMPOSE_SELECTION:-}
 science_groups=(study method visibility)
@@ -62,7 +63,7 @@ cleanup() {
   fi
   local evidence_status=0
   if [[ -n $diagnostics ]]; then
-    bash tools/ci_stack_evidence.sh "$diagnostics" "$test_project" .env.test.example
+    bash tools/ci_stack_evidence.sh "$diagnostics" "$test_project" .env.test.example "${built_images[*]}"
     evidence_status=$?
   fi
   dispose_project "$dev_project" "${dev_stack[@]}"
@@ -102,6 +103,7 @@ JS
 
 if [[ $lane == web-smoke ]]; then
   "${test_stack[@]}" up --build --detach --no-deps --wait --wait-timeout 120 web
+  built_images=(web:dev)
   check_studio_assets
   exit 0
 fi
@@ -122,19 +124,30 @@ if S3_SECRET_KEY= "${test_stack[@]}" config --quiet 2>/dev/null; then
   exit 1
 fi
 
-echo "Build one runtime, Web and verification image for this checkout"
 build_started=$SECONDS
-# All Python runtime services share migrate's image. Build that target only once.
-"${test_stack[@]}" build migrate web verify
-for project in "$dev_project" "$private_project"; do
-  docker image tag "$test_project-python:dev" "$project-python:dev"
-  docker image tag "$test_project-web:dev" "$project-web:dev"
-done
-docker image tag "$test_project-verify:latest" "$dev_project-verify:latest"
-docker image tag "$test_project-verify:latest" "$private_project-verify:latest"
+# Each science harness tags the runtime it consumes. Only study and method use Web.
+targets=(migrate)
+images=(python:dev)
+if [[ $lane != science || ${science_groups[*]} != visibility ]]; then
+  targets+=(web)
+  images+=(web:dev)
+fi
+if [[ $lane != science ]]; then
+  targets+=(verify)
+  images+=(verify:latest)
+fi
+echo "Build acceptance targets: ${targets[*]}"
+"${test_stack[@]}" build "${targets[@]}"
+built_images=("${images[@]}")
 echo "M4 checkout=$(git rev-parse HEAD) candidate=${GITHUB_HEAD_REF:-local}"
 sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .env.example docs/standards/contracts/openapi.yaml
-docker image inspect --format '{{.Id}}' "$test_project-python:dev" "$test_project-web:dev" "$test_project-verify:latest"
+for image in "${images[@]}"; do
+  docker image inspect --format '{{.Id}}' "$test_project-$image"
+  if [[ $lane != science ]]; then
+    docker image tag "$test_project-$image" "$dev_project-$image"
+    docker image tag "$test_project-$image" "$private_project-$image"
+  fi
+done
 echo "Acceptance images ready in $((SECONDS - build_started))s"
 
 if [[ $lane != phases ]]; then
@@ -163,8 +176,10 @@ for service in api web postgres objects; do
   bindings=$(docker port "$container")
   [[ -z "$bindings" ]]
 done
-"${test_stack[@]}" run --rm verify python tools/check_contracts.py
-"${test_stack[@]}" run --rm verify alembic current --check-heads
+"${test_stack[@]}" run --rm verify sh -ec '
+  python tools/check_contracts.py
+  alembic current --check-heads
+'
 probe_opts=() probe_args=()
 if [[ -n $diagnostics ]]; then
   mkdir -p "$diagnostics/locks"

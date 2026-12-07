@@ -18,6 +18,54 @@ def script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+@pytest.mark.parametrize(
+    ("lane", "scenarios", "targets"),
+    [
+        ("science", {"study", "method", "visibility"}, "migrate web"),
+        ("science", {"visibility"}, "migrate"),
+        ("science", {"method"}, "migrate web"),
+        ("phases", set(), "migrate web verify"),
+        ("all", {"visibility"}, "migrate web verify"),
+    ],
+)
+def test_compose_builds_only_consumed_targets(
+    tmp_path: Path, lane: str, scenarios: set[str], targets: str
+) -> None:
+    selection = tmp_path / "selection.json"
+    selection.write_text(
+        json.dumps(
+            {
+                "scenarios": {
+                    name: {"selected": name in scenarios}
+                    for name in ("study", "method", "visibility")
+                }
+            }
+        )
+    )
+    log = tmp_path / "targets"
+    script(
+        tmp_path / "docker",
+        """
+case " $* " in
+  *" config --quiet "*) [ "${POSTGRES_PASSWORD-ok}" != "" ] && [ "${S3_SECRET_KEY-ok}" != "" ];;
+  *" build "*) echo "${*##* build }" > "$BUILD_LOG"; exit 27;;
+esac""",
+    )
+    run = subprocess.run(
+        ["bash", "tools/check_compose.sh", lane],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "BUILD_LOG": str(log),
+            "EUREKA_COMPOSE_SELECTION": str(selection),
+            "EUREKA_CI_DIAGNOSTICS": "",
+        },
+    )
+    assert run.returncode == 27
+    assert log.read_text().strip() == targets
+
+
 @pytest.mark.parametrize(("evidence", "cleanup", "expected"), [(9, 0, 9), (0, 8, 8)])
 def test_component_cleanup_exit_is_visible(
     tmp_path: Path, evidence: int, cleanup: int, expected: int
