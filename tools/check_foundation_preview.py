@@ -41,7 +41,7 @@ def wire(row: Row) -> str:
     if "links" in row:
         row["links"] = sorted(row["links"], key=lambda link: (link["role"], link["version_ref"]))
     if "source_refs" in row:
-        row["source_refs"] = sorted(row["source_refs"])
+        row["source_refs"] = sorted(row["source_refs"], key=lambda source: source["id"])
     return json.dumps(row, sort_keys=True, allow_nan=False)
 
 
@@ -54,9 +54,7 @@ def compare(expected: list[Row], actual: list[Row], key: str) -> None:
             raise ValueError(f"Persisted fields differ for {key} {ref}")
 
 
-def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
-    project, candidate = export["project_id"], export["tested_candidate_sha"]
-    entry = read({"view": "entry"})
+def check_entry(entry: Row, project: str, candidate: str) -> None:
     preview = entry["preview"]
     if not (
         entry["project_id"] == project
@@ -68,6 +66,10 @@ def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
     ):
         raise ValueError("Entry differs from the expected WP-01 synthetic candidate/project")
 
+
+def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
+    project, candidate = export["project_id"], export["tested_candidate_sha"]
+    check_entry(read({"view": "entry"}), project, candidate)
     goals = export["goals"]
     if not goals or not any(goal["records"] for goal in goals):
         raise ValueError("Expected at least one seeded research version")
@@ -87,6 +89,7 @@ def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
         compare(goal["receipts"], receipts, "receipt_ref")
         version_count += len(records)
         receipt_count += len(receipts)
+    check_entry(read({"view": "entry"}), project, candidate)
     return {
         "tested_candidate_sha": candidate,
         "project_id": project,

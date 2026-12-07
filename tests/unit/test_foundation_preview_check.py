@@ -10,7 +10,16 @@ import pytest
 
 @pytest.mark.parametrize(
     "fault",
-    ["none", "cycle", "foreign", "lost_version", "changed_link", "duplicate_receipt", "stale"],
+    [
+        "none",
+        "cycle",
+        "foreign",
+        "lost_version",
+        "changed_link",
+        "duplicate_receipt",
+        "stale",
+        "became_stale",
+    ],
 )
 def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
@@ -18,7 +27,7 @@ def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.Monkey
     item = {"goal_ref": "goal", "title": "Synthetic question", "program_version_ref": "v1"}
     old = {"goal_ref": "legacy", "title": "Previous goal", "program_version_ref": None}
     records: list[dict[str, Any]] = [
-        {"version_ref": "v1", "links": []},
+        {"version_ref": "v1", "links": [], "source_refs": [{"id": "a"}, {"id": "b"}]},
         {"version_ref": "v2", "links": [{"role": "program", "version_ref": "v1"}]},
     ]
     receipt = {"receipt_ref": "r1", "manifest_version_ref": "v2"}
@@ -30,18 +39,24 @@ def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.Monkey
             {"item": old, "records": [], "receipts": []},
         ],
     }
+    records[0]["source_refs"].reverse()
     if fault == "changed_link":
         records[1]["links"] = [{"role": "program", "version_ref": "other"}]
 
+    entry_reads = 0
+
     def read(query: dict[str, Any]) -> dict[str, Any]:
+        nonlocal entry_reads
         if query == {"view": "entry"}:
+            entry_reads += 1
+            stale = fault == "stale" or (fault == "became_stale" and entry_reads > 1)
             return {
                 "project_id": "p",
                 "can_read_goals": True,
                 "preview": {
                     "data_type": "synthetic",
                     "work_package": "WP-01",
-                    "freshness": "stale" if fault == "stale" else "current",
+                    "freshness": "stale" if stale else "current",
                     "tested_candidate_sha": "a" * 40,
                 },
             }
