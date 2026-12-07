@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [address, output, expectedSha] = process.argv.slice(2);
+const [address, output, expectedSha, follow] = process.argv.slice(2);
+assert(!follow || (follow === "--watch-stale" && expectedSha));
 const url = new URL(address);
 assert(
   url.protocol === "http:" &&
@@ -35,8 +36,8 @@ const browser = spawn(
 );
 const closed = once(browser, "close");
 let socket;
-async function until(fn, label) {
-  const deadline = Date.now() + 40000;
+async function until(fn, label, timeout = 40000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await fn();
     if (value) return value;
@@ -202,6 +203,30 @@ try {
     path.join(output, "studio.png"),
     Buffer.from(shot.data, "base64"),
   );
+  if (follow) {
+    assert.equal(entry.preview.freshness, "current");
+    await writeFile(
+      path.join(output, "watching.json"),
+      JSON.stringify({ candidate: expectedSha, project: entry.project_id }),
+    );
+    await until(
+      async () =>
+        entry?.preview?.freshness === "stale" &&
+        (await inspect(
+          'document.querySelector(".preview-build")?.innerText.includes("stale")',
+        )),
+      "signed-in candidate becoming stale",
+      15 * 60 * 1000,
+    );
+    assert.equal(entry.project_id, report.project);
+    assert.equal(entry.preview.tested_candidate_sha, expectedSha);
+    report.signed_in_freshness = ["current", "stale"];
+    const stale = await send("Page.captureScreenshot", { format: "png" });
+    await writeFile(
+      path.join(output, "stale.png"),
+      Buffer.from(stale.data, "base64"),
+    );
+  }
   await inspect('document.querySelector(".byline button").click()');
   await until(
     () =>
