@@ -28,7 +28,12 @@ def test_discovery_round_trip_and_project_isolation(
     database: str, objects: tuple[S3Client, S3Client]
 ) -> None:
     admin, proxy = objects
-    raw = b'{"schema_version":"wp02.observations.v1","outcome":"value","rows":[{"features":{"x":1},"value":2},{"features":{"x":2},"value":4}]}'
+    # The first two rows fit both axes. The third challenges the first proposed axis.
+    raw = (
+        b'{"schema_version":"wp02.observations.v1","outcome":"value","rows":['
+        b'{"features":{"a":0,"x":0},"value":0},{"features":{"a":1,"x":1},"value":1},'
+        b'{"features":{"a":8,"x":2},"value":2}]}'
+    )
     digest = hashlib.sha256(raw).hexdigest()
     pins = {}
 
@@ -76,7 +81,7 @@ def test_discovery_round_trip_and_project_isolation(
             goal=case.goal.id,
             sources=(case.source,),
             method_ref=case.method,
-            conditions=(Condition(id="q", features={"x": 3}),),
+            conditions=(Condition(id="q", features={"a": 1, "x": 3}),),
         )
         first = next_command(case.ctx, 0)
         manifest = host.run(first, spec)
@@ -106,6 +111,31 @@ def test_discovery_round_trip_and_project_isolation(
             for (row,) in inventory()[0]
             if row["project_id"] == str(case.ctx.project)
         }
+        revisions = sorted(
+            (
+                r
+                for r in visible
+                if r["kind"] == "mechanism_hypothesis"
+                and {"role": "context_manifest", "version_ref": str(manifest)} in r["links"]
+            ),
+            key=lambda r: r["revision"],
+        )
+        old_hyp, revised = revisions
+        assert old_hyp["record_id"] == revised["record_id"]
+        assert (old_hyp["revision"], revised["revision"]) == (1, 2)
+        assert old_hyp["payload"]["forecast"]["predictions"] == {"q": 1}
+        assert revised["payload"]["forecast"]["predictions"] == {"q": 3}
+        for version, verdict in ((old_hyp, "revise"), (revised, "retain")):
+            assert version["source_refs"][0]["sha256"] == digest
+            (audit,) = [
+                r
+                for r in visible
+                if r["kind"] == "hypothesis_review"
+                and r["payload"]["reviewer"] == "independent-contrast-audit@1"
+                and {"role": "mechanism_hypothesis", "version_ref": version["version_ref"]}
+                in r["links"]
+            ]
+            assert audit["payload"]["disposition"] == verdict and audit["payload"]["reason"]
         assert len(visible) == len(expected) and {r["version_ref"] for r in visible} == expected
         before = inventory()
         with pytest.raises(Rejected):

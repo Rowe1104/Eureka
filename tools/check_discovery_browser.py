@@ -23,7 +23,14 @@ def navigate(page: Page, output: Path, export: Row, receipt: Row) -> Row:
 
     def shot(name: str) -> None:
         file = output / (name + ".png")
-        image = page.screenshot(path=file, full_page=True)
+        # Capture the research view from its heading through its last visible record.
+        bounds = page.locator(".studio h1").evaluate(
+            """h => {const top=h.getBoundingClientRect().top + scrollY;
+            const studio=h.closest('.studio').getBoundingClientRect();
+            return {x:studio.left+scrollX, y:top, width:studio.width,
+                    height:studio.bottom+scrollY-top};}"""
+        )
+        image = page.screenshot(path=file, full_page=True, clip=bounds)
         screenshots[file.name] = hashlib.sha256(image).hexdigest()
 
     def field(key: str, value: str) -> None:
@@ -95,6 +102,13 @@ def navigate(page: Page, output: Path, export: Row, receipt: Row) -> Row:
             payload = hyp["payload"]
             for key in ("mechanism", "prediction", "falsifier"):
                 field(key.capitalize(), payload[key])
+            forecast_cell = (
+                page.get_by_role("rowheader", name="Forecast", exact=True)
+                .locator("..")
+                .get_by_role("cell")
+            )
+            if json.loads(forecast_cell.inner_text()) != payload["forecast"]:
+                raise ValueError("Displayed query forecasts differ from the pinned version")
             rivals = page.get_by_role("table", name="Competing explanations")
             for alt in payload["alternatives"]:
                 expect(

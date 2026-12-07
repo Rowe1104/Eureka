@@ -19,8 +19,8 @@ from eureka.private_runtime import Deployment, PreviewBuild
 OBSERVATION = {
     "previous": 1,
     "current": 2,
-    "previous_score": 1,
-    "current_score": 2,
+    "previous_score": 2,
+    "current_score": 4,
     "previous_config": "synthetic",
     "current_config": "synthetic",
 }
@@ -30,15 +30,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=UUID)
     parser.add_argument("candidate")
+    parser.add_argument(
+        "--restored",
+        action="store_true",
+        help="Read the explicitly selected historical slot after rollback",
+    )
     args = parser.parse_args()
     stamp = PreviewBuild.model_validate_json(Path("/run/eureka-preview/build.json").read_bytes())
     if (
         os.environ.get("EUREKA_PRIVATE_PREVIEW") != "1"
         or stamp.work_package != "WP-02"
-        or stamp.freshness != "current"
+        or stamp.freshness != ("stale" if args.restored else "current")
         or stamp.tested_candidate_sha != args.candidate
     ):
-        raise ValueError("Expected the current verified WP-02 synthetic Preview")
+        raise ValueError("Expected the selected verified WP-02 synthetic Preview")
     host = Deployment.load()
     config = host.config
     ctx = config.context("staff")
@@ -56,7 +61,8 @@ def main() -> None:
             (ctx.project, source),
         ).fetchall()
         (root,) = db.execute(
-            "SELECT id,question FROM research_goal WHERE project_id=%s", (ctx.project,)
+            "SELECT id,question,created_event FROM research_goal WHERE project_id=%s",
+            (ctx.project,),
         ).fetchall()
         if root[0] != goal:
             raise ValueError("Expected the isolated synthetic goal")
@@ -72,7 +78,12 @@ def main() -> None:
         ).fetchone():
             raise ValueError("Unexpected append in the isolated discovery run")
         for row in records:
-            if row["goal_ref"] != goal or row["source_refs"] != [pin]:
+            expected_sources = [pin]
+            if row["kind"] == "program" and "goal_event_ref" in row["payload"]:
+                if row["payload"]["goal_event_ref"] != str(root[2]):
+                    raise ValueError("Program refers to a different goal creation event")
+                expected_sources = []
+            if row["goal_ref"] != goal or row["source_refs"] != expected_sources:
                 raise ValueError("Unexpected goal or source versions in discovery fixture")
             row["recorded_at"] = row["recorded_at"].isoformat()
     obj = MaterialObject(*material)

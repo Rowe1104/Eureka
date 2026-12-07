@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from check_foundation_preview import compare, pages, rows_by
+from private_preview import DOCKER, get_pr, identity, run, stack, verify_gate
 
 Row = dict[str, Any]
 CASES = {
@@ -66,8 +67,16 @@ def check_discoveries(export: Row, receipt: Row) -> None:
             if not data["alternatives"] or not data["falsifier"].strip():
                 raise ValueError("Missing competitor or falsification condition")
             forecast = data["forecast"]
-            if not forecast["falsifiers"] or not any(
-                rival != forecast["predictions"] for rival in forecast["alternative_predictions"]
+            rivals = forecast["alternative_predictions"]
+            if (
+                not forecast["falsifiers"]
+                or not rivals
+                or len(rivals) != len(data["alternatives"])
+                or any(
+                    rival.keys() != forecast["predictions"].keys()
+                    or rival == forecast["predictions"]
+                    for rival in rivals
+                )
             ):
                 raise ValueError("No distinguishing forecast on the supplied query")
             reviews = [
@@ -112,9 +121,63 @@ def reconcile(read: Callable[[Row], Row], export: Row) -> Row:
     }
 
 
+def operator_binding(pr: int, port: int, candidate: str, rollback_run: int | None = None) -> Row:
+    root = Path.home() / ".local/state/eureka/preview" / str(pr)
+    slot = root / json.loads((root / "state.json").read_bytes())["active"]
+    facts = json.loads((slot / "public/build.json").read_bytes())
+    if rollback_run is None:
+        live = identity(get_pr(pr))
+    else:
+        owner = json.loads((slot / "owner.json").read_bytes())
+        if owner["run_id"] != rollback_run:
+            raise ValueError("Restored slot belongs to a different Gate run")
+        live = {k: facts[k] for k in ("base_sha", "source_head_sha", "tested_candidate_sha")}
+        verify_gate(pr, rollback_run, live)
+    if (
+        not live
+        or live["tested_candidate_sha"] != candidate
+        or any(facts[k] != v for k, v in live.items())
+        or facts["work_package"] != "WP-02"
+        or facts["freshness"] != ("current" if rollback_run is None else "stale")
+        or facts["data_type"] != "synthetic"
+        or stack(slot, "port", "web", "3000", capture=True) != f"127.0.0.1:{port}"
+    ):
+        raise ValueError("Operator facts differ from selected candidate or port")
+    for service, field in (("web", "web_image"), ("private-workspace", "runtime_image")):
+        container = stack(slot, "ps", "-q", service, capture=True)
+        image = run(*DOCKER, "inspect", "--format", "{{.Image}}", container, capture=True)
+        if image != facts[field]:
+            raise ValueError("Running image differs from selected candidate")
+        labels = json.loads(
+            run(
+                *DOCKER,
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Labels}}",
+                image,
+                capture=True,
+            )
+        )
+        if any(labels.get("eureka." + k) != v for k, v in live.items()):
+            raise ValueError("Running image labels differ from the verified candidate")
+    return {
+        **live,
+        "slot": slot.name,
+        "runtime_image": facts["runtime_image"],
+        "web_image": facts["web_image"],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument(
+        "--rollback-run",
+        type=int,
+        help="Recheck the restored slot against its original successful Gate",
+    )
     parser.add_argument("--export", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
@@ -146,7 +209,14 @@ def main() -> None:
         finally:
             conn.close()
 
-    print(json.dumps(reconcile(read, export), indent=2))
+    before = operator_binding(args.pr, args.port, export["tested_candidate_sha"], args.rollback_run)
+    result = reconcile(read, export)
+    if (
+        operator_binding(args.pr, args.port, export["tested_candidate_sha"], args.rollback_run)
+        != before
+    ):
+        raise ValueError("Operator deployment changed during research navigation")
+    print(json.dumps({**result, "operator": before}, indent=2))
 
 
 if __name__ == "__main__":

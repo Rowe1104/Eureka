@@ -4,21 +4,21 @@ Item 116 对应[开发计划 §3、8、9](03-无人值守开发计划.md)和[科
 
 ## 输入与判据
 
-正常 Preview 只使用两条公开合成观测。同一配置下输入由 1 增至 2，分数由 1 增至 2，查询条件为输入 3。第一次发现须产生有可区分预测和反驳条件的候选。新命令重复研究须记录拒绝及已有研究原因。缺方法、费用未知分别须产生带重启条件的等待，实际费用分别为 0、未知。相同命令重放须返回相同精确版本，持久记录及来源内容保持一致。
+正常 Preview 使用两条公开合成观测。候选中的固定小程序对每个元素计 2，长度为 1 和 2 的输入分别产生 2 和 4。查询条件为输入 3。第一次发现须产生有可区分预测和反驳条件的候选。新命令重复研究须记录拒绝及已有研究原因。缺方法、费用未知分别须产生带重启条件的等待，实际费用分别为 0、未知。相同命令重放须返回相同精确版本，持久记录及来源内容保持一致。
 
 每条实际假设版本均须保留问题、授权来源、竞争预测和独立审查记录。实验、科研代码快照或结论只在实际存在关联时登记。独立基准只接收评分方脱敏回执，列明运行范围、有效分母、缺失项和资源口径。真实模型和正式留出未授权。
 
 ## 私有操作者与浏览器步骤
 
-操作者在 Linux/WSL 私有宿主检查文件系统与物理宿主空间、候选所在 PR 的完整 Gate verdict、端口、项目、卷及镜像。将成功 Gate 的三 SHA、run/attempt、镜像摘要及版本存入该次运行的私有工件目录。正常研究导航使用项目、问题、科研版本与来源。配置 `PR`、`RUN`、`PORT` 和本次输出目录 `OUT`。
+部署及实库命令要求同时包含 #74、#75、#76 的已验证组合候选。#77 初始分支基线 `49f76303` 只含 #74、#76，提供验收工具。操作者在 Linux/WSL 核对私有宿主空间、当前 PR 和成功 Gate 的 base/source/tested SHA、run/attempt，并将精确 tested SHA 设为 `CANDIDATE`。首个可复验的组合见下文。取该提交自带的部署器，然后使用 #77 的包级对账工具。配置 `PR`、`RUN`、`PORT` 和本次输出目录 `OUT`。
 
 ```sh
 umask 077
 mkdir -p "$OUT"
-python3 tools/private_preview.py sync --pr "$PR" --run "$RUN" --work-package WP-02 --port "$PORT" > "$OUT/deployment.json"
-python3 tools/private_preview.py discover --pr "$PR" > "$OUT/discover.json"
-python3 tools/private_preview.py discover --pr "$PR" > "$OUT/replay.json"
-cmp "$OUT/discover.json" "$OUT/replay.json"
+OPERATOR="$OUT/private_preview.py"
+git show "$CANDIDATE:tools/private_preview.py" > "$OPERATOR"
+python3 "$OPERATOR" sync --pr "$PR" --run "$RUN" --work-package WP-02 --port "$PORT" > "$OUT/deployment.log"
+python3 "$OPERATOR" discover --pr "$PR" > "$OUT/discover.json"
 ```
 
 从本次部署回执和活动 slot 的 `owner.json` 取得 Compose 项目名 `STACK`。从 discover 回执取得 `PROJECT` 和 `CANDIDATE`。以下容器筛选必须唯一命中当前运行的 private-workspace。导出用 staff 的当前授权逐项核对 PG 版本和指定版本的 S3 字节。重放前后分别导出并比较完整 JSON。
@@ -26,14 +26,18 @@ cmp "$OUT/discover.json" "$OUT/replay.json"
 ```sh
 CONTAINER=$(docker ps -q --filter "label=com.docker.compose.project=$STACK" --filter "label=com.docker.compose.service=private-workspace")
 docker exec -i "$CONTAINER" python - "$PROJECT" "$CANDIDATE" < tools/export_discovery_preview.py > "$OUT/persistence.json"
-python3 tools/private_preview.py code --pr "$PR" |
-  python3 tools/check_discovery_preview.py --port "$PORT" --export "$OUT/persistence.json" --receipt "$OUT/discover.json"
+python3 "$OPERATOR" discover --pr "$PR" > "$OUT/replay.json"
+cmp "$OUT/discover.json" "$OUT/replay.json"
+docker exec -i "$CONTAINER" python - "$PROJECT" "$CANDIDATE" < tools/export_discovery_preview.py > "$OUT/replayed-persistence.json"
+cmp "$OUT/persistence.json" "$OUT/replayed-persistence.json"
+python3 "$OPERATOR" code --pr "$PR" |
+  python3 tools/check_discovery_preview.py --pr "$PR" --port "$PORT" --export "$OUT/persistence.json" --receipt "$OUT/discover.json"
 ```
 
 在装有 Python Playwright 的浏览器宿主指定已安装的 Chromium 可执行文件。通过标准输入传入同一私有访问码。打开 Studio，登录后进入研究导航和目标，展开每页发现记录。按精确版本打开问题、上下文、假设、竞争解释和审查，核对每条来源的版本与摘要、实际费用、等待及重启条件。末尾退出、刷新并检验无效身份。截图和有序版本索引在 `browser.json` 所在目录。
 
 ```sh
-python3 tools/private_preview.py code --pr "$PR" |
+python3 "$OPERATOR" code --pr "$PR" |
   python tools/check_discovery_browser.py --chromium "$CHROMIUM" --port "$PORT" \
     --export "$OUT/persistence.json" --receipt "$OUT/discover.json" --out "$OUT/browser"
 ```
@@ -49,6 +53,16 @@ python -m pytest -q tests/integration/test_research_foundation.py::test_discover
 
 2026-12-07 在组合候选 `08fe67e6240137e51dacb2b99bea03d43fa4f58d` 的源码上使用现有锁定依赖 verify 镜像。独立 Compose 项目 `eureka-wp02-accept-bbcb5eb7d0b3` 的两项目迁移、双向拒绝、分页与重放 1/1 PASS；引擎集成及单元负例 7/7 PASS。所属卷、网络和 IPAM 预留已清理。环境准备首轮使用了该 Compose 版本不支持的 run 参数，第二轮遇到嵌套只读挂载错误，更换为 /tmp 单文件挂载后通过。
 
+## 首次完整 Gate 与真实浏览器
+
+[#75 Gate 47817891747](https://github.com/Rowe1104/Eureka/actions/runs/47817891747) attempt 1，base `49f76303749f60897e40dc917861e7cab0699f06`、source `d04553ee0b0a1bc8884ce88f631fec46572d1cae`、tested `08fe67e6240137e51dacb2b99bea03d43fa4f58d`，passed=true、head_only=false。启动前 C 盘可用约 9.6 GiB、工作区盘约 247 GiB、WSL 文件系统约 806 GiB。操作者核对回环端口 19582、专用 Compose 项目 `eureka-preview-75-08fe67e62401-e0e63d23`、所属卷/网络、m020 与 ARP 1.0.0。运行时镜像摘要为 `sha256:7e1ba201e53847918819198f54e9236384c64c08411171b87ea6600ae43d2631`，Web 为 `sha256:65234acce43e6b7d56e886631dada4205b9625921f65f48abf53fc6d250958f6`。
+
+正常宿主生成 4 个上下文、4 个问题记录、2 条假设、4 份审查及 1 个 Program。重放回执与两次 PG 导出一致。S3 精确版本 `671107e7302b8dcecc71e54699b9f92b` 的公开观测为 122 字节，SHA-256 为 `55d7b6799636dddb0a0b97da93400f152c3065c31886a46c62f5a830cf5d7bf1`。首次导出仍使用引擎旧基线的计数器预期，正确拒绝；根据新候选中每元素计 2 的公开程序修正验收输入后通过。
+
+Chrome 158.0.8127.108 实际访问项目 `36ab6553-534f-5f42-8034-c7161d58d342`，核对了保留候选、重复拒绝、缺方法等待与未知费用等待，预测为 6，两个竞争预测分别为 2 与 4。每条审查都定位到精确假设和来源版本，登录、退出、刷新和无效身份拒绝通过。此实例无第二版假设、实验、冻结代码快照及实证结论。独立两项目演练另用第三条公开观测打破两个输入之间的相关性，实测同一稳定假设的 v1/v2 分别预测 1、3，两个精确版本分别保留独立审查的修订、保留处置。
+
+私有工件目录为执行者工作区 `.local/wp02-acceptance/08fe67e6/`。其中 `operator.json`、`discover.json`、`persistence.json`、`projection.json`、`browser/browser.json` 分别记录操作者绑定、宿主回执、PG/S3、授权投影及 11 张截图的索引与 SHA-256。未知费用截图摘要为 `3e1cf5d22b5e2c18285c60b7279c7d740fee2c7b163e42ee6d56e39d4fa6830f`。
+
 ## 待核收
 
-组合 Gate、正常 Preview 部署、运行镜像、浏览器截图、跨候选恢复及基准脱敏回执须逐项补录。Preview 使用同一 PR 下上一已验证 slot 执行 `rollback --pr "$PR"`，回读旧项目并对账；之后恢复本次已验证 slot，再次读取原项目及证据。原 L3、C1/C2、G0-D、真实科研及真实费用均未运行。
+引擎修订后的候选、跨候选恢复及基准脱敏回执须逐项补录。Preview 使用同一 PR 下上一已验证 slot 执行 `rollback --pr "$PR"`，以原项目、原候选和 `export_discovery_preview.py --restored` 回读 S3/PG，对比原导出。用 `check_discovery_preview.py --rollback-run "$OLD_RUN"` 验证旧 Gate、运行镜像、端口与恢复后的授权分页；再次 rollback 返回新候选并复核其导出。原 L3、C1/C2、G0-D、真实科研及真实费用均未运行。

@@ -1,10 +1,72 @@
 """Failure modes of the package acceptance comparator with public synthetic records."""
 
 import importlib
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "stale", "different-port", "different-image", "different-label"]
+)
+def test_discovery_operator_binding(
+    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    checker = importlib.import_module("check_discovery_preview")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    ids = {
+        key: char * 40
+        for key, char in (
+            ("base_sha", "1"),
+            ("source_head_sha", "2"),
+            ("tested_candidate_sha", "3"),
+        )
+    }
+    root = tmp_path / ".local/state/eureka/preview/75"
+    slot = root / "candidate"
+    (slot / "public").mkdir(parents=True)
+    (root / "state.json").write_text(json.dumps({"active": slot.name}))
+    (slot / "public/build.json").write_text(
+        json.dumps(
+            {
+                **ids,
+                "freshness": "stale" if fault == "stale" else "current",
+                "work_package": "WP-02",
+                "data_type": "synthetic",
+                "runtime_image": "runtime",
+                "web_image": "web",
+            }
+        )
+    )
+    monkeypatch.setattr(checker, "get_pr", lambda _: ids)
+    monkeypatch.setattr(checker, "identity", lambda value: value)
+
+    def stack(slot_path: Path, command: str, *args: str, capture: bool) -> str:
+        assert slot_path == slot and capture
+        if command == "port":
+            return "127.0.0.1:19583" if fault == "different-port" else "127.0.0.1:19582"
+        return args[-1]
+
+    def docker(*args: str, capture: bool) -> str:
+        assert capture
+        if args[-2] == "{{.Image}}":
+            return (
+                "other" if fault == "different-image" else "web" if args[-1] == "web" else "runtime"
+            )
+        return json.dumps(
+            {"eureka." + k: ("other" if fault == "different-label" else v) for k, v in ids.items()}
+        )
+
+    monkeypatch.setattr(checker, "stack", stack)
+    monkeypatch.setattr(checker, "run", docker)
+    if fault == "none":
+        assert checker.operator_binding(75, 19582, ids["tested_candidate_sha"])["slot"] == slot.name
+    else:
+        with pytest.raises(ValueError):
+            checker.operator_binding(75, 19582, ids["tested_candidate_sha"])
 
 
 @pytest.mark.parametrize("fault", ["none", "foreign", "repeated", "missing", "changed"])
