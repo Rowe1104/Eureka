@@ -530,6 +530,21 @@ def test_expired_legacy_window_disallows_proposal_and_intervention(late_from: in
         reconcile(pg, pg)
 
 
+@pytest.mark.parametrize("deadline, valid", [("00:31:00", True), ("00:31:01", False)])
+def test_legacy_proposal_starts_at_or_after_the_first_reservation(
+    deadline: str, valid: bool
+) -> None:
+    data = history()
+    for record in data["records"][1:]:
+        record["bounded_study"]["permission"]["deadline"] = f"2026-01-01T{deadline}Z"
+    pg = Snapshot.model_validate(data)
+    if valid:
+        assert reconcile(pg, pg)["judged_trials"] == 1
+    else:
+        with pytest.raises(ValueError, match="window"):
+            reconcile(pg, pg)
+
+
 def test_delayed_legacy_settlement_is_recorded_without_running_an_experiment() -> None:
     data = history()
     data["records"] = data["records"][:2]

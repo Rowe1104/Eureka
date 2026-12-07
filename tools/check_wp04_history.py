@@ -295,7 +295,9 @@ def reconcile(
                     or permission.calls_used is None
                     or permission.deadline is None
                     or record.recorded_at is None
-                    or record.recorded_at >= permission.deadline
+                    or not timedelta(0)
+                    < permission.deadline - record.recorded_at
+                    <= timedelta(seconds=permission.time_limit_seconds)
                 ):
                     raise ValueError("legacy experiment lacks an authorized active window")
         if isinstance(detail, Observed):
