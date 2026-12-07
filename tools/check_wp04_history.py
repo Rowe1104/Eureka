@@ -269,10 +269,35 @@ def reconcile(
     )
     requests: dict[UUID, UsageReceipt] = {}
     pending: UUID | None = None
+    sent_count = 0
+    last_meter = 0
+    shared_deadline = None
     observed_trials: set[Trial] = set()
     for index, record in enumerate(pg.records):
         study = record.bounded_study
         detail = study.detail
+        if isinstance(study, BoundedStudy):
+            permission = study.permission
+            if permission.calls_used is not None:
+                if permission.calls_used < last_meter:
+                    raise ValueError("legacy shared call meter decreased")
+                last_meter = permission.calls_used
+            if permission.deadline is not None:
+                if permission.deadline.utcoffset() is None or (
+                    shared_deadline is not None and shared_deadline != permission.deadline
+                ):
+                    raise ValueError("invalid legacy shared deadline")
+                shared_deadline = permission.deadline
+            if isinstance(detail, Proposed) or (index > 0 and isinstance(detail, Observed)):
+                if (
+                    permission.status == "blocked"
+                    or permission.grant_ref is None
+                    or permission.calls_used is None
+                    or permission.deadline is None
+                    or record.recorded_at is None
+                    or record.recorded_at >= permission.deadline
+                ):
+                    raise ValueError("legacy experiment lacks an authorized active window")
         if isinstance(detail, Observed):
             observed_trials.update(row.trial for row in detail.observations)
             totals["observation_rows"] += len(detail.observations)
@@ -318,6 +343,13 @@ def reconcile(
                 ):
                     raise ValueError("another request remains unreconciled")
                 prior = requests.get(receipt.request_ref)
+                if prior is None and receipt.disposition != "not_sent":
+                    sent_count += 1
+                    if sent_count > study.permission.call_limit or (
+                        study.permission.calls_used is not None
+                        and sent_count > study.permission.calls_used
+                    ):
+                        raise ValueError("sent requests exceed the shared call limit or meter")
                 if prior is not None:
                     if (
                         prior.disposition != "unknown"

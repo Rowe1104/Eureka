@@ -58,6 +58,7 @@ def history() -> dict[str, Any]:
         "records": [
             {
                 "version_ref": ref(i + 1),
+                "recorded_at": "2026-01-01T00:01:00Z",
                 "bounded_study": {
                     "run_ref": ref(102),
                     "schema_version": "bounded-study@1",
@@ -65,9 +66,9 @@ def history() -> dict[str, Any]:
                     "round_number": int(i > 0),
                     "permission": {
                         "status": "engineering_only",
-                        "grant_ref": None,
-                        "calls_used": None,
-                        "deadline": None,
+                        "grant_ref": ref(60),
+                        "calls_used": int(i > 0),
+                        "deadline": "2026-01-01T00:30:00Z" if i else None,
                     },
                     "detail": detail,
                 },
@@ -168,6 +169,13 @@ def test_same_key_unknown_reconciles_once_without_a_second_dispatch(drift: str |
     # Revocation after the dispatch cannot prevent recording its actual cost.
     proposed["permission"]["status"] = "blocked"
     proposed["previous_version_ref"] = ref(50)
+    proposed["detail"] = {
+        "event": "waiting",
+        "reason": "revoked",
+        "restart_condition": "new authorization",
+        "receipt": settled,
+    }
+    del records[2:]
     records.insert(1, {"version_ref": ref(50), "bounded_study": waiting})
     if drift == "disposition":
         initial.update(disposition="settled", incremental_cost=0)
@@ -343,6 +351,7 @@ def test_v2_root_uses_previous_exact_project_goal_wait(problem: str | None) -> N
         row["bounded_study"]["run_ref"] = run
     anchor = history()["records"][-1]
     anchor["version_ref"] = ref(20)
+    anchor["recorded_at"] = "2026-01-01T00:00:00Z"
     anchor["bounded_study"]["run_ref"] = str(uuid5(goal, "bounded-study@1/product"))
     anchor["bounded_study"]["permission"]["status"] = "blocked"
     data["records"][0]["bounded_study"]["previous_version_ref"] = anchor["version_ref"]
@@ -479,3 +488,63 @@ def test_unknown_shared_request_prevents_another_dispatch_before_reconciliation(
     pg = Snapshot.model_validate(data)
     with pytest.raises(ValueError, match="unreconciled"):
         reconcile(pg, pg)
+
+
+def test_unique_legacy_sends_cannot_exceed_the_authorized_meter() -> None:
+    data = history()
+    base = data["records"][1]["bounded_study"]
+    receipt = base["detail"]["receipt"]
+    records = data["records"][:1]
+    for i in range(9):
+        waiting = {
+            "event": "waiting",
+            "reason": "no candidate",
+            "restart_condition": "new evidence",
+            "receipt": {**receipt, "request_ref": ref(1000 + i)},
+        }
+        records.append(
+            {
+                "version_ref": ref(10 + i),
+                "recorded_at": "2026-01-01T00:01:00Z",
+                "bounded_study": {
+                    **base,
+                    "permission": {**base["permission"], "calls_used": min(i + 1, 8)},
+                    "previous_version_ref": records[-1]["version_ref"],
+                    "detail": waiting,
+                },
+            }
+        )
+    data["records"] = records
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="limit"):
+        reconcile(pg, pg)
+
+
+@pytest.mark.parametrize("late_from", [1, 2])
+def test_expired_legacy_window_disallows_proposal_and_intervention(late_from: int) -> None:
+    data = history()
+    for record in data["records"][late_from:]:
+        record["recorded_at"] = "2026-01-01T00:31:00Z"
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="window"):
+        reconcile(pg, pg)
+
+
+def test_delayed_legacy_settlement_is_recorded_without_running_an_experiment() -> None:
+    data = history()
+    data["records"] = data["records"][:2]
+    record = data["records"][-1]
+    record["recorded_at"] = "2026-01-01T00:31:00Z"
+    old = record["bounded_study"]["detail"]
+    record["bounded_study"]["detail"] = {
+        "event": "waiting",
+        "reason": "expired",
+        "restart_condition": "authorization",
+        "receipt": old["receipt"],
+    }
+    pg = Snapshot.model_validate(data)
+    counts = reconcile(pg, pg)
+    assert (
+        counts["engineering_double_settled"] == 1
+        and counts["judged_trials"] == counts["proposals"] == 0
+    )
