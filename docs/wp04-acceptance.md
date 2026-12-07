@@ -28,3 +28,20 @@ PYTHONPATH=src python tools/check_wp04_history.py "$OUT/postgres.json" "$OUT/stu
 | 更新与回退 | 依运行手册部署选定候选，分别记录 tested SHA、镜像、卷、项目和端口。双 slot 回退后从旧卷复核旧项目、版本、S3 字节和只读权限，再恢复原候选。各次运行前后读 Linux 与 VHDX 宿主盘容量，按本次运行身份清理。 |
 
 逐场景记录 PASS / FAIL / NOT RUN、观察值、分母、时间、候选和证据路径。公开开发对象只有 15 种长度和三种顺序，开发测试枚举全部 45 个条件。开发演练和已见输入只能用于工程对账。在独立程序行为、产品模型回执、封存和独立评判分别取得实际证据前，保留对应项待测。Preview 启停、更新及回退沿用[开发环境指南](development.md)。
+
+## 冻结接口上的工程基线
+
+工程基线 `e18621019fc6f51f6af00e988ad1d0af51b926a6`，验收工具首版 `d47da402a563b134c03b28c308ac0a9e2296a6fa`。18 个定向用例通过，其中已有小程序用例实际遍历 45/45 个合法条件。独立临时栈 `eureka-wp04c-376378f47a` 在 PostgreSQL 16.16 与 S3 兼容的 SeaweedFS 4.56 上通过 12 个既有底层回归，包括并发抢占最后的额度、提交后丢失响应与并发重启、撤权与同键对账、未知占额、租约换代及 S3 授权边界。执行命令如下。上述证据不覆盖后续 WP-04 宿主集成。
+
+```sh
+python -m pytest -q \
+  tests/integration/test_events.py::test_crash_between_consume_and_ack_and_concurrent_restart \
+  tests/integration/test_authority.py::test_durable_revocation_and_same_id_reconciliation \
+  tests/integration/test_budget.py::test_two_claims_for_last_units \
+  tests/integration/test_budget.py::test_unknown_survives_close_and_reconciles_once \
+  tests/integration/test_lease_recovery.py::test_recover_replay_and_new_generation \
+  tests/integration/test_materials.py::test_project_source_and_hidden_boundaries \
+  tests/integration/test_materials.py::test_revoke_during_object_io
+```
+
+测试使用新数据库、对象卷、本次生成的临时凭据和内部网络，未映射宿主端口。启动/退出时 Linux 可用字节分别为 971503824896 / 971454812160，承载 VHDX 的 C 盘为 41658687488 / 41658281984，工作区 D 盘为 263208443904 / 263208390656。首次临时运行的标识被 YAML 当作科学记数法，12 个用例在夹具初始化即报错；为标识加引号后以全新栈重测。两个栈的容器、卷、网络及 IPAM 预留均已按项目清理。

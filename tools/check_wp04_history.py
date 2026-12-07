@@ -66,7 +66,7 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
         product_gpt_not_sent=0,
     )
     requests: set[UUID] = set()
-    previous = None
+    previous_proposal: Proposed | None = None
     for record in pg.records:
         study = record.bounded_study
         detail = study.detail
@@ -75,7 +75,7 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
         if isinstance(detail, Judged):
             judgment = detail.judgment
             proposal = judgment.proposal
-            if not isinstance(previous, Proposed) or previous.proposal != proposal:
+            if previous_proposal is None or previous_proposal.proposal != proposal:
                 raise ValueError("judgment lacks its preceding exact proposal")
             if judgment.actual.trial != proposal.trial:
                 raise ValueError("measurement used a different trial")
@@ -104,7 +104,7 @@ def reconcile(pg: Snapshot, studio: Snapshot) -> dict[str, int]:
                     if study.permission.status != "covered":
                         raise ValueError("product dispatch without recorded coverage")
                 totals[f"{receipt.channel}_{receipt.disposition}"] += 1
-        previous = detail
+        previous_proposal = detail if isinstance(detail, Proposed) else None
     return dict(totals)
 
 
