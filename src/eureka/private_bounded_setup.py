@@ -9,10 +9,13 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from eureka.dare.domain.research import Coverage, Goal
+from eureka.dare.practice_contracts import PRACTICE
 from eureka.private_config import PrivateConfig
 from eureka.research_sdk.bounded_sort import SUBJECT
 
 PROTOCOL = "bounded-study@1"
+# The original archive released by the bounded host before explicit permutations.
+LEGACY_SOURCE_SHA256 = "45984d76d5be38e1ec0538c6ef8d180264983b19b2fb37a9d931836825326097"
 
 
 def archive() -> bytes:
@@ -20,7 +23,9 @@ def archive() -> bytes:
     return json.dumps({"source": source}, sort_keys=True, separators=(",", ":")).encode()
 
 
-def install(db: Connection, config: PrivateConfig, policy: UUID, title: str) -> Goal:
+def install(
+    db: Connection, config: PrivateConfig, policy: UUID, title: str, *, practice: bool = False
+) -> Goal:
     from eureka.private_bootstrap import source_version
 
     data = archive()
@@ -45,7 +50,7 @@ def install(db: Connection, config: PrivateConfig, policy: UUID, title: str) -> 
         subject_identity_rule_ref=SUBJECT,
         probe_ref=digest,
         comparison_policy_ref="exact-comparison-count@1",
-        window_policy_ref="development-inputs-only@1",
+        window_policy_ref=PRACTICE if practice else "development-inputs-only@1",
         budget_policy_ref="C1-129",
         source_refs=[str(source)],
     )

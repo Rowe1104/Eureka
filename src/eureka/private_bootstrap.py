@@ -27,6 +27,7 @@ from eureka.dare.domain.authority import Consent, Manifest, Rejected, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.postgres import _digest, _one
 from eureka.dare.postgres_research import PostgresResearch
+from eureka.dare.practice_contracts import PRACTICE
 from eureka.deny_ledger import provision_ledger
 from eureka.material_buckets import MATERIALS
 from eureka.private_config import (
@@ -256,6 +257,8 @@ def install_project(
     method_trial: bool,
     mechanism: bool = False,
     bounded_goal: str | None = None,
+    *,
+    bounded_practice: bool = False,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -341,7 +344,7 @@ def install_project(
     if bounded_goal is not None:
         from eureka.private_bounded_setup import install
 
-        goal = install(db, config, policy, bounded_goal)
+        goal = install(db, config, policy, bounded_goal, practice=bounded_practice)
     created = commands.create_goal(config.context("manager", "create goal"), goal)
     if method_trial:
         db.execute(
@@ -451,7 +454,10 @@ def bootstrap(
     wp01_preview: bool = False,
     wp03_preview: bool = False,
     bounded_goal: str | None = None,
+    bounded_practice: bool = False,
 ) -> UUID:
+    if bounded_practice and (bounded_goal is None or environ.get("EUREKA_PRIVATE_PREVIEW") == "1"):
+        raise Rejected("development_practice_required")
     if bounded_goal is not None and (
         not 1 <= len(bounded_goal.strip()) <= 512
         or study
@@ -512,11 +518,14 @@ def bootstrap(
             write_private(manifest, json.dumps(values).encode())
         if existing:
             if bounded_goal is not None and db.execute(
-                """SELECT g.question FROM research_goal g JOIN research_pack p
+                """SELECT g.question,p.profile->>'window_policy_ref' FROM research_goal g JOIN research_pack p
                 ON (p.project_id,p.id)=(g.project_id,g.pack_id)
                 WHERE (g.project_id,g.id,p.protocol)=(%s,%s,'bounded-study@1')""",
                 (project, config.ref("goal")),
-            ).fetchone() != (bounded_goal,):
+            ).fetchone() != (
+                bounded_goal,
+                PRACTICE if bounded_practice else "development-inputs-only@1",
+            ):
                 raise Rejected("bounded_bootstrap_conflict")
             if (study is not None or failure_visibility) and db.execute(
                 "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
@@ -571,6 +580,7 @@ def bootstrap(
             method_trial,
             mechanism=wp03_preview,
             bounded_goal=bounded_goal,
+            bounded_practice=bounded_practice,
         )
         if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
@@ -585,6 +595,9 @@ def main() -> None:
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument(
             "--bounded-goal", help="Authorize a local finite sorting study for this goal"
+        )
+        parser.add_argument(
+            "--bounded-practice", action="store_true", help="enable isolated development practice"
         )
         mode.add_argument(
             "--failure-visibility",
@@ -621,6 +634,7 @@ def main() -> None:
             wp01_preview=args.wp01_preview,
             wp03_preview=args.wp03_preview,
             bounded_goal=args.bounded_goal,
+            bounded_practice=args.bounded_practice,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:

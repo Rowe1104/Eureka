@@ -228,6 +228,41 @@ Research Worker 投递 Goal.Created 后，宿主在已批准的开发输入上�
 
 在 Windows 执行 `python tools/probe_codex_request_bound.py` 可用本机 Codex 和空身份在回环替身上复测。0.174.0 在关闭传输重试、Shell、插件和多 Agent 等能力后，正常完成、流断开、未知工具调用三种响应分别观测到 1、1、2 个推理 POST。C1-129 的等待记录保留原始含义。[Codex 配置](https://developers.openai.com/codex/config-reference/) [订阅内用量与 credits](https://help.openai.com/en/articles/12642688)
 
+### e1548 开发排列与匿名读数
+
+使用上方正常私有宿主的独立环境文件，另外指定一个全新的 Compose 项目名及空卷。引导时显式登记练习授权。已有研究项目保持其原有引导模式。
+
+```bash
+private=(docker compose --env-file .local/private.env -f compose.yaml -f compose.private.yaml -p "$PRACTICE_PROJECT")
+"${private[@]}" up -d --wait postgres objects deny-vault
+"${private[@]}" run --build --rm --no-deps migrate
+"${private[@]}" run --rm --no-deps material-buckets
+"${private[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap \
+  --bounded-goal 'Development exercise for local comparison counts' --bounded-practice
+"${private[@]}" --profile study up -d --wait worker private-study private-workspace
+```
+
+将引导回执的 `private_project` 值赋给 `PROJECT`。原宿主收到并处理 Goal.Created 后，运行以下命令。分配输入要求明确的开发用途、一个随机 UUIDv4 槽位、2–16 个互不重复且连续的零基相对秩，以及两个不同的整数预测。每个项目最多登记 10 个条件，每个槽最多提交一个读数。
+
+```bash
+run=("${private[@]}" exec -T private-workspace python -m eureka.private_bounded "$PROJECT")
+"${run[@]}"
+SLOT=$(python3 -c 'import uuid; print(uuid.uuid4())')
+SPEC=$(printf '{"purpose":"development_practice","slot":"%s","ranks":[2,0,3,1],"predictions":{"primary":5,"rival":6}}' "$SLOT")
+ALLOC=$(
+  printf '%s\n' "$SPEC" | "${run[@]}" --practice allocate |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["allocation_version"])'
+)
+"${run[@]}" --practice measure --slot "$SLOT" --allocation-version "$ALLOC"
+"${run[@]}" --practice blind --slot "$SLOT"
+umask 077
+"${run[@]}" --practice exposure > .local/wp04-practice-exposure.json
+```
+
+示例读数为 5 次键比较，判为 `primary_only`。分配和读数各有独立版本，后者引用冻结的分配。回执丢失时沿用同一个槽位、原始分配载荷和分配版本，可跨进程重读同一已提交结果。预测或排列变化须使用新的未接触条件。匿名读数使用现有 staff 读权限，仅返回槽位、预测、比较次数、判定和开发标记。接触导出需要项目管理权限，包含精确源对象版本、已分配相对秩、分配和实测版本。容器运维权限能读取管理配置，角色隔离只演练输出边界。
+
+保留接触导出和环境卷。正式样本准备如另行获批，应排除所有已接触开发输入，包括仅分配未测量的排列、本节示例和条目测试中的排列。练习项目的 Orca 研究渠道关闭。可用 `"${private[@]}" --profile study stop private-study private-workspace` 暂停入口，使用同一项目和当前兼容镜像重启读取。需要回退旧版本时，先停入口并保存开发接触记录及当前卷快照，使用原镜像和练习前的匹配快照另起部署。
+
 ### e1529 一次性开发试验
 
 e1529 授权只提交一轮，从首次打开单轮流程起 30 分钟，沿用现有 ChatGPT 订阅和 Orca。实际推理请求数可记未知。该授权使用专属机上日志和 `bounded-study@2` 版本。部署容器须显式设置 `EUREKA_C1_DOMAIN=development`，Preview 不参与。m023 在一套数据库内只允许 e1529 一条预留记录。有历史记录时保留卷并向前修复。

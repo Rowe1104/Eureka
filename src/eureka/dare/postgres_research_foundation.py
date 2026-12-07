@@ -82,6 +82,11 @@ class PostgresResearchFoundation(PostgresAuthority):
             )
 
     def record_research_version(self, ctx: CommandContext, draft: ResearchDraft) -> UUID:
+        if (
+            isinstance(draft.payload, ContextManifest)
+            and draft.payload.bounded_practice is not None
+        ):
+            raise Rejected("practice_host_required")
         if isinstance(draft.payload, ContextManifest) and draft.payload.bounded_study is not None:
             raise Rejected("bounded_host_required")
         if isinstance(draft.payload, ResearchManifest):
