@@ -30,3 +30,7 @@ GitHub 集成的设置和触发方式见 [OpenAI Codex Review 文档](https://le
 ## 后续工作包审查
 
 按 [工作包计划](03-无人值守开发计划.md) 核对 MUST、依赖及授权；检查科研假设/Manifest/证据与成果的精确版本、角色隔离、实际预算与冻结判据，严禁自证或假数据。每包整体核收实际 Studio 浏览器路径和候选 SHA；内部切片可按风险组织 PR，不要求每个小改动都交付界面。
+
+## WP-00 CI 与门禁审查
+
+WP-00 变更按 [专项规范](05-WP-00-CI与研发预览基础设施规范.md) 核查 L0～L4 适用范围、影响分类 fail-closed、同一 SHA、缺失/跳过 job、PostgreSQL 锁测量、首次失败诊断及 Preview/Research 隔离。不得以重跑偶然通过、隐藏 required check、扩大锁参数而不测量或跳过完整系统验收作为修复。分支保护/required checks/Secrets 变更必须单独批准。

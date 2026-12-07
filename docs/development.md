@@ -148,3 +148,7 @@ node='tests/integration/test_migration_heads.py'
 ## WP-X 预览交付要求（待 WP-01 实现）
 
 Development、Preview、Research 使用独立 Compose 项目、环境、身份、数据库/对象/拒绝账本及预算；禁止共享可写研究卷。固定私有 Preview 地址默认 http://127.0.0.1:3000/studio，可配置端口；保留现有认证、HTTPS 与同源代理。WP-01 交付可复用启动/更新/停止/回退方式，后续工作包复用。每次更新须展示实际构建 SHA、工作包、迁移/协议、合成/真实类型；正常研究环境不得随开发自动更新。预览浏览器步骤、真实截图及状态/等价表对账见各包验收；无真实授权的合成预览不能冒充科研有效性。
+
+## WP-00 CI 与研发预览规范
+
+当前已实现的 CI 仍为 Contract validation、Engineering quality、Compose acceptance 三个工作流。后续重组必须遵循 [WP-00 专项规范](05-WP-00-CI与研发预览基础设施规范.md)：先测量再调优，保留完整 Compose 验收；失败重跑不能代替根因修复；Development、Preview、Research 逻辑隔离。该规范是待实施要求，不代表当前已经具备私有自动 Preview 或 L0～L4 工作流。
