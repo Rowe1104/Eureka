@@ -44,6 +44,44 @@ def test_ci_plan_emits_na_receipts_and_requires_actual_merge_parents(
         stage.identity()
 
 
+@pytest.mark.parametrize(
+    ("mode", "lanes"), [("parallel", ["science", "phases"]), ("serial", ["all"])]
+)
+def test_compose_join_requires_each_lane_on_same_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, lanes: list[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    stage = importlib.import_module("ci_stage")
+    ids = dict(
+        event_name="pull_request",
+        tested_candidate_sha="merge",
+        source_head_sha="head",
+        base_sha="base",
+    )
+    monkeypatch.setenv("PLAN_RESULT", "success")
+    monkeypatch.setenv("PARTS_RESULT", "success")
+    monkeypatch.setenv("RUN_L2", "true")
+    monkeypatch.setenv("COMPOSE_MODE", mode)
+    for lane in lanes:
+        with pytest.raises(ValueError, match="Missing"):
+            stage.verify_compose(tmp_path, ids)
+        (tmp_path / f"{lane}.json").write_text(
+            json.dumps(dict(job=lane, conclusion="success", **ids))
+        )
+    stage.verify_compose(tmp_path, ids)
+    with pytest.raises(ValueError, match="receipt"):
+        stage.verify_compose(tmp_path, ids | {"tested_candidate_sha": "other"})
+    for result in ("failure", "cancelled", "skipped"):
+        monkeypatch.setenv("PARTS_RESULT", result)
+        with pytest.raises(ValueError, match="Missing"):
+            stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("RUN_L2", "false")
+    stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("PLAN_RESULT", "failure")
+    with pytest.raises(ValueError, match="plan"):
+        stage.verify_compose(tmp_path, ids)
+
+
 def test_junit_export_drops_captured_material_and_preserves_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

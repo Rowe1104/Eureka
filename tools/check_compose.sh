@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY MATERIAL_ACCESS_KEY MATERIAL_SECRET_KEY RECOVERY_PASSWORD COMPOSE_PROFILES
 suffix="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}"
+lane=${1:-all}
+case "$lane" in science|phases|all) ;; *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;; esac
+source tools/ci_compose_resources.sh
 script_started=$SECONDS
 test_project="eureka-s0-test-$suffix"
 dev_project="eureka-s0-dev-$suffix"
@@ -47,9 +50,9 @@ cleanup() {
     bash tools/ci_stack_evidence.sh "$diagnostics" "$test_project" .env.test.example
     evidence_status=$?
   fi
-  "${dev_stack[@]}" down --timeout 10
+  dispose_project "$dev_project" "${dev_stack[@]}"
   dev_status=$?
-  "${test_stack[@]}" down --timeout 10
+  dispose_project "$test_project" "${test_stack[@]}"
   test_status=$?
   if [[ -n $diagnostics ]]; then
     printf '{"test_exit":%s,"private_exit":%s,"dev_cleanup":%s,"test_cleanup":%s,"evidence_exit":%s}\n' "$status" "$private_status" "$dev_status" "$test_status" "$evidence_status" > "$diagnostics/cleanup.json"
@@ -60,6 +63,8 @@ cleanup() {
     fi
   done
 }
+require_fresh_project "$test_project"
+require_fresh_project "$dev_project"
 trap cleanup EXIT
 
 docker version --format 'Docker {{.Server.Version}} ({{.Server.Os}}/{{.Server.Arch}})'
@@ -93,13 +98,16 @@ sha256sum uv.lock apps/web/package-lock.json compose.yaml compose.private.yaml .
 docker image inspect --format '{{.Id}}' "$test_project-python:dev" "$test_project-web:dev" "$test_project-verify:latest"
 echo "Acceptance images ready in $((SECONDS - build_started))s"
 
-study_started=$SECONDS
-bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
-bash tools/check_method_pilot_compose.sh "$test_project-python:dev" "$test_project-web:dev"
-for scenario in complete timeout failed; do
-  bash tools/check_visibility_compose.sh "$test_project-python:dev" "$scenario"
-done
-echo "Study acceptance completed in $((SECONDS - study_started))s"
+if [[ $lane != phases ]]; then
+  study_started=$SECONDS
+  bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
+  bash tools/check_method_pilot_compose.sh "$test_project-python:dev" "$test_project-web:dev"
+  for scenario in complete timeout failed; do
+    bash tools/check_visibility_compose.sh "$test_project-python:dev" "$scenario"
+  done
+  echo "Study acceptance completed in $((SECONDS - study_started))s"
+fi
+if [[ $lane == science ]]; then exit 0; fi
 
 echo "Start the isolated test stack and verify its services"
 write_started=$SECONDS

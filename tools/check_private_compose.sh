@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source tools/ci_compose_resources.sh
 umask 077
 
 case $# in
@@ -18,6 +19,7 @@ case $# in
     ;;
 esac
 
+require_fresh_project "$project"
 state=$(mktemp -d)
 export ARP_PORT=28443 ARP_OBJECTS_PORT=28444 WEB_PORT=23000
 export ARP_ORIGIN="https://127.0.0.1:$ARP_PORT" ARP_OBJECTS="https://127.0.0.1:$ARP_OBJECTS_PORT"
@@ -43,7 +45,7 @@ cleanup() {
     "${stack[@]}" ps --all
     "${stack[@]}" logs --no-color --tail=50 api private-objects private-workspace web worker recovery
   fi
-  "${stack[@]}" --profile verify down --timeout 10
+  dispose_project "$project" "${stack[@]}"
   down_status=$?
   rm -f -- "$state"/{ca.pem,browser,owner,session.json,handoff.json,snapshot,stopped}
   rmdir -- "$state"
@@ -153,6 +155,9 @@ dr=("${stack[@]}" run -T --rm --no-deps -e VAULT_HOST=deny-vault
 "${dr[@]}" verify python - stop < tools/check_candidate_recovery.py
 python3 tools/check_private.py stopped
 "${stack[@]}" stop web private-workspace api private-objects worker recovery
+for medium in m4-archive m4-key; do
+  docker volume create --label "eureka.ci.recovery-project=$project" "${project}_$medium"
+done
 media=(-v "${project}_m4-archive:/run/m4-archive" -v "${project}_m4-key:/run/m4-key")
 "${stack[@]}" run -T --rm --no-deps --user 0 "${media[@]}" verify \
   install -d -m 0700 -o 65532 -g 65532 /run/m4-archive /run/m4-key

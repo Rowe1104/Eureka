@@ -64,3 +64,58 @@ def test_bounded_failure_retains_redacted_summary(tmp_path: Path, missing_protoc
     else:
         assert "condition_timeout" in summary and "PRIVATE" not in summary
         assert len((out / "protocols.txt").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize(
+    ("occupied", "down_exit", "expected"), [(True, 0, 1), (False, 8, 1), (False, 0, 0)]
+)
+def test_compose_cleanup_refuses_foreign_volumes_and_propagates_failure(
+    tmp_path: Path, occupied: bool, down_exit: int, expected: int
+) -> None:
+    log = tmp_path / "commands"
+    script(
+        tmp_path / "docker",
+        'echo "$*" >> "$COMMAND_LOG"\n'
+        'case "$1 $2" in "volume ls") echo "$EXISTING_VOLUME";; esac\n'
+        f'case " $* " in *" down "*) exit {down_exit};; esac',
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-ec",
+            "source tools/ci_compose_resources.sh; require_fresh_project drill; dispose_project drill docker compose -p drill",
+        ],
+        cwd=ROOT,
+        env=dict(
+            os.environ,
+            PATH=f"{tmp_path}:{os.environ['PATH']}",
+            COMMAND_LOG=str(log),
+            EXISTING_VOLUME="drill_postgres" if occupied else "research_postgres",
+        ),
+    )
+    assert result.returncode == expected
+    assert ("--profile * down --volumes" in log.read_text()) is (not occupied)
+
+
+def test_recovery_cleanup_removes_only_the_two_owned_media(tmp_path: Path) -> None:
+    log = tmp_path / "commands"
+    script(
+        tmp_path / "docker",
+        'echo "$*" >> "$COMMAND_LOG"\n'
+        'if [ "$*" = "volume ls -q --filter label=eureka.ci.recovery-project=drill" ]; then\n'
+        '  printf "%s\\n" drill_m4-key drill_m4-archive other_m4-key\nfi',
+    )
+    subprocess.run(
+        [
+            "bash",
+            "-ec",
+            "source tools/ci_compose_resources.sh; dispose_project drill docker compose -p drill",
+        ],
+        cwd=ROOT,
+        check=True,
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", COMMAND_LOG=str(log)),
+    )
+    assert [line for line in log.read_text().splitlines() if line.startswith("volume rm")] == [
+        "volume rm drill_m4-archive",
+        "volume rm drill_m4-key",
+    ]
