@@ -550,36 +550,49 @@ class CounterStudy(PostgresResearchFoundation):
         if state in ("LEASED", "RUNNING"):
             attempt = Attempt(lease, run_id, generation)
             actor = executor("output", version)
-            raw = self.execution.panel(
-                actor, workflow, task, attempt, manifest, cohort, self.source, code_sha
-            )
-            assignment = self.execution.executor_assignment(actor, workflow, task, attempt)
-            artifact = self.execution.init_upload(
-                actor,
-                workflow,
-                task,
-                attempt,
-                Upload(
-                    assignment.artifact_kind,
-                    assignment.destination,
-                    assignment.schema,
-                    hashlib.sha256(raw).hexdigest(),
-                    len(raw),
-                ),
-            )
+            failure = None
             try:
-                self.execution.upload(actor, workflow, task, attempt, artifact, raw)
-            except Rejected as err:
-                if str(err) != "already_uploaded":
+                raw = self.execution.panel(
+                    actor, workflow, task, attempt, manifest, cohort, self.source, code_sha
+                )
+            except Rejected as error:
+                if str(error) not in {
+                    "counter_executor_unavailable",
+                    "counter_invalid_output",
+                    "counter_invalid_meter",
+                    "counter_executor_limit",
+                    "counter_unresolved_prior_run",
+                }:
                     raise
+                failure = str(error)
+            else:
+                assignment = self.execution.executor_assignment(actor, workflow, task, attempt)
+                artifact = self.execution.init_upload(
+                    actor,
+                    workflow,
+                    task,
+                    attempt,
+                    Upload(
+                        assignment.artifact_kind,
+                        assignment.destination,
+                        assignment.schema,
+                        hashlib.sha256(raw).hexdigest(),
+                        len(raw),
+                    ),
+                )
+                try:
+                    self.execution.upload(actor, workflow, task, attempt, artifact, raw)
+                except Rejected as err:
+                    if str(err) != "already_uploaded":
+                        raise
             self.execution.submit_report(
                 executor("submit", version),
                 workflow,
                 task,
                 attempt,
-                (artifact,),
-                "observed",
-                "finite offline intervention panel",
+                (artifact,) if artifact else (),
+                "execution_failed" if failure else "observed",
+                failure or "finite offline intervention panel",
                 {"manifest": str(manifest), "cohort": cohort},
             )
             version += 1
@@ -617,16 +630,19 @@ class CounterStudy(PostgresResearchFoundation):
                 self.ctx("validator", prefix + "/begin", version), workflow, task
             )
             state, version = "VALIDATING", version + 1
-        if state == "VALIDATING" and artifact:
+        if state == "VALIDATING":
             self.claims.complete_validation(
                 self.ctx("validator", prefix + "/validate", version),
                 workflow,
                 task,
                 run_id=run_id,
-                passed=True,
-                reason="exact metered source and versioned delivery verified",
-                artifacts=(artifact,),
+                passed=artifact is not None,
+                reason="exact metered source and versioned delivery verified"
+                if artifact
+                else "terminal task returned no verifiable observations",
+                artifacts=(artifact,) if artifact else (),
             )
+            state = "ACCEPTED" if artifact else "REJECTED"
         elif state not in ("ACCEPTED", "FAILED", "REJECTED", "CANCELLED"):
             raise Rejected("counter_waiting_for_permit")
         result = analyze(judge.project, manifest, cohort, panel, measured_run, output)

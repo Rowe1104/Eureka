@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from fractions import Fraction
@@ -16,6 +18,7 @@ from eureka.dare.counter_contracts import (
     Observation,
 )
 from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.materials import IssuedContext
 from eureka.dare.research_foundation import (
     Arm,
     Condition,
@@ -26,7 +29,7 @@ from eureka.dare.research_foundation import (
 from eureka.hypothesis_engine import Observations, Rule, fit, predictions
 from eureka.research_sdk import evp, intervenable_counter
 from eureka.research_sdk.analyzer_v1 import digest
-from eureka.research_sdk.intervenable_counter import ARMS, measure
+from eureka.research_sdk.intervenable_counter import ARMS
 from eureka.research_sdk.private_method import signed_plan
 
 METHOD = "counter-intervention@1"
@@ -191,20 +194,37 @@ def plan(hypothesis: UUID, review: UUID, forecast: Forecast) -> ExperimentPlan:
     )
 
 
-def run_panel(assignments: Sequence[tuple[str, int, tuple[str, ...]]]) -> dict[str, int]:
-    """The fixed executor receives public stimuli, arm order and no forecasts or scorer data."""
-    if len(assignments) != 30 or len({unit for unit, _, _ in assignments}) != 30:
+class CounterProgram:
+    """ExecutorPort for the installed script. No credentials, inherited descriptors or arbitrary code."""
+
+    def __init__(self, assignments: Sequence[tuple[str, int, tuple[str, ...]]]) -> None:
+        self.assignments = assignments
+
+    def execute(self, context: IssuedContext) -> bytes:
+        if context.truncated or len(context.items) != 1:
+            raise Rejected("counter_material_mismatch")
+        return run_panel(self.assignments)
+
+
+def run_panel(assignments: Sequence[tuple[str, int, tuple[str, ...]]]) -> bytes:
+    raw = json.dumps(assignments, separators=(",", ":")).encode()
+    if len(raw) > 8192:
         raise Rejected("counter_allocation_mismatch")
-    output = {}
-    for unit, n, order in assignments:
-        if unit != f"n{n}" or sorted(order) != sorted(ARMS):
-            raise Rejected("counter_allocation_mismatch")
-        for name in order:
-            arm = next(a for a in ARMS if a == name)
-            value, ticks = measure(n, arm)
-            output[f"{unit}_{arm}"] = value
-            output[f"{unit}_{arm}_ticks"] = ticks
-    return output
+    try:
+        child = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", intervenable_counter.__file__],
+            input=raw,
+            capture_output=True,
+            env={},
+            cwd="/",
+            timeout=3,
+            check=True,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise Rejected("counter_executor_unavailable") from error
+    if len(child.stdout) > 16384:
+        raise Rejected("counter_executor_limit")
+    return child.stdout
 
 
 def analyze(

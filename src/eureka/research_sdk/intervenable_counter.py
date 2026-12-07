@@ -22,3 +22,32 @@ def measure(length: int, arm: ArmName) -> tuple[int, int]:
         scratch ^= int(arm == "sham")
         ticks += 1
     return total, ticks
+
+
+if __name__ == "__main__":
+    import json
+    import resource
+    import sys
+
+    resource.setrlimit(resource.RLIMIT_AS, (64 << 20, 64 << 20))
+    resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
+
+    def offline(event: str, args: tuple[object, ...]) -> None:
+        if event in ("open", "import", "exec", "compile") or event.startswith(
+            ("socket.", "subprocess.", "os.", "ctypes.")
+        ):
+            raise PermissionError("offline counter capability")
+
+    sys.addaudithook(offline)
+    roster = json.loads(sys.stdin.buffer.read(8193))
+    if len(roster) != 30 or len({unit for unit, _, _ in roster}) != 30:
+        raise ValueError("invalid allocation")
+    output = {}
+    for unit, length, order in roster:
+        if unit != f"n{length}" or sorted(order) != sorted(ARMS):
+            raise ValueError("invalid allocation")
+        for arm in order:
+            value, ticks = measure(length, arm)
+            output[f"{unit}_{arm}"] = value
+            output[f"{unit}_{arm}_ticks"] = ticks
+    print(json.dumps(output, sort_keys=True, separators=(",", ":")))

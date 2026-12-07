@@ -10,6 +10,16 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("""
+        CREATE TABLE counter_invocation (
+            project_id uuid, run_id uuid, manifest_ref uuid NOT NULL,
+            cohort text NOT NULL CHECK(cohort IN ('primary','replication')),
+            PRIMARY KEY(project_id,run_id), UNIQUE(project_id,manifest_ref,cohort),
+            FOREIGN KEY(project_id,run_id) REFERENCES run,
+            FOREIGN KEY(project_id,manifest_ref) REFERENCES research_version(project_id,version_ref)
+        );
+        ALTER TABLE counter_invocation ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY current_project ON counter_invocation
+        USING(project_id=nullif(current_setting('eureka.project_id',true),'')::uuid);
         CREATE TABLE counter_measurement (
             project_id uuid, run_id uuid, manifest_ref uuid NOT NULL,
             cohort text NOT NULL CHECK(cohort IN ('primary','replication')),
@@ -17,7 +27,7 @@ def upgrade() -> None:
             visits integer NOT NULL CHECK(visits BETWEEN 1 AND 9300),
             output jsonb NOT NULL CHECK(jsonb_typeof(output)='object'),
             PRIMARY KEY(project_id,run_id), UNIQUE(project_id,manifest_ref,cohort),
-            FOREIGN KEY(project_id,run_id) REFERENCES run,
+            FOREIGN KEY(project_id,run_id) REFERENCES counter_invocation,
             FOREIGN KEY(project_id,manifest_ref) REFERENCES research_version(project_id,version_ref)
         );
         ALTER TABLE counter_measurement ENABLE ROW LEVEL SECURITY;
@@ -38,15 +48,15 @@ def upgrade() -> None:
         $$;
         REVOKE ALL ON FUNCTION counter_meter_evidence(uuid,uuid,uuid) FROM PUBLIC;
         DO $$ DECLARE r text := 'eureka_kernel_' || (SELECT oid FROM pg_database WHERE datname=current_database());
-        BEGIN EXECUTE format('GRANT SELECT,INSERT ON counter_measurement TO %I',r);
+        BEGIN EXECUTE format('GRANT SELECT,INSERT ON counter_invocation,counter_measurement TO %I',r);
             EXECUTE format('GRANT EXECUTE ON FUNCTION counter_meter_evidence(uuid,uuid,uuid) TO %I',r);
         END $$;
     """)
 
 
 def downgrade() -> None:
-    op.execute("""LOCK TABLE counter_measurement IN ACCESS EXCLUSIVE MODE;
-        DO $$ BEGIN IF EXISTS(SELECT FROM counter_measurement) THEN RAISE EXCEPTION
+    op.execute("""LOCK TABLE counter_invocation,counter_measurement IN ACCESS EXCLUSIVE MODE;
+        DO $$ BEGIN IF EXISTS(SELECT FROM counter_invocation) THEN RAISE EXCEPTION
             'Counter measurement history exists; retain it and forward-fix'; END IF; END $$;
         DROP FUNCTION counter_meter_evidence(uuid,uuid,uuid);
-        DROP TABLE counter_measurement""")
+        DROP TABLE counter_measurement,counter_invocation""")

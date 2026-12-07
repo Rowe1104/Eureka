@@ -1,3 +1,4 @@
+import json
 from uuid import UUID, uuid4
 
 import pytest
@@ -22,7 +23,7 @@ def study() -> tuple[UUID, UUID, CounterPanel, dict[str, int]]:
     output = run_panel(
         [(a.unit, a.length, tuple(a.order)) for a in panel.assignments if a.cohort == "primary"]
     )
-    return uuid4(), uuid4(), panel, output
+    return uuid4(), uuid4(), panel, json.loads(output)
 
 
 def test_zero_effect_and_recovery(study: tuple[UUID, UUID, CounterPanel, dict[str, int]]) -> None:

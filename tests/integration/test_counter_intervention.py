@@ -16,6 +16,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from eureka import private_foundation_assets as assets
 from eureka import private_study_setup
+from eureka.counter_experiment import CounterProgram
 from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_events import worker_role
@@ -30,7 +31,9 @@ from eureka.research_reads import ResearchReads
 from .test_research_reads import credential
 
 
-@pytest.mark.parametrize("scenario", ["complete", "short_budget", "lost_delivery"])
+@pytest.mark.parametrize(
+    "scenario", ["complete", "short_budget", "lost_delivery", "executor_failure"]
+)
 def test_counter_intervention(
     scenario: str,
     postgres: str,
@@ -119,6 +122,26 @@ def test_counter_intervention(
                     assert db.execute("SELECT count(*) FROM counter_measurement").fetchone() == (0,)
                     assert db.execute("SELECT count(*) FROM research_append").fetchone() == (0,)
                     assert db.execute("SELECT count(*) FROM research_permit").fetchone() == (0,)
+                return
+            if scenario == "executor_failure":
+
+                def fail(*args: object, **kwargs: object) -> bytes:
+                    raise Rejected("counter_executor_unavailable")
+
+                with monkeypatch.context() as failed:
+                    failed.setattr(CounterProgram, "execute", fail)
+                    stopped = host.run()
+                assert stopped["verdict"] == "inconclusive" and host.run() == stopped
+                with psycopg.connect(dsn) as db:
+                    assert db.execute("SELECT count(*) FROM counter_invocation").fetchone() == (1,)
+                    assert db.execute("SELECT count(*) FROM counter_measurement").fetchone() == (0,)
+                    assert db.execute("SELECT count(*) FROM research_append").fetchone() == (2,)
+                    assert (
+                        db.execute(
+                            "SELECT sum(unknown_held) FROM reservation WHERE closed"
+                        ).fetchall()[0][0]
+                        > 0
+                    )
                 return
             if scenario == "lost_delivery":
 

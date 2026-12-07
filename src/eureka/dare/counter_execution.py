@@ -1,10 +1,11 @@
 """Execute the installed finite counter under the claimed task's lease and reserved resources."""
 
+import json
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from eureka.counter_experiment import METHOD, TASKS, delivery_bytes, method_digest, run_panel
+from eureka.counter_experiment import METHOD, TASKS, CounterProgram, delivery_bytes, method_digest
 from eureka.dare.counter_contracts import Cohort
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
@@ -92,19 +93,22 @@ class CounterExecution(PostgresExecution):
                 available < amounts[unit] for _, unit, available in accounts
             ):
                 raise Rejected("counter_budget_required")
-            output = run_panel(assignments)
-            db.execute(
-                "INSERT INTO counter_measurement VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    ctx.project,
-                    attempt.run,
-                    manifest,
-                    cohort,
-                    amounts["action"],
-                    amounts["world_tick"],
-                    Jsonb(output),
-                ),
-            )
+            admitted = db.execute(
+                """INSERT INTO counter_invocation VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING run_id""",
+                (ctx.project, attempt.run, manifest, cohort),
+            ).fetchone()
+            if admitted is None:
+                (launched,) = _one(
+                    db.execute(
+                        "SELECT run_id FROM counter_invocation WHERE (project_id,manifest_ref,cohort)=(%s,%s,%s)",
+                        (ctx.project, manifest, cohort),
+                    )
+                )
+                raise Rejected(
+                    "counter_invocation_pending"
+                    if launched == attempt.run
+                    else "counter_unresolved_prior_run"
+                )
             for account, unit, _ in accounts:
                 n = amounts[unit]
                 db.execute(
@@ -120,6 +124,46 @@ class CounterExecution(PostgresExecution):
                     account,
                     Entry("unknown", attempt.run, n, unknown=n),
                 )
+        raw = CounterProgram(assignments).execute(issued)
+        try:
+            output = json.loads(raw)
+        except ValueError as error:
+            raise Rejected("counter_invalid_output") from error
+        expected_keys = {
+            f"{unit}_{arm}{suffix}"
+            for unit, _, arms in assignments
+            for arm in arms
+            for suffix in ("", "_ticks")
+        }
+        if (
+            not isinstance(output, dict)
+            or output.keys() != expected_keys
+            or any(type(value) is not int for value in output.values())
+        ):
+            raise Rejected("counter_invalid_output")
+        visits = sum(output[f"{unit}_{arm}_ticks"] for unit, _, arms in assignments for arm in arms)
+        if not 0 < visits <= amounts["world_tick"] or any(
+            output[f"{unit}_{arm}_ticks"] < 0 for unit, _, arms in assignments for arm in arms
+        ):
+            raise Rejected("counter_invalid_meter")
+        with self._live(ctx, workflow, task, attempt) as (db, live):
+            withdrawn, sources = version_ancestry(db, ctx, manifest)
+            checked_sources(db, ctx, sources)
+            if withdrawn:
+                raise Rejected("withdrawn_reference")
+            db.execute(
+                "INSERT INTO counter_measurement VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (
+                    ctx.project,
+                    attempt.run,
+                    manifest,
+                    cohort,
+                    amounts["action"],
+                    visits,
+                    Jsonb(output),
+                ),
+            )
+            for account, _, _ in accounts:
                 evidence = uuid4()
                 db.execute(
                     "SELECT counter_meter_evidence(%s,%s,%s)", (attempt.run, account, evidence)
