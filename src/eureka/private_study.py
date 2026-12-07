@@ -1167,7 +1167,32 @@ def main() -> None:
     parser.add_argument("--version", type=int, default=1)
     args = parser.parse_args()
     command = args.command
-    app = Study(Deployment.load(), SyntheticProposer())
+    deployment = Deployment.load()
+    from eureka.private_bounded import advance, installed
+
+    if command in ("run", "check", "status") and installed(deployment):
+        deployment.check()
+        if command == "check":
+            return
+        if command == "status":
+            from eureka.bounded_host import BoundedHost
+
+            host = BoundedHost(deployment.connections.pg, deployment.store)
+            ctx = deployment.config.context("manager")
+            with host.authorized(ctx) as db:
+                history = host.history(db, ctx, deployment.config.ref("goal"))
+            print(json.dumps(history[-1][1].model_dump(mode="json") if history else {}))
+            return
+        while not stop.is_set():
+            try:
+                advance(deployment, deployment.config.ref("project"))
+            except (Rejected, psycopg.DatabaseError, ClientError, BotoCoreError) as exc:
+                logger.warning("bounded_study_paused reason=%s", failure_reason(exc))
+                stop.wait(5)
+            else:
+                stop.wait()
+        return
+    app = Study(deployment, SyntheticProposer())
     if command == "reuse":
         if not args.knowledge:
             parser.error("reuse requires --knowledge")

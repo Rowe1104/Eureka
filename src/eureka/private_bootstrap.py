@@ -255,6 +255,7 @@ def install_project(
     failure_visibility: bool,
     method_trial: bool,
     mechanism: bool = False,
+    bounded_goal: str | None = None,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -337,6 +338,10 @@ def install_project(
             method_trial=method_trial,
             mechanism=mechanism,
         )
+    if bounded_goal is not None:
+        from eureka.private_bounded_setup import install
+
+        goal = install(db, config, policy, bounded_goal)
     created = commands.create_goal(config.context("manager", "create goal"), goal)
     if method_trial:
         db.execute(
@@ -348,7 +353,7 @@ def install_project(
                 config.ref("study/source"),
             ),
         )
-    if not mechanism:
+    if not mechanism and bounded_goal is None:
         commands.mark_window_due(
             config.context("manager", "initial window", 1), goal.id, SUBJECT, WINDOW, created
         )
@@ -445,7 +450,17 @@ def bootstrap(
     resource_admin: bool = False,
     wp01_preview: bool = False,
     wp03_preview: bool = False,
+    bounded_goal: str | None = None,
 ) -> UUID:
+    if bounded_goal is not None and (
+        not 1 <= len(bounded_goal.strip()) <= 512
+        or study
+        or failure_visibility
+        or method_trial
+        or wp01_preview
+        or wp03_preview
+    ):
+        raise Rejected("invalid_bounded_goal")
     if wp01_preview or wp03_preview:
         from eureka.private_runtime import PreviewBuild
 
@@ -496,6 +511,13 @@ def bootstrap(
             }
             write_private(manifest, json.dumps(values).encode())
         if existing:
+            if bounded_goal is not None and db.execute(
+                """SELECT g.question FROM research_goal g JOIN research_pack p
+                ON (p.project_id,p.id)=(g.project_id,g.pack_id)
+                WHERE (g.project_id,g.id,p.protocol)=(%s,%s,'bounded-study@1')""",
+                (project, config.ref("goal")),
+            ).fetchone() != (bounded_goal,):
+                raise Rejected("bounded_bootstrap_conflict")
             if (study is not None or failure_visibility) and db.execute(
                 "SELECT manifest_sha256 FROM policy_version WHERE project_id=%s AND version=1",
                 (project,),
@@ -548,6 +570,7 @@ def bootstrap(
             failure_visibility,
             method_trial,
             mechanism=wp03_preview,
+            bounded_goal=bounded_goal,
         )
         if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
@@ -560,6 +583,9 @@ def main() -> None:
     try:
         parser = argparse.ArgumentParser(description=__doc__)
         mode = parser.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--bounded-goal", help="Authorize a local finite sorting study for this goal"
+        )
         mode.add_argument(
             "--failure-visibility",
             action="store_true",
@@ -594,6 +620,7 @@ def main() -> None:
             resource_admin=args.resource_admin,
             wp01_preview=args.wp01_preview,
             wp03_preview=args.wp03_preview,
+            bounded_goal=args.bounded_goal,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:

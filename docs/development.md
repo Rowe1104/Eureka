@@ -210,3 +210,34 @@ Draft 和手动验证的执行结果使用 `Preflight` 名称。合并按 Ready 
 普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
 
 Web 入口测试文件单独修改时运行 Web 组件检查。已列入影响表的 Studio 展示文件运行 Web 检查、真实数据库的 Web workspace L1，以及只启动 Web 容器的 `bash tools/check_compose.sh web-smoke`。该冒烟访问 `/studio` 并读取实际返回的样式表。混合变更叠加相应检查。未知路径、共享运行时、迁移、权限或 CI 编排改动保留完整三阶段和适用科研场景。发布候选标签、常规手动运行与本地 `bash tools/check_compose.sh` 保留完整入口。
+
+## WP-04 有限本地研究对象
+
+在新的独立私有部署完成迁移、对象桶准备后，使用上方私有 Compose 命令数组初始化获准目标。设置 `GOAL` 为操作者获准的上层目标文本，`PROJECT` 取引导回执。保留原部署以及数据库和源对象卷。
+
+```bash
+"${private[@]}" run --rm --no-deps private-bootstrap python -m eureka.private_bootstrap --bounded-goal "$GOAL"
+"${private[@]}" --profile study up -d worker private-study
+"${private[@]}" exec -T private-study python -m eureka.private_study status
+"${private[@]}" exec -T private-workspace python -m eureka.private_bounded "$PROJECT"
+```
+
+Research Worker 投递 Goal.Created 后，宿主在已批准的开发输入上实际执行固定插入排序，记录比较次数。最后一条命令通过同一宿主重读或续办。每条记录在 `research_foundation(goal).records[].payload.bounded_study` 有精确版本、上一版本、轮次及处置。完整计量视图要求有不受预算范围限制的 operations_read，并具有来源读取权限。正常产品入口当前落在 `product_coverage_unavailable`，未发送回执记录本请求 0 次使用，产品全局累计用量未知。
+
+工程验证通过进程内替身提交结构化问题、区分预测和有限试验输入。排序程序实际执行；宿主按观测计算独立判别，把负结果或未区分结果带入后续输入。工程用量在同一数据库跨项目和进程累计，首笔预留后 30 分钟到期，上限 8 次。未知发送占用原槽位，新进程只按原请求查回执。运行 `python -m pytest -q tests/integration/test_bounded_host.py tests/unit/test_bounded_study.py` 需独立 PostgreSQL 和版本化 S3。停止使用 `"${private[@]}" stop private-study`，同一部署重新启动可接续。已有研究记录或用量流水时，m022 拒绝降级，应保留数据并向前修复。
+
+在 Windows 执行 `python tools/probe_codex_request_bound.py` 可用本机 Codex 和空身份在回环替身上复测。0.174.0 在关闭传输重试、Shell、插件和多 Agent 等能力后，正常完成、流断开、未知工具调用三种响应分别观测到 1、1、2 个推理 POST。C1-129 的等待记录保留原始含义。[Codex 配置](https://developers.openai.com/codex/config-reference/) [订阅内用量与 credits](https://help.openai.com/en/articles/12642688)
+
+### e1529 一次性开发试验
+
+e1529 授权只提交一轮，从首次打开单轮流程起 30 分钟，沿用现有 ChatGPT 订阅和 Orca。实际推理请求数可记未知。该授权使用专属机上日志和 `bounded-study@2` 版本。部署容器须显式设置 `EUREKA_C1_DOMAIN=development`，Preview 不参与。m023 在一套数据库内只允许 e1529 一条预留记录。有历史记录时保留卷并向前修复。
+
+操作者在本机确认原生计费页和活动 Orca 账号一致、余额为零、自动充值已关闭，将观察时间、账号、`authority`、`source=account_matched_native_billing_ui`、`auto_reload=false`、`credit_balance=0` 保存为 `%LOCALAPPDATA%\Eureka\research\C1-130-e1529\coverage.json`。记录文件的 SHA-256。原生桥在新会话发送前重新通过产品协议核对普通订阅、可用额度以及 credits。运行以下命令需本机 Orca、正常登录的 Codex CLI、Windows 64 位 Python 和批准的 Ubuntu-24.04 Docker 部署。
+
+```powershell
+python tools/run_orca_c1.py --container $containerId --project $projectId --account $accountRef --coverage-sha256 $coverageSha
+```
+
+宿主只导出已批准的目标、实际数字观测及固定响应结构。在空 Orca 文件夹中新建科研终端，Codex 创建新线程，标准输入只写一次。工具、记忆、技能发现、API key 环境、用户配置与仓库指令均隔离。Windows Job 绑定子进程寿命，宿主持续核查当前授权及截止时间。机上 SQLite 预留与发送意图跨进程和部署保留，恢复沿原编号登记回执。保持该目录及科研卷以备审计，不得删除账本以重新发送。整轮用量及回复来自新科研线程，后台请求数缺失时显示未知。结构无效、计费未知或到期会留下等待记录。
+
+若已有成功退出的执行回执但线程投影滞后，可运行 `python tools/run_orca_c1.py --reconcile`。该入口只查询原线程和订阅用量，以原研究目录、线程 ID、单轮 ID、模型及回复摘要为界登记新版本。产品分页尚未返回数据时，只检查该线程元数据指出的精确科研记录。核账时间晚于截止仍可登记原轮用量，已过期的研究不会据此启动新干预。
