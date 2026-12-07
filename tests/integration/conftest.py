@@ -1,10 +1,11 @@
 import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from os import environ
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
@@ -28,6 +29,21 @@ from .authority_support import create
 from .execution_support import offer, plan, profile, stage_ready
 
 _CREATE_DATABASE_LOCK = 7_024_391_001
+
+
+@contextmanager
+def _time_stage(node: pytest.Item, stage: str) -> Iterator[None]:
+    started = monotonic()
+    try:
+        yield
+    finally:
+        node.user_properties.append((stage, f"{monotonic() - started:.6f}"))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Iterator[None]:
+    with _time_stage(item, "test_call_s"):
+        return (yield)
 
 
 def _provision_locked(admin: S3Client) -> None:
@@ -68,7 +84,9 @@ def postgres() -> str:
 
 
 @pytest.fixture
-def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[str]:
+def empty_database(
+    monkeypatch: pytest.MonkeyPatch, postgres: str, request: pytest.FixtureRequest
+) -> Iterator[str]:
     # Never exercise downgrade or fault injection on the caller's database.
     run_id = environ.get("EUREKA_TEST_RUN_ID", "").strip().lower()
     if run_id and (not run_id.isalnum() or len(run_id) > 12):
@@ -81,9 +99,11 @@ def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[s
         prefix += lane + "_"
     name = prefix + uuid4().hex
     with psycopg.connect(postgres, autocommit=True) as admin:
-        admin.execute("SELECT pg_advisory_lock(%s)", (_CREATE_DATABASE_LOCK,))
+        with _time_stage(request.node, "create_db_lock_s"):
+            admin.execute("SELECT pg_advisory_lock(%s)", (_CREATE_DATABASE_LOCK,))
         try:
-            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+            with _time_stage(request.node, "create_db_s"):
+                admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         finally:
             admin.execute("SELECT pg_advisory_unlock(%s)", (_CREATE_DATABASE_LOCK,))
         (role,) = admin.execute(
@@ -107,20 +127,24 @@ def empty_database(monkeypatch: pytest.MonkeyPatch, postgres: str) -> Iterator[s
             monkeypatch.setenv("POSTGRES_DB", name)
             yield make_conninfo(postgres, dbname=name)
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
-            if existing_recovery_role is None:
-                admin.execute(
-                    sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(recovery_role))
-                )
-            if preexisting_role is None:
-                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
-            if existing_event_role is None:
-                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(event_role)))
+            with _time_stage(request.node, "drop_db_roles_s"):
+                admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+                if existing_recovery_role is None:
+                    admin.execute(
+                        sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(recovery_role))
+                    )
+                if preexisting_role is None:
+                    admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+                if existing_event_role is None:
+                    admin.execute(
+                        sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(event_role))
+                    )
 
 
 @pytest.fixture
 def database(empty_database: str, request: pytest.FixtureRequest) -> str:
-    command.upgrade(Config("alembic.ini"), getattr(request, "param", "head"))
+    with _time_stage(request.node, "upgrade_fixture_s"):
+        command.upgrade(Config("alembic.ini"), getattr(request, "param", "head"))
     return empty_database
 
 

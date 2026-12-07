@@ -10,6 +10,15 @@ case "$lane" in
   *) echo "Unknown Compose lane: $lane" >&2; exit 2 ;;
 esac
 case "$lane" in stack|write-*|science-*) suffix="$suffix-$lane" ;; esac
+write2_mode=baseline
+if [[ $lane == write-2 ]]; then
+  write2_mode=${EUREKA_WRITE2_MODE:-slim}
+  case "$write2_mode" in
+    baseline|slim) ;;
+    *) echo "Unknown write-2 mode: $write2_mode" >&2; exit 2 ;;
+  esac
+  echo "Compose write-2 mode: $write2_mode"
+fi
 source tools/ci_compose_resources.sh
 script_started=$SECONDS
 test_project="eureka-s0-test-$suffix"
@@ -58,6 +67,7 @@ run_suite() {
 
 cleanup() {
   local status=$? private_status=0 dev_status=0 test_status=0
+  local cleanup_started=$SECONDS
   trap - EXIT
   set +e
   if [[ -n "$private_pid" ]]; then
@@ -80,6 +90,7 @@ cleanup() {
   if [[ -n $diagnostics ]]; then
     printf '{"test_exit":%s,"private_exit":%s,"dev_cleanup":%s,"test_cleanup":%s,"evidence_exit":%s}\n' "$status" "$private_status" "$dev_status" "$test_status" "$evidence_status" > "$diagnostics/cleanup.json"
   fi
+  echo "Compose cleanup completed in $((SECONDS - cleanup_started))s (total $((SECONDS - script_started))s)"
   for result in "$evidence_status" "$status" "$private_status" "$dev_status" "$test_status"; do
     if (( result != 0 )); then
       exit "$result"
@@ -137,7 +148,7 @@ build_started=$SECONDS
 # Each science harness tags the runtime it consumes. Only study and method use Web.
 targets=(migrate)
 images=(python:dev)
-if [[ $lane != science || ${science_groups[*]} != visibility ]]; then
+if [[ $write2_mode != slim && ( $lane != science || ${science_groups[*]} != visibility ) ]]; then
   targets+=(web)
   images+=(web:dev)
 fi
@@ -200,10 +211,30 @@ if [[ $lane == stack ]]; then start_private; fi
 
 echo "Start the isolated test stack and verify its services"
 write_started=$SECONDS
-"${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
+if [[ $write2_mode == slim ]]; then
+  # The isolated write-2 tests use the real DB and S3 but launch their own app clients.
+  # Preserve the root schema and roles and provision buckets before verify starts.
+  "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120 postgres objects
+  "${test_stack[@]}" up --no-build --detach --no-deps migrate material-buckets
+  # Compose wait can miss one-shots that exit before it looks for running containers.
+  migration=$("${test_stack[@]}" ps --all --quiet migrate)
+  buckets=$("${test_stack[@]}" ps --all --quiet material-buckets)
+  bootstrap_status=$(timeout 120 docker wait "$migration" "$buckets")
+  if [[ $bootstrap_status != $'0\n0' ]]; then
+    printf 'Write bootstrap failed (migration, material buckets): %s\n' "$bootstrap_status" >&2
+    exit 1
+  fi
+else
+  "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
+fi
 if [[ $lane == write-* ]]; then
-  "${test_stack[@]}" stop recovery
+  if [[ $write2_mode != slim ]]; then
+    "${test_stack[@]}" stop recovery
+  fi
+  echo "Write services ready in $((SECONDS - write_started))s"
+  suite_started=$SECONDS
   run_suite write "${test_stack[@]}"
+  echo "Write suite completed in $((SECONDS - suite_started))s"
   exit 0
 fi
 check_studio_assets

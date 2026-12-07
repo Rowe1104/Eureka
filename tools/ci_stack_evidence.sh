@@ -28,6 +28,7 @@ stack=(docker compose --env-file "$env_file" -p "$project" -f compose.yaml)
   mapfile -t ids < <("${stack[@]}" ps --all --quiet)
   if (( ${#ids[@]} )); then
     docker inspect --format '{{.Name}} {{.Image}} {{.HostConfig.Memory}} {{.State.ExitCode}}' "${ids[@]}"
+    docker inspect --format '{{.Name}} port_bindings={{len .HostConfig.PortBindings}} networks={{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "${ids[@]}"
     docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' "${ids[@]}"
   fi
 } > "$out/stack.txt"
