@@ -79,6 +79,17 @@ test('normal PR events and Ready promotion on the same source and merge SHA', ()
   assert.equal(ready.cancel, 'true');
 });
 
+test('formal CI runs on Ready events without requesting a review or writing to the PR', () => {
+  const mainContracts = parse(readFileSync(new URL('../workflows/contracts.yml', import.meta.url), 'utf8'));
+  for (const ci of [workflow, mainContracts]) {
+    assert.deepEqual(ci.permissions, { contents: 'read' });
+    for (const job of Object.values(ci.jobs)) assert.equal(job.permissions, undefined);
+  }
+  assert.deepEqual(mainContracts.on.push.branches, ['main']);
+  assert.ok('workflow_dispatch' in mainContracts.on);
+  assert.equal(mainContracts.on.pull_request, undefined);
+});
+
 test('ordinary label churn cannot replace a pending run or publish required contexts', () => {
   for (const draft of [true, false]) {
     const active = exercise({ action: 'synchronize', draft, labels: ['release-candidate'] });

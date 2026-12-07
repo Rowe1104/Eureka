@@ -23,7 +23,7 @@
 
 ## 候选验证映射
 
-当前 Draft/Ready 事件、提前验证标签和手动入口见[开发指南](development.md#pr-的验证范围)。下列运行是历史候选证据。当前 PR 的最终验收另核对 Ready 事件的源、基线、实测候选、run/attempt、三阶段实跑要求及该版本的云审回执。
+当前 Draft/Ready 事件、提前验证标签和手动入口见[开发指南](development.md#pr-的验证范围)。下列运行是历史候选证据。当前 PR 核对 Draft 显式云审请求和最终业务 head 的完成回执、线程全解，再核对随后同一候选的 Ready 事件、源、基线、实测合并候选、run/attempt 和三阶段实跑要求。
 
 在候选 `590fa64d77e221609d05da53a6b0ec8a948476c1` 的实际 JUnit 中，五组 L1 分别通过 102、20、59、55、7 个用例，合计 243 个 nodeid 均出现在 write 的 248 个用例中。另五个是系统栈专属用例。判断等价还要核对环境、阶段和依赖：[实际运行](https://github.com/Rowe1104/Eureka/actions/runs/47752552089)。
 

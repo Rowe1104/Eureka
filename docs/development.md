@@ -200,7 +200,7 @@ python3 tools/private_preview.py discover --pr "$PR"
 | --- | --- |
 | Draft 新开、推送、重开 | 校验合并候选、分类，执行契约及适用的 Python/Web 快检。计划保留所有适用项，延期的实库和 Compose 留待 Ready 验收。 |
 | Draft 提前验证 | 为本 PR 加 `ci-risk` 标签，执行当前变更适用的实库、Compose 及其余门禁；保留标签时后续推送继续验证，移除后恢复默认。需要完整发布候选范围时使用 `release-candidate`。 |
-| 转 Ready、直接开 Ready、Ready 推送或重开 | 每次按该事件的 head、base、实测 merge SHA 重建计划与回执。相同 head 的 Draft 转 Ready 也实际重跑全部适用项，并行请求云审。 |
+| 转 Ready、直接开 Ready、Ready 推送或重开 | 正常流程在 Draft 显式请求云审、处理全部问题并核实最终业务 head 审查完成及线程全解，再把同一候选转 Ready。每次 Ready 事件按 head、base、实测 merge SHA 重建计划并执行全部适用项。直接开 Ready、意外推送和重开时也执行此 CI 兜底。 |
 | 增删 `release-candidate` | 按事件后的标签集合重算。保留时强制完整范围，移除后恢复当前阶段和其余标签对应的计划。 |
 | 普通标签增删 | 独立并发组内跳过执行，保留当前候选的运行及必选检查。Ready 的 `ci-risk` 也按普通标签处理。 |
 | 手动运行 | Actions → Engineering quality → Run workflow，选择分支与已有选项；核对该提交和第一父提交。主干 Contract validation 继续独立运行。 |
