@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from eureka.dare.counter_contracts import CounterPanel, CounterResult
+
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
@@ -174,6 +176,7 @@ class ExperimentPlan(Contract):
     stopping: Text
     resources: Texts
     method_version: Text
+    counter_panel: CounterPanel | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CodeSnapshot(Contract):
@@ -333,3 +336,6 @@ class ManifestReceipt(Contract):
     result: Text
     fault: Text | None
     source_refs: tuple[UUID, ...] = Field(min_length=1, max_length=100)
+    counter_result: CounterResult | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
