@@ -20,6 +20,18 @@
 
 `gh run download 47752552089 --name verdict-590fa64d77e221609d05da53a6b0ec8a948476c1-1` 取得通过回执。源、基线、候选与上述 SHA 一致，`passed=true`、`head_only=false`。L0 三项、L1 五组、L2 完整 Compose（16 分 47 秒）、L3 确定性回归均通过，手动 main 专用的 L4 在本次 PR 记录为不适用。源提交的 GitHub Codex 复审完成，三个修复线程已解决。[候选运行](https://github.com/Rowe1104/Eureka/actions/runs/47752552089)
 
+### 变更触发与失败传播
+
+在 #64 已合主干 `65a9df370e6b33f28433b1bfe450ab412808aeea` 的实现上执行 `python -m pytest -q -p no:cacheprovider tests/unit/test_change_impact.py tests/unit/test_quality_gate.py tests/unit/test_ci_cleanup.py tests/unit/test_ci_stage.py`，34 项通过。下表对应分类器输入和真实 Gate 聚合函数的故障注入。[分类器用例](../tests/unit/test_change_impact.py) · [门禁用例](../tests/unit/test_quality_gate.py)
+
+|输入或故障|实测预期|
+|---|---|
+|普通 Markdown、契约目录中的 README、Schema、冻结协议|普通文档显式跳过重型组，契约或冻结输入触发适用验证。|
+|DARE、迁移、科研提案、Web 入口|分别选中内核权限、存储恢复、科研证据、Web 主组，保留对应 L2 与适用 L3。|
+|未注册路径、diff 错误或空、身份缺失|范围不明时退回全套，缺少候选身份时拒绝生成可通过的计划。|
+|必需 job 未产生、跳过、取消、超时、失败|Gate 失败；Jobs API 的真实终态可推翻成功回执。|
+|回执错 SHA、head-only、源伪装合并候选、组缺失/重复/未知|Gate 拒绝候选。|
+
 ### 普通文档
 
 普通文档变更的源为 `f57fd185f19ce51aca744dd0d3baf47046e3bba2`，基线为 `fe76be0cae99f3abac3386aff15bf67e95d44dba`，候选为 `24129f0177282170c8fe8e6fefa3ffa5e3d7ba80`。Gate 通过，回执将五组 L1、L2、L3 逐项标为 `docs_only_change`，L4 标为 `manual_or_scheduled_only`。[文档候选回执与运行](https://github.com/Rowe1104/Eureka/actions/runs/47755374540)
@@ -27,6 +39,18 @@
 ## 手动有界合成验证
 
 main 首次执行 `gh workflow run quality.yml --ref main -f bounded_synthetic=true` 时，L4 对不存在的 JSON 路径取摘要而退出，五个场景均未启动。实际登记的输入为两份 `.md.frozen` 文件。修复及缺失输入回归见 [PR #65](https://github.com/Rowe1104/Eureka/pull/65)，首次失败的运行保留。[首次失败](https://github.com/Rowe1104/Eureka/actions/runs/47754934505/job/146416072653)
+
+同一命令在 main `82c0ef5a52c72727e49325e3b5a00341ae80bd46` 执行成功。L4 于 2026-12-07 05:39:48 至 05:46:19 UTC 运行，模型预算为 0，退出码为 0；最终 Gate 通过。以下数据来自上传的 `scenarios.txt` 和 `study.json`。[主干有界运行](https://github.com/Rowe1104/Eureka/actions/runs/47757904342/job/146425458798)
+
+|合成场景|自动后继|可追溯完成任务|重启|
+|---|---:|---:|---:|
+|normal|2/2|3/3|1|
+|null|0/0|1/1|0|
+|missing|0/0|1/1|0|
+|budget|1/1|2/2|0|
+|stop|0/0|0/0|0|
+
+五项的误升级均为 0/1，人工指定下一任务均为 0。失败记录可见性协议 1.0.0 的 SHA-256 为 `837c7525a717d521e4b183f17ea1ce33b05caa02170f230d1315fc5001a0d948`，合成提案质量协议 1.0.0 的 SHA-256 为 `6fb092fca2cda86f0efa7562ccf89371449bb20c39970a2706f7b0e0e0cce129`。
 
 
 ## Compose 并行对照
@@ -40,6 +64,19 @@ main 首次执行 `gh workflow run quality.yml --ref main -f bounded_synthetic=t
 
 两次均为 2026-12-07。墙钟缩短 5 分钟（29.0%），累计 runner 增加 33 秒（1.85%）。以 `gh run view RUN --json createdAt,jobs` 读取各 job 的 startedAt 和 completedAt 并逐个相减求和；若每个 job 分别向上取整，两次为 37、38 分钟。并行时科研 runner 用时 10分59秒，三阶段 runner 用时 6分49秒。两次均完成 M2 五类、方法试点、读者撤销、可见性三类、四路 PG 压测、M1/M4 以及 write 248/248、empty 与 persisted 各 11/11，最终清理通过。#64 初次串行测试暴露 M4 动态卷残留，已按项目标签及完整卷名回收并验证外部对照卷仍存在。[原失败](https://github.com/Rowe1104/Eureka/actions/runs/47754237493)
 
+## 同候选组件覆盖与科研场景对照
+
+两次运行均使用专用分支 `Rowe1104/wp00-benchmark-impact-18f8159c` 上的 `acba33596602fa25cb4f706a9bf0f270ab5f86a0`，相对 `18f8159cd45cb77da947377b3f77068062248633` 仅增加一行 CSS 注释。命令为 `gh workflow run quality.yml --ref Rowe1104/wp00-benchmark-impact-18f8159c -f compose_mode=parallel -f bounded_synthetic=false`，精简路径另加 `-f comparison_change=acba33596602fa25cb4f706a9bf0f270ab5f86a0`。对照分支固定在首个实现，后续审查增加了共享依赖和覆盖对账的拒绝条件。两次运行均为 ubuntu-24.04、4 vCPU，Compose runner 内存约 15.3～15.6 GiB，实际同时存在的两个 runner 分别计时。
+
+|路径|触发至 Gate（UTC）|墙钟|累计 runner|write 实际通过 + 同候选 L1 已通过|empty / persisted|
+|---|---|---:|---:|---:|---:|
+|[全量](https://github.com/Rowe1104/Eureka/actions/runs/47758966924)|05:48:04 至 06:01:51|13分47秒|30分55秒|248 + 0|11 / 11|
+|[纯展示](https://github.com/Rowe1104/Eureka/actions/runs/47757908059)|05:39:28 至 05:47:56|8分28秒|10分05秒|241 + 7|11 / 11|
+
+2026-12-07 的这组对照中，墙钟缩短 5分19秒（38.6%），累计 runner 减少 20分50秒（67.4%）；每项 job 向上取整后分别为 38、15 分钟。两次均保留四路锁压测、真实服务、重启、隔离、迁移、M1/M4 及三阶段收尾。全量保留 study、method、visibility 和全部 L1、L3，选择原因为 `release_or_manual_validation`。纯展示与三个科研场景均无依赖，三个跳过理由均为 `no_dependency_in_diff`；实际只抵扣 Web 主组成功 JUnit 中的 7 个精确 nodeid，其中 2 个为不同参数。每个 nodeid 的组、完整参数名及 L2 结果见阶段工件的 `write/summary.json`，两次覆盖均对账到 248。
+
+定向测试覆盖可见性检查、科研与 CSS 混合、跨脚本传递依赖、共享运行时、未知路径和发布全量。用精简运行实际 Web 工件的副本注入错误候选 SHA，最新实现拒绝抵扣并写出 `passed=false, reason=component_coverage_unverified, error_type=ValueError`。此故障在本地回放；上表两次 GitHub Actions 均实际通过。
+
 ## 私有 Studio
 
 首次可用预览使用 [#63 的成功 Gate](https://github.com/Rowe1104/Eureka/actions/runs/47753446322)。源为 `f0cc701899922038c1a9f96509c75931cd5925ba`，基线为 `c7b046783e03b3d211090f63b0a5e303d8dabfbd`，实测候选为 `8ba0f9ab49417f7619a7997b48e27d507787d832`。首次启动时非 root 容器用户看不到归档内的迁移目录，部署失败并清理了失败实例；修复操作者工具的目录权限和构建上下文传输方式后，用同一 Gate、同一个候选归档重新构建。修复后的操作者在启动前以运行镜像的默认用户核验 Alembic heads。
@@ -47,5 +84,7 @@ main 首次执行 `gh workflow run quality.yml --ref main -f bounded_synthetic=t
 WSL Ubuntu-24.04 在本机执行 `python3 tools/private_preview.py sync --pr 63 --run 47753446322 --port 3000`。Windows Chrome 158.0.8127.108 通过私有访问码进入 `http://127.0.0.1:3000/studio`，打开 Operations overview。浏览器将页面显示与后端实际响应对账，合成项目 `7ff24d9e-9b5d-5135-9ff3-f299169bedbd`、投影 `task-events:2/2`、就绪数 1、迁移头 `m018_executor_controls`、ARP 1.0.0 均匹配。退出及刷新后再次要求登录，错误访问码被拒绝。PR 更新后旧实例的授权读模型将状态标为 stale，项目和原候选保持可读。
 
 ![首个已验证合成候选的真实 Studio 运行看板](evidence/wp00/preview-8ba0f9ab.png)
+
+同机的隔离 Development 合成实例也通过 Chrome 登录和 Operations 验收。其项目为 `c4648c8a-927c-5a4c-a355-2c448340c191`，投影 `task-events:2/2`、就绪数 1，后端 `preview=null`；退出、刷新及无效访问码拒绝均通过。
 
 截图 SHA-256 为 `22b16587439f69ed4924a50bcc7bc90bede7e03d411f0661f8d84f195d877f8c`。验收使用本机 Chromium 自动化、真实浏览器和私有正常后端。真实 Research、生产与真实模型调用均未运行。
