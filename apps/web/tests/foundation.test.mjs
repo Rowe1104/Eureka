@@ -37,6 +37,8 @@ const {
   referencesTo,
   sameRecord,
 } = await import("../app/foundation-reads.ts");
+const { boundedStudyFor, hasBoundedStudy } =
+  await import("../app/bounded-study.ts");
 hooks.deregister();
 
 const version = (kind, ref, revision, extra = {}) => ({
@@ -394,4 +396,280 @@ test("fails closed on malformed discovery details", async () => {
       /INVALID_RESPONSE/,
     );
   }
+});
+
+const bounded = (ref, detail, previous_version_ref = null, permission = {}) => {
+  const record = context(ref);
+  return {
+    ...record,
+    payload: {
+      ...record.payload,
+      bounded_study: {
+        schema_version: "bounded-study@1",
+        subject: "integer-insertion-sort@1",
+        run_ref: "run",
+        previous_version_ref,
+        round_number: 0,
+        permission,
+        detail,
+      },
+    },
+  };
+};
+
+test("keeps exact event history, actual observations and competing predictions on authorized pages", async () => {
+  const trial = { length: 4, order: "descending" };
+  const actual = { trial, comparisons: 6 };
+  const proposal = {
+    question: "How many comparisons does a descending order require?",
+    explanation: "Each pair is compared",
+    rival: "Only adjacent pairs are compared",
+    predicted: 6,
+    rival_predicted: 3,
+    trial,
+    falsifier: "A different measured comparison count",
+  };
+  const observed = bounded("observation", {
+    event: "observed",
+    observations: [actual],
+  });
+  const judged = bounded(
+    "judgment",
+    {
+      event: "judged",
+      judgment: { proposal, actual, verdict: "primary_only" },
+    },
+    observed.version_ref,
+  );
+  const data = await readFoundation(
+    async (_view, input) =>
+      input.cursor ? page([observed]) : page([judged], "older"),
+    "project",
+    "goal",
+    1,
+    "observation",
+    signal(),
+  );
+  const result = boundedStudyFor(data.records.get("judgment"));
+  assert.equal(result.previous_version_ref, "observation");
+  assert.equal(result.proposal.question, proposal.question);
+  assert.equal(result.proposal.predicted, 6);
+  assert.equal(result.proposal.rival_predicted, 3);
+  assert.equal(result.verdict, "primary_only");
+  assert.deepEqual(result.actual, { ...trial, comparisons: 6 });
+  assert.deepEqual(
+    boundedStudyFor(data.records.get("observation")).observations,
+    [result.actual],
+  );
+});
+
+test("distinguishes source, missing usage, unknown cost and explicit zero usage", () => {
+  const permission = {
+    authority: "C1-129",
+    status: "engineering_only",
+    calls_used: 0,
+    call_limit: 8,
+    time_limit_seconds: 1800,
+    deadline: "2026-12-07T00:30:00Z",
+  };
+  const wait = (receipt) =>
+    boundedStudyFor(
+      bounded(
+        "wait",
+        {
+          event: "waiting",
+          reason: "Usage needs reconciliation",
+          restart_condition: "Reconcile the request",
+          receipt,
+        },
+        "judgment",
+        permission,
+      ),
+    );
+  const unknown = wait({
+    request_ref: "request",
+    channel: "product_gpt",
+    disposition: "unknown",
+    incremental_cost: 0,
+    private_input: "must never be presented",
+  });
+  assert.deepEqual(unknown.permission, { ...permission, grant_ref: undefined });
+  assert.equal(unknown.receipt.channel, "product_gpt");
+  assert.equal(unknown.receipt.disposition, "unknown");
+  assert.equal(unknown.receipt.incremental_cost, undefined);
+  assert.equal(unknown.receipt.input_tokens, undefined);
+  assert.equal(Object.hasOwn(unknown.receipt, "private_input"), false);
+  assert.equal(unknown.waiting.restart_condition, "Reconcile the request");
+  const unsent = wait({
+    channel: "product_gpt",
+    disposition: "not_sent",
+    incremental_cost: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+  });
+  assert.equal(unsent.receipt.disposition, "not_sent");
+  assert.equal(unsent.receipt.incremental_cost, 0);
+  assert.equal(unsent.receipt.input_tokens, 0);
+  const engineering = wait({
+    channel: "engineering_double",
+    disposition: "settled",
+    provider_receipt_ref: "provider",
+    incremental_cost: 0,
+  });
+  assert.equal(engineering.receipt.channel, "engineering_double");
+  assert.equal(engineering.receipt.provider_receipt_ref, "provider");
+});
+
+test("preserves legacy and incomplete records without treating missing details as zero", () => {
+  const legacy = context("legacy");
+  assert.equal(hasBoundedStudy(legacy), false);
+  assert.equal(boundedStudyFor(legacy), undefined);
+  const partial = bounded("partial", { event: "waiting" }, null, {
+    calls_used: null,
+    deadline: null,
+  });
+  const result = boundedStudyFor(partial);
+  assert.equal(result.event, "waiting");
+  assert.equal(result.permission.calls_used, undefined);
+  assert.equal(result.permission.deadline, undefined);
+  assert.equal(result.waiting.restart_condition, undefined);
+  assert.equal(result.receipt, undefined);
+  partial.payload.bounded_study = {
+    schema_version: "future",
+    internal: "hidden",
+  };
+  assert.equal(hasBoundedStudy(partial), true);
+  assert.equal(boundedStudyFor(partial), undefined);
+});
+
+test("keeps Orca reservations, confirmed submissions and whole-turn usage distinct", async () => {
+  const permission = {
+    authority: "C1-130-e1529",
+    parent_authority: "C1-129",
+    channel: "orca_codex",
+    scope: "global_trial",
+    submission_limit: 1,
+    time_limit_seconds: 1800,
+    deadline: "2026-01-01T00:30:00Z",
+    calls_used: 7,
+    call_limit: 8,
+  };
+  const reserved = {
+    state: "reserved",
+    slots_consumed: 1,
+    confirmed_submissions: null,
+    request_ref: "request",
+    request_sha256: "a".repeat(64),
+    reserved_at: "2026-01-01T00:00:00Z",
+    account_ref: "example-account",
+    coverage_ref: "example-coverage",
+    usage: { backend_requests: null, incremental_cost: null },
+  };
+  const single = (ref, detail, turn, previous) => {
+    const record = bounded(ref, detail, previous, permission);
+    Object.assign(record.payload.bounded_study, {
+      schema_version: "bounded-study@2",
+      turn,
+    });
+    return record;
+  };
+  const original = single("reserved", { event: "orca_turn" }, reserved, null);
+  const waiting = single(
+    "unknown",
+    {
+      event: "waiting",
+      reason: "Submission outcome unknown",
+      restart_condition: "Reconcile the original turn",
+    },
+    { ...reserved, state: "send_unknown", stop_outcome: "unknown" },
+    "reserved",
+  );
+  const answered = single(
+    "answer",
+    { event: "orca_turn" },
+    {
+      ...reserved,
+      state: "answered",
+      confirmed_submissions: 1,
+      actual_model: "example-codex",
+      orca_session_ref: "example-session",
+      orca_terminal_ref: "example-terminal",
+      thread_ref: "example-thread",
+      turn_ref: "example-turn",
+      ended_at: "2026-01-01T00:01:00Z",
+      response_sha256: "b".repeat(64),
+      stop_outcome: "not_needed",
+      usage: {
+        input_tokens: 32,
+        cached_input_tokens: 0,
+        output_tokens: 8,
+        reasoning_output_tokens: 0,
+        backend_requests: null,
+        incremental_cost: 0,
+      },
+    },
+    "reserved",
+  );
+  const data = await readFoundation(
+    async (_view, input) =>
+      input.cursor ? page([original]) : page([waiting, answered], "older"),
+    "project",
+    "goal",
+    1,
+    "reserved",
+    signal(),
+  );
+  const unknown = boundedStudyFor(data.records.get("unknown"));
+  assert.equal(unknown.permission, undefined);
+  assert.deepEqual(unknown.orca.permission, {
+    authority: permission.authority,
+    parent_authority: permission.parent_authority,
+    channel: permission.channel,
+    scope: permission.scope,
+    submission_limit: 1,
+    time_limit_seconds: 1800,
+    deadline: permission.deadline,
+  });
+  assert.equal(unknown.orca.turn.state, "send_unknown");
+  assert.equal(unknown.orca.turn.slots_consumed, 1);
+  assert.equal(unknown.orca.turn.confirmed_submissions, undefined);
+  assert.equal(unknown.orca.turn.usage.incremental_cost, undefined);
+  assert.equal(unknown.orca.turn.usage.backend_requests, undefined);
+  assert.equal(unknown.orca.turn.stop_outcome, "unknown");
+  assert.equal(
+    unknown.waiting.restart_condition,
+    "Reconcile the original turn",
+  );
+  const answer = boundedStudyFor(data.records.get("answer"));
+  assert.equal(answer.orca.turn.confirmed_submissions, 1);
+  assert.equal(Object.hasOwn(answer.orca.turn.source, "account_ref"), false);
+  assert.equal(answer.orca.turn.source.orca_session_ref, "example-session");
+  assert.equal(answer.orca.turn.source.turn_ref, "example-turn");
+  assert.equal(answer.orca.turn.source.response_sha256, "b".repeat(64));
+  assert.deepEqual(answer.orca.turn.usage, {
+    input_tokens: 32,
+    cached_input_tokens: 0,
+    output_tokens: 8,
+    reasoning_output_tokens: 0,
+    backend_requests: undefined,
+    incremental_cost: 0,
+  });
+  const prior = boundedStudyFor(data.records.get(answer.previous_version_ref));
+  assert.equal(prior.event, "orca_turn");
+  assert.equal(prior.orca.turn.state, "reserved");
+  assert.equal(prior.orca.turn.confirmed_submissions, undefined);
+  const notSubmitted = boundedStudyFor(
+    single(
+      "preflight",
+      { event: "orca_turn" },
+      {
+        state: "not_submitted",
+        slots_consumed: 0,
+        confirmed_submissions: 0,
+      },
+      null,
+    ),
+  );
+  assert.equal(notSubmitted.orca.turn.slots_consumed, 0);
+  assert.equal(notSubmitted.orca.turn.confirmed_submissions, 0);
 });
