@@ -69,6 +69,24 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
         print("run_l2=" + str("l2-system-acceptance" in required).lower(), file=handle)
 
 
+def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
+    required = os.environ["RUN_L2"]
+    result = os.environ["PARTS_RESULT"]
+    if os.environ["PLAN_RESULT"] != "success" or required not in {"true", "false"}:
+        raise ValueError("Missing successful L2 plan")
+    if required == "false":
+        if result != "skipped":
+            raise ValueError("Unexpected Compose result for inapplicable L2")
+        return
+    lanes = {"parallel": {"science", "phases"}, "serial": {"all"}}[os.environ["COMPOSE_MODE"]]
+    if result != "success" or {p.stem for p in receipts.glob("*.json")} != lanes:
+        raise ValueError("Missing successful Compose lane")
+    for lane in lanes:
+        record = JobResult(**json.loads((receipts / f"{lane}.json").read_text()))
+        if record != JobResult(job=lane, conclusion="success", **ids):
+            raise ValueError(f"Invalid Compose receipt for {lane}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -78,9 +96,13 @@ def main() -> None:
     record = sub.add_parser("record")
     record.add_argument("job")
     record.add_argument("--output", type=Path, required=True)
+    compose = sub.add_parser("verify-compose")
+    compose.add_argument("--receipts", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "plan":
         plan_candidate(args.output, Path(os.environ["GITHUB_OUTPUT"]), args.long_run)
+    elif args.mode == "verify-compose":
+        verify_compose(args.receipts, identity())
     else:
         ids = identity()
         write_job_result(
