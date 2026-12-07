@@ -2,6 +2,11 @@ name: Engineering quality
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      bounded_synthetic:
+        description: Run bounded synthetic recovery validation on main
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -10,14 +15,62 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CI_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+  CI_BASE: ${{ github.event.pull_request.base.sha }}
+
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      components: ${{ steps.plan.outputs.components }}
+      run_components: ${{ steps.plan.outputs.run_components }}
+      run_l2: ${{ steps.plan.outputs.run_l2 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          LONG_RUN: ${{ inputs.bounded_synthetic }}
+        run: |
+          args=()
+          if [[ "$LONG_RUN" == true ]]; then args+=(--long-run); fi
+          python3 tools/ci_stage.py plan --output "$RUNNER_TEMP/verification" "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: plan-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verification/
+          retention-days: 14
+
+  contracts:
+    name: validate
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r tools/requirements-contracts.txt
+      - run: python tools/check_contracts.py
+      - uses: ./.github/actions/ci-receipt
+        with:
+          job: l0-contracts
+
   python:
+    needs: plan
     name: S0 Python
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -38,8 +91,12 @@ jobs:
         run: uv run --no-sync pytest -v tests/architecture
       - name: Build distributions
         run: uv build --wheel --sdist
+      - uses: ./.github/actions/ci-receipt
+        with:
+          job: l0-python
 
   web:
+    needs: plan
     name: S0 Web
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -49,6 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -67,3 +125,100 @@ jobs:
         run: npm run build
       - name: Test built Web entry
         run: npm test
+      - uses: ./.github/actions/ci-receipt
+        with:
+          job: l0-web
+
+  components:
+    needs: plan
+    if: needs.plan.outputs.run_components == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: ${{ fromJSON(needs.plan.outputs.components) }}
+    name: ${{ matrix.stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - env:
+          STAGE: ${{ matrix.stage }}
+        run: |
+          if [[ "$STAGE" == l4-long-running-validation ]]; then
+            bash tools/ci_bounded_study.sh
+          else
+            bash tools/ci_component.sh "$STAGE"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: diagnostics-${{ matrix.stage }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-diagnostics/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: ./.github/actions/ci-receipt
+        with:
+          job: ${{ matrix.stage }}
+
+  compose:
+    name: S0 Compose
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - if: needs.plan.outputs.run_l2 == 'true'
+        env:
+          EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
+        run: bash tools/check_compose.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && needs.plan.outputs.run_l2 == 'true'
+        with:
+          name: diagnostics-l2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-diagnostics/
+          if-no-files-found: error
+          retention-days: 14
+      - if: needs.plan.outputs.run_l2 == 'true'
+        uses: ./.github/actions/ci-receipt
+        with:
+          job: l2-system-acceptance
+
+  gate:
+    name: Eureka Quality Gate
+    if: always()
+    needs: [plan, contracts, python, web, components, compose]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: plan-${{ github.sha }}-${{ github.run_attempt }}
+          path: verification
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: receipt-*-${{ github.sha }}-${{ github.run_attempt }}
+          path: receipts
+          merge-multiple: true
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$NEEDS" > "$RUNNER_TEMP/needs.json"
+          mkdir -p verification/na
+          python3 tools/quality_gate.py evaluate --actions-needs "$RUNNER_TEMP/needs.json" --plan verification/plan.json --results verification/na receipts --output-json verdict.json --summary-markdown "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: verdict-${{ github.sha }}-${{ github.run_attempt }}
+          path: verdict.json
+          if-no-files-found: error
+          retention-days: 14

@@ -308,7 +308,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     rendered = json.dumps(asdict(report), indent=2, sort_keys=True)
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(rendered + "\n", encoding="utf-8")
+        public_report = asdict(report)
+        if report.failure_reason:
+            public_report["failure_reason"] = "Probe failed; see the job log"
+        args.output_json.write_text(json.dumps(public_report, indent=2) + "\n", encoding="utf-8")
     print(rendered)
     if not report.passed:
         print(f"PostgreSQL lock stress check FAILED: {report.failure_reason}", file=sys.stderr)

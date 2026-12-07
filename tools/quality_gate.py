@@ -102,6 +102,7 @@ def evaluate_gate(
     results: Sequence[Mapping[str, Any]],
     *,
     allow_head_only: bool = False,
+    actions_needs: Mapping[str, Any] | None = None,
 ) -> GateEvaluation:
     """Evaluate all planned L0-L4 jobs fail-closed on a single tested_candidate_sha."""
     failures: list[str] = []
@@ -243,6 +244,18 @@ def evaluate_gate(
     for extra_job in sorted(observed_by_job.keys() - planned_names):
         failures.append(f"Unexpected unplanned job {extra_job!r}")
 
+    if actions_needs is not None:
+        components_required = any(
+            row["planned"] == "REQUIRED" and row["level"] in {"L1", "L3", "L4"} for row in statuses
+        )
+        for name in ("plan", "contracts", "python", "web", "components", "compose"):
+            expected = "skipped" if name == "components" and not components_required else "success"
+            observed_status = actions_needs.get(name, {}).get("result")
+            if observed_status != expected:
+                failures.append(
+                    f"Actions job {name}: observed {observed_status!r}, expected {expected}"
+                )
+
     return GateEvaluation(
         passed=not failures,
         event_name=event_name,
@@ -294,6 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     record.add_argument("--reason", default="")
 
     evaluate = subparsers.add_parser("evaluate", help="Evaluate plan and collected job results.")
+    evaluate.add_argument("--actions-needs", type=Path)
     evaluate.add_argument("--plan", type=Path, required=True)
     evaluate.add_argument("--results", type=Path, nargs="+", required=True)
     evaluate.add_argument("--allow-head-only", action="store_true")
@@ -318,7 +332,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     results = _load_results(args.results)
-    evaluation = evaluate_gate(plan, results, allow_head_only=args.allow_head_only)
+    needs = json.loads(args.actions_needs.read_text()) if args.actions_needs else None
+    evaluation = evaluate_gate(
+        plan, results, allow_head_only=args.allow_head_only, actions_needs=needs
+    )
     rendered_json = json.dumps(evaluation.to_dict(), indent=2, sort_keys=True)
     markdown = evaluation.to_markdown()
 

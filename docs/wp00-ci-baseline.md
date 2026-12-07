@@ -21,4 +21,18 @@
 
 四组均通过，指定不存在的迁移版本均触发预期 Alembic 错误。实库查询 `pg_roles` 和 `pg_database` 中以 `eureka_` 开头的名字，各剩余 0 个。另一次四路两轮取得 37 个样本，峰值 6693 行。
 
+## 候选验证映射
+
+每次 PR 由 Engineering quality 在实际 checkout 上校验合并候选的两个父提交。计划写入 `plan-<candidate>-<attempt>` 工件。每个适用 job 从自己的 checkout 签出信息生成通过回执；不适用项由分类器写明理由。Gate 同时核对执行回执及 Actions job 的终态。手动验证运行完整范围，记录所选提交和第一父提交。
+
+|层级|入口与证据|
+|---|---|
+|L0|validate 运行契约和文档链接检查；S0 Python 运行格式、Lint、mypy、unit、architecture、发行包构建；S0 Web 运行格式、Lint、类型检查、构建及 Web 入口测试。|
+|L1|[主组映射](../tools/ci_groups.py) 将每个集成文件分配给唯一主组。每个适用组件在独立 Compose 项目内运行 PostgreSQL、S3 和 verify。命令示例为 `EUREKA_CI_DIAGNOSTICS=/tmp/wp00-web bash tools/ci_component.sh l1-web-workspace`。|
+|L2|S0 Compose 使用原完整 `bash tools/check_compose.sh`，覆盖私有宿主、三阶段、持久化和恢复。docs-only 的 S0 Compose 保留检查名，计划中对应系统验收具有明确的不适用理由。|
+|L3|通过 `bash tools/ci_component.sh l3-scientific-validation` 执行现有 ABCD 四类、正常和重连两种条件下的确定性合成盲测。隐藏科研基准为 NOT_IMPLEMENTED，由 WP-02/03 交付。|
+|L4|在 main 手动运行 Engineering quality 并选择 bounded_synthetic，以该 SHA、冻结的协议和合成数据运行既有 M2 五种有界场景，记录协议摘要与结果。真实模型预算 0。|
+
+每个 L1/L2 诊断工件保存 14 天，附实际容器/镜像 ID、CPU、内存、数据库参数与锁统计、清理退出码及适用的 JUnit。对外保留测试名、计数、耗时和结果，剥离 SQL、异常正文、标准输出和凭据。首次失败保留原 attempt；先定位原因，只有可解释的瞬时基础设施故障才重跑一次完整工作流，以便所有回执属于同一 attempt。回退本次编排可恢复旧的三个工作流和入口。main 的 required checks 配置由负责人单独维护。
+
 并发升级会叠加各数据库的锁需求。以实测单后端峰值向上取整至每 worker 2000 行，在默认名义预算 6400 的 65% 内选择最多两个常规 shard，同时受可用内存和 CPU 限制。隔离备份恢复用例另行串行执行。四路迁移保留为独立压力回归。此处 `pg_locks` 行数包括 fast-path、同一对象的多个持有者等，它与共享锁表已用槽位没有一一对应关系。所有测量沿用原 PostgreSQL 参数。GitHub 合并候选的完整 Compose 结果以对应 Actions 为准。
