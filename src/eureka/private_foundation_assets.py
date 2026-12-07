@@ -25,13 +25,15 @@ CODE_NAME = "wp01/code/sha256/" + CODE_SHA256
 BUILD_FILE = Path("/run/eureka-preview/build.json")
 
 
-def install_preview_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
+def install_preview_code(
+    db: Connection, config: PrivateConfig, *, mechanism: bool = False
+) -> CodeSnapshot:
     """Called by the trusted installer after install_project, before its outer transaction commits."""
     if environ.get("EUREKA_PRIVATE_PREVIEW") != "1":
         raise Rejected("synthetic_preview_required")
     build = PreviewBuild.model_validate_json(BUILD_FILE.read_bytes())
     if (
-        build.work_package != "WP-01"
+        build.work_package != ("WP-03" if mechanism else "WP-01")
         or build.freshness != "current"
         or not re.fullmatch("preview_[0-9a-f]{12}", db.info.dbname or "")
     ):
@@ -60,11 +62,19 @@ def install_preview_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
     ).fetchone():
         raise Rejected("fresh_authorized_preview_required")
     # The versioned conditional put verifies bytes on retry, including after an aborted install.
-    fields: dict[str, object] = {key: [value] for key, value in ARCHIVE.items()}
-    validate_fields(CODE_BYTES, fields)
-    version = source_version(config, CODE_NAME, CODE_BYTES)
-    ref = config.ref(CODE_NAME)
-    schema = config.ref("wp01/code-schema/v1")
+    archive, raw, sha, name = ARCHIVE, CODE_BYTES, CODE_SHA256, CODE_NAME
+    if mechanism:
+        from eureka.counter_experiment import code_archive
+
+        archive = code_archive()
+        raw = json.dumps(archive, sort_keys=True, separators=(",", ":")).encode()
+        sha = hashlib.sha256(raw).hexdigest()
+        name = "wp03/code/sha256/" + sha
+    fields: dict[str, object] = {key: [value] for key, value in archive.items()}
+    validate_fields(raw, fields)
+    version = source_version(config, name, raw)
+    ref = config.ref(name)
+    schema = config.ref("wp03/code-schema/v1" if mechanism else "wp01/code-schema/v1")
     db.execute(
         "INSERT INTO material_schema VALUES (%s,%s,'task_artifact',%s)",
         (ctx.project, schema, Jsonb(fields)),
@@ -72,8 +82,6 @@ def install_preview_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
     db.execute(
         """INSERT INTO artifact_version(project_id,id,object_version,sha256,byte_length,media_type,visibility,schema_id)
         VALUES (%s,%s,%s,%s,%s,'application/json','public',%s)""",
-        (ctx.project, ref, version, CODE_SHA256, len(CODE_BYTES), schema),
+        (ctx.project, ref, version, sha, len(raw), schema),
     )
-    return CodeSnapshot(
-        artifact_ref=ref, object_version=version, sha256=CODE_SHA256, form="full_source"
-    )
+    return CodeSnapshot(artifact_ref=ref, object_version=version, sha256=sha, form="full_source")

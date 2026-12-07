@@ -16,6 +16,23 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 
 
+def test_wp03_bootstrap_reuses_public_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    discovery = preview.study_bootstrap("WP-02")
+    mechanism = preview.study_bootstrap("WP-03")
+    assert discovery == ["--study", mechanism[-1]]
+    assert mechanism == ["--wp03-preview", *discovery]
+    assert json.loads(mechanism[-1]) == {
+        "previous": 1,
+        "current": 2,
+        "previous_score": 2,
+        "current_score": 4,
+        "previous_config": "synthetic",
+        "current_config": "synthetic",
+    }
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Linux/WSL Preview host")
 def test_private_umask_keeps_host_private_and_image_migrations_traversable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -350,3 +367,71 @@ def test_operator_binds_running_images_and_research_project(
     else:
         with pytest.raises(ValueError):
             preview.inspect_live(slot)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux/WSL Preview operator")
+@pytest.mark.parametrize(
+    ("package", "flags", "scores"),
+    [
+        ("WP-01", ["--wp01-preview"], [1, 2]),
+        ("WP-02", [], [2, 4]),
+        ("WP-03", ["--wp03-preview"], [2, 4]),
+    ],
+)
+def test_prepare_calls_study_bootstrap_with_bound_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    package: str,
+    flags: list[str],
+    scores: list[int],
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    monkeypatch.delenv("EUREKA_PREVIEW_IPV4_POOL", raising=False)
+    preview = importlib.import_module("private_preview")
+    tarball = io.BytesIO()
+    with tarfile.open(fileobj=tarball, mode="w:gz") as tar:
+        for path in ("candidate", "candidate/apps", "candidate/apps/web"):
+            entry = tarfile.TarInfo(path)
+            entry.type = tarfile.DIRTYPE
+            tar.addfile(entry)
+    ids = dict(base_sha="1" * 40, source_head_sha="2" * 40, tested_candidate_sha="3" * 40)
+    monkeypatch.setattr(preview, "gh_api", lambda path: tarball.getvalue())
+    calls: list[tuple[str, ...]] = []
+
+    def docker(*args: str, **kwargs: object) -> str:
+        calls.append(args)
+        if args[-2:] == ("alembic", "heads"):
+            return "m021_counter_runs (head)"
+        if "inspect" in args:
+            return "sha256:" + "4" * 64
+        return ""
+
+    monkeypatch.setattr(preview, "run", docker)
+    root = tmp_path / "82"
+    root.mkdir()
+    slot = preview.prepare(root, 82, ids, 19599, 101, package)
+    [call] = [argv for argv in calls if "private-bootstrap" in argv]
+    mount = slot / "public"
+    start = call.index("--env")
+    assert list(call[start:-1]) == [
+        "--env",
+        "EUREKA_PRIVATE_PREVIEW=1",
+        "--volume",
+        f"{mount}:/run/eureka-preview:ro",
+        "private-bootstrap",
+        "python",
+        "-m",
+        "eureka.private_bootstrap",
+        *flags,
+        "--study",
+    ]
+    observed = json.loads(call[-1])
+    assert [observed["previous"], observed["current"]] == [1, 2]
+    assert [observed["previous_score"], observed["current_score"]] == scores
+    stamp = json.loads((mount / "build.json").read_text())
+    assert stamp["tested_candidate_sha"] == ids["tested_candidate_sha"]
+    assert (stamp["work_package"], stamp["data_type"], stamp["freshness"]) == (
+        package,
+        "synthetic",
+        "current",
+    )

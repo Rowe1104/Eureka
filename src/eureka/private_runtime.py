@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from os import environ
+from pathlib import Path
 from typing import Literal
 from urllib.request import urlopen
 from uuid import UUID, uuid4
@@ -290,6 +291,12 @@ def create_private_apps(
         )
     reads = ResearchReads(*args, member=member)
     studio_reads = ResearchReads(*args[:3], studio_staff, member=member)
+    if environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+        stamp = PreviewBuild.model_validate_json(
+            Path("/run/eureka-preview/build.json").read_bytes()
+        )
+        if stamp.work_package == "WP-03":
+            studio_reads.result_materials = (c.ref("staff"), c.ref("wp03/results-reader"))
     api, storage = create_offline_apps(
         arp, CONTRACT, origin, objects_origin, evidence=evidence, reads=reads, governance=governance
     )

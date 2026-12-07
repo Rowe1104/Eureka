@@ -39,6 +39,7 @@ INTEGRATION_GROUPS: dict[str, tuple[str, ...]] = {
     "research-evidence": (
         "tests/integration/test_research.py",
         "tests/integration/test_research_foundation.py",
+        "tests/integration/test_counter_intervention.py",
         "tests/integration/test_claims.py",
         "tests/integration/test_research_reads.py",
         "tests/integration/test_protocol_replacement.py",
