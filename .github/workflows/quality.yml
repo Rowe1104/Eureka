@@ -37,6 +37,7 @@ jobs:
       run_components: ${{ steps.plan.outputs.run_components }}
       run_l2: ${{ steps.plan.outputs.run_l2 }}
       compose_lanes: ${{ steps.plan.outputs.compose_lanes }}
+      distributed_write: ${{ steps.plan.outputs.distributed_write }}
       run_python: ${{ steps.plan.outputs.run_python }}
       run_web: ${{ steps.plan.outputs.run_web }}
       doc_image: ${{ steps.plan.outputs.doc_image }}
@@ -194,10 +195,10 @@ jobs:
         with:
           job: ${{ matrix.stage }}
 
-  compose_parts:
+  compose_full:
     name: Compose (${{ matrix.lane }})
-    needs: [plan, components]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped') }}
+    needs: plan
+    if: needs.plan.outputs.distributed_write == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -209,42 +210,34 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: ./.github/actions/compose-lane
         with:
-          name: plan-${{ github.sha }}-${{ github.run_attempt }}
-          path: ci-plan
-      - if: (matrix.lane == 'all' || matrix.lane == 'phases') && needs.components.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+          lane: ${{ matrix.lane }}
+
+  compose_parts:
+    name: Compose (${{ matrix.lane }})
+    needs: [plan, components]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && needs.plan.outputs.distributed_write != 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.plan.outputs.compose_lanes) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          pattern: diagnostics-l1-*-${{ github.sha }}-${{ github.run_attempt }}
-          path: ci-components
-      - run: python3 tools/ci_stage.py compose-inputs --plan ci-plan/plan.json --diagnostics ci-components --output ci-diagnostics/compose-inputs.json
-      - env:
-          EUREKA_CI_DIAGNOSTICS: ${{ github.workspace }}/ci-diagnostics
-          EUREKA_COMPOSE_SELECTION: ${{ github.workspace }}/ci-diagnostics/compose-inputs.json
-          LANE: ${{ matrix.lane }}
-        run: bash tools/check_compose.sh "$LANE"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/compose-lane
         with:
-          name: diagnostics-l2-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
-          path: ci-diagnostics/
-          if-no-files-found: error
-          retention-days: 14
-      - env:
-          LANE: ${{ matrix.lane }}
-        run: python3 tools/ci_stage.py record "$LANE" --output "$RUNNER_TEMP/compose-receipt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: compose-receipt-${{ matrix.lane }}-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/compose-receipt/
-          if-no-files-found: error
-          retention-days: 14
+          lane: ${{ matrix.lane }}
+          use-coverage: ${{ (matrix.lane == 'all' || matrix.lane == 'phases') && needs.components.result == 'success' }}
 
   compose:
     name: S0 Compose
     if: always()
-    needs: [plan, contracts, compose_parts]
+    needs: [plan, contracts, components, compose_parts, compose_full]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -262,7 +255,9 @@ jobs:
           DOC_IMAGE: ${{ needs.plan.outputs.doc_image }}
           VALIDATE_RESULT: ${{ needs.contracts.result }}
           RUN_L2: ${{ needs.plan.outputs.run_l2 }}
-          PARTS_RESULT: ${{ needs.compose_parts.result }}
+          PARTS_RESULT: ${{ needs.plan.outputs.distributed_write == 'true' && needs.compose_full.result || needs.compose_parts.result }}
+          COMPONENTS_RESULT: ${{ needs.components.result }}
+          RUN_COMPONENTS: ${{ needs.plan.outputs.run_components }}
           COMPOSE_LANES: ${{ needs.plan.outputs.compose_lanes }}
         run: python3 tools/ci_stage.py verify-compose --receipts compose-receipts
       - if: needs.plan.outputs.run_l2 == 'true'

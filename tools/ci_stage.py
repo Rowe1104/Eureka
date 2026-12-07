@@ -21,6 +21,7 @@ from change_impact import (
 from ci_groups import L1_JOB_BY_GROUP, L3_JOB, L4_JOB
 from compose_coverage import covered_cases
 from compose_impact import select_science
+from compose_lanes import FULL_LANES, WRITE_LANES, collection_digest
 from quality_gate import JobResult, write_job_result
 
 
@@ -104,6 +105,8 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
             lanes = ["web-smoke"]
         elif os.environ.get("COMPOSE_MODE") == "serial":
             lanes = ["all"]
+        elif data["compose"]["full_reason"]:
+            lanes = list(FULL_LANES)
         else:
             lanes = ["phases"]
             if any(row["selected"] for row in data["compose"]["scenarios"].values()):
@@ -119,9 +122,33 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
         print("doc_image=" + str(doc_image).lower(), file=handle)
         print("static_only=" + str(static_only).lower(), file=handle)
         print("compose_lanes=" + json.dumps(lanes), file=handle)
+        print("distributed_write=" + str(lanes == list(FULL_LANES)).lower(), file=handle)
         print("components=" + json.dumps(components), file=handle)
         print("run_components=" + str(bool(components)).lower(), file=handle)
         print("run_l2=" + str("l2-system-acceptance" in required).lower(), file=handle)
+
+
+def verify_write_partition(receipts: Path) -> None:
+    observed: set[str] = set()
+    expected = set()
+    for lane in WRITE_LANES:
+        row = json.loads((receipts / "write" / f"{lane}.json").read_text())
+        outcomes = row["node_outcomes"]
+        if (
+            row["phase"] != "write"
+            or row["write_lane"] != lane
+            or row["credited"]
+            or row["integrity_errors"]
+            or row["collected"] != len(outcomes)
+            or row["executed"] != len(outcomes)
+            or observed.intersection(outcomes)
+            or any(outcome != "passed" for outcome in outcomes.values())
+        ):
+            raise ValueError(f"Invalid strict write results for {lane}")
+        expected.add(row["collection_sha256"])
+        observed.update(outcomes)
+    if not observed or expected != {collection_digest(observed)}:
+        raise ValueError("Strict write results do not cover the full pytest collection")
 
 
 def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
@@ -140,8 +167,11 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
         if result != "skipped":
             raise ValueError("Unexpected Compose result for inapplicable L2")
         return
+    expected_components = {"true": "success", "false": "skipped"}
+    if os.environ["COMPONENTS_RESULT"] != expected_components[os.environ["RUN_COMPONENTS"]]:
+        raise ValueError("Missing successful planned components for L2")
     lanes = set(json.loads(os.environ["COMPOSE_LANES"]))
-    if lanes not in ({"science", "phases"}, {"phases"}, {"all"}, {"web-smoke"}):
+    if lanes not in (set(FULL_LANES), {"science", "phases"}, {"phases"}, {"all"}, {"web-smoke"}):
         raise ValueError("Invalid Compose lane plan")
     if result != "success" or {p.stem for p in receipts.glob("*.json")} != lanes:
         raise ValueError("Missing successful Compose lane")
@@ -149,6 +179,8 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
         record = JobResult(**json.loads((receipts / f"{lane}.json").read_text()))
         if record != JobResult(job=lane, conclusion="success", **ids):
             raise ValueError(f"Invalid Compose receipt for {lane}")
+    if lanes == set(FULL_LANES):
+        verify_write_partition(receipts)
 
 
 def write_compose_inputs(

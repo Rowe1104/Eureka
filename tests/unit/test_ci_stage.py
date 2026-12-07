@@ -9,6 +9,16 @@ from pathlib import Path
 import pytest
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
+STRICT_LANES = [
+    "stack",
+    "write-1",
+    "write-2",
+    "write-3",
+    "science-normal",
+    "science-method",
+    "science-missing",
+    "science-timeout",
+]
 
 # Exact path set of PR #66, whose original run started both full Compose lanes.
 DOCS_66 = [
@@ -41,11 +51,12 @@ DOCS_66 = [
             False,
             True,
             True,
-            ["phases", "science"],
+            STRICT_LANES,
         ),
-        (["src/eureka/governance.py"], False, True, True, ["phases", "science"]),
-        ([".github/workflows/quality.yml"], False, True, True, ["phases", "science"]),
-        (["unknown.file"], False, True, True, ["phases", "science"]),
+        (["src/eureka/governance.py"], False, True, True, STRICT_LANES),
+        ([".github/workflows/quality.yml"], False, True, True, STRICT_LANES),
+        (["unknown.file"], False, True, True, STRICT_LANES),
+        (["tools/check_method_pilot.py"], False, True, True, ["phases", "science"]),
     ],
 )
 def test_plan_outputs_match_applicable_executors(
@@ -77,6 +88,7 @@ def test_plan_outputs_match_applicable_executors(
     assert json.loads(values["run_python"]) is python
     assert json.loads(values["run_web"]) is web
     assert json.loads(values["compose_lanes"]) == lanes
+    assert json.loads(values["distributed_write"]) is (lanes == STRICT_LANES)
     if paths == DOCS_66:
         assert values["doc_image"] == "true"
         assert values["run_components"] == values["run_l2"] == "false"
@@ -151,6 +163,8 @@ def test_compose_join_requires_each_lane_on_same_candidate(
     monkeypatch.setenv("PLAN_RESULT", "success")
     monkeypatch.setenv("DOC_IMAGE", "false")
     monkeypatch.setenv("PARTS_RESULT", "success")
+    monkeypatch.setenv("COMPONENTS_RESULT", "success")
+    monkeypatch.setenv("RUN_COMPONENTS", "true")
     monkeypatch.setenv("RUN_L2", "true")
     monkeypatch.setenv("COMPOSE_LANES", json.dumps(lanes))
     for lane in lanes:
@@ -160,6 +174,11 @@ def test_compose_join_requires_each_lane_on_same_candidate(
             json.dumps(dict(job=lane, conclusion="success", **ids))
         )
     stage.verify_compose(tmp_path, ids)
+    for result in ("failure", "cancelled", "skipped"):
+        monkeypatch.setenv("COMPONENTS_RESULT", result)
+        with pytest.raises(ValueError, match="planned components"):
+            stage.verify_compose(tmp_path, ids)
+    monkeypatch.setenv("COMPONENTS_RESULT", "success")
     with pytest.raises(ValueError, match="receipt"):
         stage.verify_compose(tmp_path, ids | {"tested_candidate_sha": "other"})
     for result in ("failure", "cancelled", "skipped"):
@@ -178,6 +197,53 @@ def test_compose_join_requires_each_lane_on_same_candidate(
     monkeypatch.setenv("PLAN_RESULT", "failure")
     with pytest.raises(ValueError, match="plan"):
         stage.verify_compose(tmp_path, ids)
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "duplicate", "credit", "skipped", "digest"])
+def test_strict_write_join_checks_full_collection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    lanes = importlib.import_module("compose_lanes")
+    stage = importlib.import_module("ci_stage")
+    regular = tuple(f"case-{i}" for i in range(10))
+    heavy = ("restore",)
+    digest = lanes.collection_digest(("stack-case", *regular, *heavy))
+    out = tmp_path / "write"
+    out.mkdir()
+    for lane in lanes.WRITE_LANES:
+        nodes = lanes.assigned_isolated(regular, heavy, lane)
+        if lane == "stack":
+            assert not nodes
+            nodes = ("stack-case",)
+        assert ("restore" in nodes) == (lane == "write-3")
+        outcomes = dict.fromkeys(nodes, "passed")
+        row = dict(
+            phase="write",
+            write_lane=lane,
+            credited={},
+            integrity_errors=[],
+            node_outcomes=outcomes,
+            collection_sha256=digest,
+        )
+        if lane == "write-1":
+            if fault == "missing":
+                outcomes.pop(nodes[0])
+            elif fault == "duplicate":
+                outcomes["stack-case"] = "passed"
+            elif fault == "credit":
+                row["credited"] = {nodes[0]: "l1"}
+            elif fault == "skipped":
+                outcomes[nodes[0]] = "skipped"
+            elif fault == "digest":
+                row["collection_sha256"] = "different"
+        row.update(collected=len(outcomes), executed=len(outcomes))
+        (out / f"{lane}.json").write_text(json.dumps(row))
+    if fault == "none":
+        stage.verify_write_partition(tmp_path)
+    else:
+        with pytest.raises(ValueError, match="write"):
+            stage.verify_write_partition(tmp_path)
 
 
 def test_junit_export_drops_captured_material_and_preserves_failure(
