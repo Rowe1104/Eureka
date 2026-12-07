@@ -23,7 +23,7 @@
 
 ## 私有宿主实测
 
-`c1207deb305e52bce44b50ed22eb1110d9460d10` 是 [#72 Gate 第 47804961244 次运行](https://github.com/Rowe1104/Eureka/actions/runs/47804961244) attempt 1 的合并候选。源为 `db92f7f46798c6a55dc5b88f39b57765050b5878`，基线为 `4a1421dabdd884c450211768d075d99cf3e36b84`。12 月 7 日 19:20（北京时间）启动 sync 并在 127.0.0.1:19482 激活。独立项目 `eureka-preview-72-c1207deb305e-1a36b120` 与实际浏览器项目 `d22d9f96-2d94-5f97-8c65-19f8928986b3` 绑定。Studio 与容器实查的 runtime 为 `sha256:27646e69d7fa9a00328debc0021632387fbd77e33a5b86c8baf6646f544d9c2b`，Web 为 `sha256:42c90988187f7715e140b637a36d542c3626f9ea392779fd5659cf1ee4f9e56d`。迁移为 m019_research_foundation，ARP/EVP 为 1.0.0，数据标记 synthetic。
+`c1207deb305e52bce44b50ed22eb1110d9460d10` 是 [#72 Gate 第 47804961244 次运行](https://github.com/Rowe1104/Eureka/actions/runs/47804961244) attempt 1 的合并候选。源为 `db92f7f46798c6a55dc5b88f39b57765050b5878`，基线为 `4a1421dabdd884c450211768d075d99cf3e36b84`。12 月 7 日 19:20（北京时间）启动 sync 并在 127.0.0.1:19482 激活。独立项目 `eureka-preview-72-c1207deb305e-1a36b120` 与实际浏览器项目 `d22d9f96-2d94-5f97-8c65-19f8928986b3` 绑定。Studio 与容器实查的 runtime 为 `sha256:27646e69d7fa9a00328debc0021632387fbd77e33a5b86c8baf6646f544d9c2b`，Web 为 `sha256:42c90988187f7715e140b637a36d542c3626f9ea392779fd5659cf1ee4f9e56d`。迁移为 m019_research_foundation，ARP 为 1.0.0，EVP 插件 schema_version 为 1.0，数据标记 synthetic。
 
 经正常启动、授权命令和 S3 版本回读取得 122 字节观察源及 101 字节代码包，SHA-256 分别为 `eb5bd2d3ffb079e48b6ad1b73ab8f5acc9787995a0eaad820bd998bcd4c7134c` 与 `9c871f18ba650ad26898d5145b04e2cd8ee3ef999cdedfacaab236c0f67621cb`。冻结代码对单值、重复值分别返回 1、2；PG 与授权 Web 对账为 2 个 Goal、12 个版本、1 份回执。Chrome 158.0.8127.108 有头部构建事实、问题列表、v1 审查、v2 修订、Manifest 回执、证据要求及衍生成果的真实导航证据，导航结束的新 entry 与初始事实一致。退出、重载与无效身份拒绝通过。
 
