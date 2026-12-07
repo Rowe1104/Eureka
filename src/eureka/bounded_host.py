@@ -125,6 +125,7 @@ class BoundedHost(PostgresResearchFoundation):
     ) -> None:
         super().__init__(conninfo, store)
         self.double = engineering_double
+        self.source_hash = hashlib.sha256(archive()).hexdigest()
 
     @contextmanager
     def authorized(self, ctx: CommandContext) -> Iterator[Connection]:
@@ -152,7 +153,7 @@ class BoundedHost(PostgresResearchFoundation):
             AND p.caps='{"action":10}'::jsonb AND p.derivation_limit=8 AND p.max_seconds=1800""",
             (ctx.project, goal, PROTOCOL, SUBJECT, SUBJECT),
         ).fetchone()
-        if not row or row[4] != hashlib.sha256(archive()).hexdigest():
+        if not row or row[4] != self.source_hash:
             raise Rejected("bounded_enrollment_required")
         checked_sources(db, ctx, [row[2]])
         return Enrollment(goal, row[0], row[1], MaterialObject(*row[2:]))

@@ -226,4 +226,16 @@ Research Worker 投递 Goal.Created 后，宿主在已批准的开发输入上�
 
 工程验证通过进程内替身提交结构化问题、区分预测和有限试验输入。排序程序实际执行；宿主按观测计算独立判别，把负结果或未区分结果带入后续输入。工程用量在同一数据库跨项目和进程累计，首笔预留后 30 分钟到期，上限 8 次。未知发送占用原槽位，新进程只按原请求查回执。运行 `python -m pytest -q tests/integration/test_bounded_host.py tests/unit/test_bounded_study.py` 需独立 PostgreSQL 和版本化 S3。停止使用 `"${private[@]}" stop private-study`，同一部署重新启动可接续。已有研究记录或用量流水时，m022 拒绝降级，应保留数据并向前修复。
 
-在 Windows 执行 `python tools/probe_codex_request_bound.py` 可用本机 Codex 和空身份在回环替身上复测。0.174.0 在关闭传输重试、Shell、插件和多 Agent 等能力后，正常完成、流断开、未知工具调用三种响应分别观测到 1、1、2 个推理 POST。原生 Orca 会话可读回答，Codex 可以读取计划及额度窗口，但目前这个入口不能在实际模型请求粒度硬封止。普通订阅用量、可用 credits 和自动充值需分别核对。暂不向产品通道发送观测。正式科研与留出由后续授权控制。[Codex 配置](https://developers.openai.com/codex/config-reference/) [订阅内用量与 credits](https://help.openai.com/en/articles/12642688)
+在 Windows 执行 `python tools/probe_codex_request_bound.py` 可用本机 Codex 和空身份在回环替身上复测。0.174.0 在关闭传输重试、Shell、插件和多 Agent 等能力后，正常完成、流断开、未知工具调用三种响应分别观测到 1、1、2 个推理 POST。C1-129 的等待记录保留原始含义。[Codex 配置](https://developers.openai.com/codex/config-reference/) [订阅内用量与 credits](https://help.openai.com/en/articles/12642688)
+
+### e1529 一次性开发试验
+
+e1529 授权只提交一轮，从首次打开单轮流程起 30 分钟，沿用现有 ChatGPT 订阅和 Orca。实际推理请求数可记未知。该授权使用专属机上日志和 `bounded-study@2` 版本。部署容器须显式设置 `EUREKA_C1_DOMAIN=development`，Preview 不参与。m023 在一套数据库内只允许 e1529 一条预留记录。有历史记录时保留卷并向前修复。
+
+操作者在本机确认原生计费页和活动 Orca 账号一致、余额为零、自动充值已关闭，将观察时间、账号、`authority`、`source=account_matched_native_billing_ui`、`auto_reload=false`、`credit_balance=0` 保存为 `%LOCALAPPDATA%\Eureka\research\C1-130-e1529\coverage.json`。记录文件的 SHA-256。原生桥在新会话发送前重新通过产品协议核对普通订阅、可用额度以及 credits。运行以下命令需本机 Orca、正常登录的 Codex CLI、Windows 64 位 Python 和批准的 Ubuntu-24.04 Docker 部署。
+
+```powershell
+python tools/run_orca_c1.py --container $containerId --project $projectId --account $accountRef --coverage-sha256 $coverageSha
+```
+
+宿主只导出已批准的目标、实际数字观测及固定响应结构。在空 Orca 文件夹中新建科研终端，Codex 创建新线程，标准输入只写一次。工具、记忆、技能发现、API key 环境、用户配置与仓库指令均隔离。Windows Job 绑定子进程寿命，宿主持续核查当前授权及截止时间。机上 SQLite 预留与发送意图跨进程和部署保留，恢复沿原编号登记回执。保持该目录及科研卷以备审计，不得删除账本以重新发送。整轮用量及回复来自新科研线程，后台请求数缺失时显示未知。结构无效、计费未知或到期会留下等待记录。

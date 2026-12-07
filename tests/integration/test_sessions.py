@@ -171,7 +171,7 @@ def test_session_history_survives_arp_merge(case: Case) -> None:
     migrations.upgrade(Config("alembic.ini"), "head")
     with psycopg.connect(case.db) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m022_bounded_meter",)
+            ("m023_orca_turn",)
         ]
         assert db.execute("SELECT to_regclass('arp_consent') IS NOT NULL").fetchone() == (True,)
     assert snapshot(case) == before

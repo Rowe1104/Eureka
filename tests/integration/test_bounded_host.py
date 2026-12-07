@@ -25,12 +25,78 @@ from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_events import EventWorker
 from eureka.material_buckets import MATERIALS, QUARANTINE
+from eureka.orca_study import BridgeEvidence, OrcaStudyHost, sha256_text
 from eureka.private_bootstrap import install_project, source_version
 from eureka.private_config import PrivateConfig
 from eureka.research_reads import ResearchReads
 
 from .test_events import drain
 from .test_research_reads import credential
+
+
+def test_single_orca_turn_host(database: str, objects: tuple[S3Client, S3Client]) -> None:
+    config = enroll(database, "Observe the work performed on different local integer inputs")
+    ctx, goal = config.context("manager"), config.ref("goal")
+    host = OrcaStudyHost(database, MaterialStore(objects[1], QUARANTINE, MATERIALS))
+    drain(EventWorker(database))
+    view = host.command(ctx, goal, "open")
+    blocked = host.command(ctx, goal, "block")
+    assert blocked.study.turn.slots_consumed == 0 and blocked.study.detail.event == "waiting"
+    assert view.prompt is not None and sha256_text(view.prompt) == view.study.turn.request_sha256
+    proof = BridgeEvidence(
+        request_sha256=view.study.turn.request_sha256, account_ref="fixture", coverage_ref="a" * 64
+    )
+    reserved = host.command(ctx, goal, "reserve", proof)
+    with pytest.raises(Rejected, match="already_reserved"):
+        host.command(ctx, goal, "reserve", proof)
+    host.command(ctx, goal, "check")
+    response = Proposal(
+        question="Does the count change when the pair moves?",
+        explanation="A",
+        rival="B",
+        trial=Trial(length=5, order="adjacent_swap"),
+        predicted=5,
+        rival_predicted=10,
+        falsifier="A count different from five.",
+    ).model_dump_json()
+    turn = reserved.study.turn.model_dump(mode="json")
+    turn.update(
+        state="answered",
+        ended_at=datetime.now(UTC).isoformat(),
+        actual_model="test-double",
+        response_sha256=sha256_text(response),
+        turn_ref="test-turn",
+        thread_ref="test-thread",
+        confirmed_submissions=1,
+        stop_outcome="not_needed",
+    )
+    turn["usage"].update(input_tokens=12, output_tokens=4, incremental_cost=0)
+    done = BridgeEvidence.model_validate(
+        {**proof.model_dump(), "receipt": turn, "answer": response}
+    )
+    with pytest.raises(Rejected, match="answer_mismatch"):
+        host.command(ctx, goal, "finish", done.model_copy(update={"answer": "{}"}))
+    final = host.command(ctx, goal, "finish", done)
+    assert final == host.command(ctx, goal, "finish", done)
+    assert final.study.turn.slots_consumed == 1 and final.study.turn.usage.backend_requests is None
+    with pytest.raises(Rejected, match="closed"):
+        host.command(ctx, goal, "check")
+    with host.authorized(ctx) as db:
+        result = db.execute(
+            """SELECT payload#>>'{bounded_study,detail,event}' FROM research_version
+        WHERE project_id=%s AND record_id=%s ORDER BY revision""",
+            (ctx.project, final.study.run_ref),
+        ).fetchall()
+    assert [r[0] for r in result] == [
+        "observed",
+        "waiting",
+        "orca_turn",
+        "orca_turn",
+        "proposed",
+        "observed",
+        "judged",
+        "waiting",
+    ]
 
 
 class Double:
