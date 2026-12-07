@@ -1,5 +1,6 @@
 """Preview release identity, artifact binding and interrupted activation."""
 
+import argparse
 import hashlib
 import importlib
 import io
@@ -87,3 +88,61 @@ def test_interrupted_replacement_restores_previous_release(
     preview.recover_switch(tmp_path, dict(active="old"))
     assert calls == [("new", "stop"), ("old", "up")]
     assert not (tmp_path / "switch.json").exists()
+
+
+def test_conflicted_pr_can_roll_back_and_marks_previous_build_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    for name in ("active", "previous"):
+        slot = tmp_path / name / "public"
+        slot.mkdir(parents=True)
+        (slot / "build.json").write_text(json.dumps({"freshness": "current"}))
+    (tmp_path / "state.json").write_text(json.dumps(dict(active="active", previous="previous")))
+    monkeypatch.setattr(
+        preview,
+        "get_pr",
+        lambda _: {
+            "state": "open",
+            "head": {"repo": {"full_name": preview.REPO}, "sha": "1" * 40},
+            "base": {"sha": "2" * 40},
+            "merge_commit_sha": None,
+        },
+    )
+    calls = []
+
+    def activate(root: Path, state: dict[str, Any], slot: Path, *, fresh: bool) -> dict[str, bool]:
+        calls.append((slot.name, fresh))
+        return {"activated": True}
+
+    monkeypatch.setattr(preview, "activate", activate)
+    preview.operate(argparse.Namespace(pr=63, command="rollback"), tmp_path)
+    assert calls == [("previous", False)]
+    assert json.loads((tmp_path / "active/public/build.json").read_text())["freshness"] == "stale"
+
+
+def test_unreferenced_failed_slot_is_reclaimed_without_touching_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    (tmp_path / "state.json").write_text(json.dumps(dict(active="good", previous="older")))
+    for name in ("good", "older", "failed"):
+        slot = tmp_path / name
+        slot.mkdir()
+        (slot / "owner.json").write_text(
+            json.dumps(dict(project=f"eureka-preview-{tmp_path.name}-{name}", candidate="1" * 40))
+        )
+        (slot / "preview.env").touch()
+    calls = []
+
+    def stack(slot: Path, *args: str) -> None:
+        calls.append((slot.name, args))
+
+    monkeypatch.setattr(preview, "stack", stack)
+    monkeypatch.setattr(preview, "run", lambda *args, **kwargs: "")
+    preview.prune_slots(tmp_path)
+    assert calls == [("failed", ("--profile", "*", "down", "--volumes"))]
+    assert not (tmp_path / "failed").exists()
+    assert (tmp_path / "good").is_dir() and (tmp_path / "older").is_dir()

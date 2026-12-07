@@ -52,8 +52,8 @@ def get_pr(pr: int) -> dict[str, Any]:
     return json.loads(gh_api(f"pulls/{pr}"))
 
 
-def identity(pr: dict[str, Any]) -> dict[str, str]:
-    if pr["state"] != "open" or pr["head"]["repo"]["full_name"] != REPO:
+def identity(pr: dict[str, Any]) -> dict[str, str] | None:
+    if pr["state"] != "open" or (pr["head"].get("repo") or {}).get("full_name") != REPO:
         raise ValueError("Preview requires an open, trusted same-repository PR")
     ids = dict(
         source_head_sha=pr["head"]["sha"],
@@ -61,9 +61,9 @@ def identity(pr: dict[str, Any]) -> dict[str, str]:
         tested_candidate_sha=pr["merge_commit_sha"],
     )
     if not all(isinstance(s, str) and SHA.fullmatch(s) for s in ids.values()):
-        raise ValueError("GitHub has no merge candidate for the PR")
+        return None
     if ids["tested_candidate_sha"] == ids["source_head_sha"]:
-        raise ValueError("Source-only checkout cannot be deployed")
+        return None
     return ids
 
 
@@ -253,7 +253,7 @@ def prepare(
             "recovery",
         )
     except BaseException:
-        stack(slot, "down", "--volumes")
+        stack(slot, "--profile", "*", "down", "--volumes")
         raise
     return slot
 
@@ -445,6 +445,42 @@ def recover_switch(root: Path, state: dict[str, Any]) -> None:
     journal.unlink()
 
 
+def remove_slot(slot: Path) -> None:
+    owner = json.loads((slot / "owner.json").read_text())
+    if owner["project"] != f"eureka-preview-{slot.parent.name}-{slot.name}" or not SHA.fullmatch(
+        owner["candidate"]
+    ):
+        raise ValueError("Cleanup ownership mismatch")
+    if (slot / "preview.env").exists():
+        stack(slot, "--profile", "*", "down", "--volumes")
+    for kind in ("volume", "network"):
+        remaining = run(
+            *DOCKER,
+            kind,
+            "ls",
+            "-q",
+            "--filter",
+            "label=com.docker.compose.project=" + owner["project"],
+            capture=True,
+        )
+        if remaining:
+            raise RuntimeError(f"Preview cleanup left owned {kind} resources: {remaining}")
+    for component in ("runtime", "web"):
+        tag = f"{owner['project']}-{component}:{owner['candidate']}"
+        if run(*DOCKER, "image", "ls", "-q", tag, capture=True):
+            run(*DOCKER, "image", "rm", tag)
+    shutil.rmtree(slot)
+
+
+def prune_slots(root: Path) -> None:
+    # Reload the committed pointer before cleanup, including after an interrupted promotion.
+    statefile = root / "state.json"
+    keep = set(json.loads(statefile.read_text()).values()) if statefile.exists() else set()
+    for marker in root.glob("*/owner.json"):
+        if marker.parent.name not in keep:
+            remove_slot(marker.parent)
+
+
 def operate(args: argparse.Namespace, root: Path) -> None:
     statefile = root / "state.json"
     state = json.loads(statefile.read_text()) if statefile.exists() else {}
@@ -469,26 +505,14 @@ def operate(args: argparse.Namespace, root: Path) -> None:
         if pr["state"] != "closed":
             raise ValueError("Cleanup requires a closed PR")
         for marker in root.glob("*/owner.json"):
-            slot = marker.parent
-            if (slot / "preview.env").exists():
-                stack(slot, "down", "--volumes")
-            owner = json.loads(marker.read_text())
-            if owner["project"] != f"eureka-preview-{args.pr}-{slot.name}" or not SHA.fullmatch(
-                owner["candidate"]
-            ):
-                raise ValueError("Cleanup ownership mismatch")
-            for component in ("runtime", "web"):
-                tag = f"{owner['project']}-{component}:{owner['candidate']}"
-                if run(*DOCKER, "image", "ls", "-q", tag, capture=True):
-                    run(*DOCKER, "image", "rm", tag)
-            shutil.rmtree(slot)
+            remove_slot(marker.parent)
         statefile.unlink(missing_ok=True)
         print("Closed PR preview removed")
         return
     ids = identity(pr)
     if current:
         facts = json.loads((current / "public/build.json").read_text())
-        fresh = all(facts[k] == v for k, v in ids.items())
+        fresh = ids is not None and all(facts[k] == v for k, v in ids.items())
         set_freshness(current, fresh)
     if args.command == "status":
         if not current:
@@ -499,18 +523,27 @@ def operate(args: argparse.Namespace, root: Path) -> None:
             raise ValueError("No previously verified release")
         slot = root / state["previous"]
         past = json.loads((slot / "public/build.json").read_text())
-        result = activate(root, state, slot, fresh=all(past[k] == v for k, v in ids.items()))
+        result = activate(
+            root, state, slot, fresh=ids is not None and all(past[k] == v for k, v in ids.items())
+        )
     elif current and fresh:
         result = activate(root, state, current, fresh=True)
     else:
+        if ids is None:
+            raise ValueError("GitHub has no verified merge candidate for this PR")
         if not args.run:
             raise ValueError("Supply --run with the successful candidate Quality Gate run ID")
         verify_gate(args.pr, args.run, ids)
-        slot = prepare(root, args.pr, ids, args.port, args.run, args.work_package)
-        if identity(get_pr(args.pr)) != ids:
-            stack(slot, "stop")
-            raise ValueError("PR changed during build; active preview was preserved")
-        result = activate(root, state, slot, fresh=True)
+        prune_slots(root)
+        try:
+            slot = prepare(root, args.pr, ids, args.port, args.run, args.work_package)
+            if identity(get_pr(args.pr)) != ids:
+                raise ValueError("PR changed during build; active preview was preserved")
+            result = activate(root, state, slot, fresh=True)
+        finally:
+            # A failed recovery may still need both slots named in its durable journal.
+            if not (root / "switch.json").exists():
+                prune_slots(root)
     print(json.dumps(result, indent=2))
 
 
@@ -533,9 +566,9 @@ def watch(args: argparse.Namespace, root: Path) -> None:
                 state = json.loads((root / "state.json").read_text())
                 current = root / state["active"]
                 facts = json.loads((current / "public/build.json").read_text())
-                fresh = all(facts[k] == v for k, v in ids.items())
+                fresh = ids is not None and all(facts[k] == v for k, v in ids.items())
                 set_freshness(current, fresh)
-                if not fresh:
+                if not fresh and ids is not None:
                     runs = json.loads(
                         gh_api(
                             "actions/workflows/quality.yml/runs?event=pull_request&status=success&head_sha="
