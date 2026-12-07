@@ -37,6 +37,8 @@ const {
   referencesTo,
   sameRecord,
 } = await import("../app/foundation-reads.ts");
+const { boundedStudyFor, hasBoundedStudy } =
+  await import("../app/bounded-study.ts");
 hooks.deregister();
 
 const version = (kind, ref, revision, extra = {}) => ({
@@ -394,4 +396,148 @@ test("fails closed on malformed discovery details", async () => {
       /INVALID_RESPONSE/,
     );
   }
+});
+
+const bounded = (ref, detail, previous_version_ref = null, permission = {}) => {
+  const record = context(ref);
+  return {
+    ...record,
+    payload: {
+      ...record.payload,
+      bounded_study: {
+        schema_version: "bounded-study@1",
+        subject: "integer-insertion-sort@1",
+        run_ref: "run",
+        previous_version_ref,
+        round_number: 0,
+        permission,
+        detail,
+      },
+    },
+  };
+};
+
+test("keeps exact event history, actual observations and competing predictions on authorized pages", async () => {
+  const trial = { length: 4, order: "descending" };
+  const actual = { trial, comparisons: 6 };
+  const proposal = {
+    question: "How many comparisons does a descending order require?",
+    explanation: "Each pair is compared",
+    rival: "Only adjacent pairs are compared",
+    predicted: 6,
+    rival_predicted: 3,
+    trial,
+    falsifier: "A different measured comparison count",
+  };
+  const observed = bounded("observation", {
+    event: "observed",
+    observations: [actual],
+  });
+  const judged = bounded(
+    "judgment",
+    {
+      event: "judged",
+      judgment: { proposal, actual, verdict: "primary_only" },
+    },
+    observed.version_ref,
+  );
+  const data = await readFoundation(
+    async (_view, input) =>
+      input.cursor ? page([observed]) : page([judged], "older"),
+    "project",
+    "goal",
+    1,
+    "observation",
+    signal(),
+  );
+  const result = boundedStudyFor(data.records.get("judgment"));
+  assert.equal(result.previous_version_ref, "observation");
+  assert.equal(result.proposal.question, proposal.question);
+  assert.equal(result.proposal.predicted, 6);
+  assert.equal(result.proposal.rival_predicted, 3);
+  assert.equal(result.verdict, "primary_only");
+  assert.deepEqual(result.actual, { ...trial, comparisons: 6 });
+  assert.deepEqual(
+    boundedStudyFor(data.records.get("observation")).observations,
+    [result.actual],
+  );
+});
+
+test("distinguishes source, missing usage, unknown cost and explicit zero usage", () => {
+  const permission = {
+    authority: "C1-129",
+    status: "engineering_only",
+    calls_used: 0,
+    call_limit: 8,
+    time_limit_seconds: 1800,
+    deadline: "2026-12-07T00:30:00Z",
+  };
+  const wait = (receipt) =>
+    boundedStudyFor(
+      bounded(
+        "wait",
+        {
+          event: "waiting",
+          reason: "Usage needs reconciliation",
+          restart_condition: "Reconcile the request",
+          receipt,
+        },
+        "judgment",
+        permission,
+      ),
+    );
+  const unknown = wait({
+    request_ref: "request",
+    channel: "product_gpt",
+    disposition: "unknown",
+    incremental_cost: 0,
+    private_input: "must never be presented",
+  });
+  assert.deepEqual(unknown.permission, { ...permission, grant_ref: undefined });
+  assert.equal(unknown.receipt.channel, "product_gpt");
+  assert.equal(unknown.receipt.disposition, "unknown");
+  assert.equal(unknown.receipt.incremental_cost, undefined);
+  assert.equal(unknown.receipt.input_tokens, undefined);
+  assert.equal(Object.hasOwn(unknown.receipt, "private_input"), false);
+  assert.equal(unknown.waiting.restart_condition, "Reconcile the request");
+  const unsent = wait({
+    channel: "product_gpt",
+    disposition: "not_sent",
+    incremental_cost: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+  });
+  assert.equal(unsent.receipt.disposition, "not_sent");
+  assert.equal(unsent.receipt.incremental_cost, 0);
+  assert.equal(unsent.receipt.input_tokens, 0);
+  const engineering = wait({
+    channel: "engineering_double",
+    disposition: "settled",
+    provider_receipt_ref: "provider",
+    incremental_cost: 0,
+  });
+  assert.equal(engineering.receipt.channel, "engineering_double");
+  assert.equal(engineering.receipt.provider_receipt_ref, "provider");
+});
+
+test("preserves legacy and incomplete records without treating missing details as zero", () => {
+  const legacy = context("legacy");
+  assert.equal(hasBoundedStudy(legacy), false);
+  assert.equal(boundedStudyFor(legacy), undefined);
+  const partial = bounded("partial", { event: "waiting" }, null, {
+    calls_used: null,
+    deadline: null,
+  });
+  const result = boundedStudyFor(partial);
+  assert.equal(result.event, "waiting");
+  assert.equal(result.permission.calls_used, undefined);
+  assert.equal(result.permission.deadline, undefined);
+  assert.equal(result.waiting.restart_condition, undefined);
+  assert.equal(result.receipt, undefined);
+  partial.payload.bounded_study = {
+    schema_version: "future",
+    internal: "hidden",
+  };
+  assert.equal(hasBoundedStudy(partial), true);
+  assert.equal(boundedStudyFor(partial), undefined);
 });
