@@ -225,6 +225,8 @@ class PostgresResearchFoundation(PostgresAuthority):
     def append_manifest_receipt(
         self, ctx: CommandContext, manifest_version_ref: UUID, receipt: ManifestReceipt
     ) -> UUID:
+        if receipt.counter_result is not None:
+            raise Rejected("host_counter_analysis_required")
         return self._append(ctx, manifest_version_ref, receipt, None)
 
     def retract_research_version(self, ctx: CommandContext, version_ref: UUID, reason: str) -> UUID:

@@ -232,7 +232,10 @@ def manifest_digest(
     *,
     failure_visibility: bool = False,
     method_trial: bool = False,
+    mechanism: bool = False,
 ) -> str:
+    if mechanism and study is not None:
+        return _digest(["counter-intervention@1", study.model_dump(), action_limit, RULES])
     if failure_visibility:
         return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
     if study is None:
@@ -251,6 +254,7 @@ def install_project(
     action_limit: int,
     failure_visibility: bool,
     method_trial: bool,
+    mechanism: bool = False,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -282,6 +286,7 @@ def install_project(
                 action_limit,
                 failure_visibility=failure_visibility,
                 method_trial=method_trial,
+                mechanism=mechanism,
             ),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
@@ -330,6 +335,7 @@ def install_project(
             action_limit,
             source_version,
             method_trial=method_trial,
+            mechanism=mechanism,
         )
     created = commands.create_goal(config.context("manager", "create goal"), goal)
     if method_trial:
@@ -342,9 +348,10 @@ def install_project(
                 config.ref("study/source"),
             ),
         )
-    commands.mark_window_due(
-        config.context("manager", "initial window", 1), goal.id, SUBJECT, WINDOW, created
-    )
+    if not mechanism:
+        commands.mark_window_due(
+            config.context("manager", "initial window", 1), goal.id, SUBJECT, WINDOW, created
+        )
     scanner = config.context("scanner")
     db.execute(
         """INSERT INTO recovery_binding(project_id,actor_id,grant_id,consent_version,global_generation,project_generation)
@@ -437,8 +444,9 @@ def bootstrap(
     method_trial: bool = False,
     resource_admin: bool = False,
     wp01_preview: bool = False,
+    wp03_preview: bool = False,
 ) -> UUID:
-    if wp01_preview:
+    if wp01_preview or wp03_preview:
         from eureka.private_runtime import PreviewBuild
 
         if (
@@ -450,8 +458,15 @@ def bootstrap(
         build = PreviewBuild.model_validate_json(
             Path("/run/eureka-preview/build.json").read_bytes()
         )
-        if build.work_package != "WP-01" or build.freshness != "current":
+        if (
+            build.work_package != ("WP-03" if wp03_preview else "WP-01")
+            or build.freshness != "current"
+        ):
             raise Rejected("synthetic_preview_required")
+    if wp03_preview:
+        if method_trial or failure_visibility or wp01_preview or action_limit != 2:
+            raise Rejected("counter_preview_conflict")
+        action_limit = 300
     if method_trial and (study is None or study.comparable or failure_visibility):
         raise Rejected("configuration_lab_requires_synthetic_gap")
     if failure_visibility:
@@ -463,7 +478,7 @@ def bootstrap(
         db.execute("SELECT pg_advisory_xact_lock(208028)")
         lineage, phase = _one(db.execute("SELECT lineage,phase FROM recovery_control"))
         existing = db.execute("SELECT id FROM project").fetchall()
-        if wp01_preview and existing:
+        if (wp01_preview or wp03_preview) and existing:
             raise Rejected("fresh_authorized_preview_required")
         if phase != "live" or len(existing) > 1:
             raise Rejected("private_installation_not_fresh")
@@ -532,11 +547,12 @@ def bootstrap(
             action_limit,
             failure_visibility,
             method_trial,
+            mechanism=wp03_preview,
         )
-        if wp01_preview:
+        if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
 
-            install_preview_code(db, config)
+            install_preview_code(db, config, mechanism=wp03_preview)
         return installed
 
 
@@ -553,6 +569,9 @@ def main() -> None:
             "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
+        parser.add_argument(
+            "--wp03-preview", action="store_true", help="seed a fresh WP-03 Preview"
+        )
         parser.add_argument(
             "--wp01-preview", action="store_true", help="seed a fresh WP-01 Preview"
         )
@@ -574,6 +593,7 @@ def main() -> None:
             method_trial=args.configuration_lab,
             resource_admin=args.resource_admin,
             wp01_preview=args.wp01_preview,
+            wp03_preview=args.wp03_preview,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:
