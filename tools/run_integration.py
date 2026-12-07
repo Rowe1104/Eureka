@@ -19,6 +19,7 @@ from time import monotonic
 from uuid import uuid4
 
 import pytest
+from _pytest.junitxml import mangle_test_address
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
@@ -376,6 +377,7 @@ def run_suite(
     *,
     groups: Sequence[str] = (),
     diagnostics_dir: Path | None = None,
+    write_coverage: Path | None = None,
 ) -> int:
     started = monotonic()
     started_at = datetime.now(UTC).isoformat()
@@ -383,6 +385,17 @@ def run_suite(
     run_id = uuid4().hex[:8]
     partition = collect_partition(targets)
     planned_isolated = partition.isolated if run_isolated else ()
+    credited: dict[str, str] = {}
+    if write_coverage is not None:
+        if phase != "write" or groups:
+            raise ValueError("Component coverage is only valid for the L2 write phase")
+        coverage = json.loads(write_coverage.read_text())["covered"]
+        credited = {node: coverage[node] for node in planned_isolated if node in coverage}
+        planned_isolated = tuple(node for node in planned_isolated if node not in credited)
+        print(
+            f"L2 write coverage: {len(credited)} exact isolated node IDs passed in L1; {partition.total - len(credited)} remain",
+            flush=True,
+        )
     skipped_isolated = 0 if run_isolated else len(partition.isolated)
     parallel_isolated, lock_heavy_isolated = split_lock_heavy_isolated(planned_isolated)
     shards = build_shards(parallel_isolated, workers)
@@ -414,6 +427,7 @@ def run_suite(
         sampler.start()
 
     results: list[GroupResult] = []
+    observed_nodes: dict[str, str] = {}
     env_overrides = {"EUREKA_TEST_RUN_ID": run_id}
     integrity_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="eureka-integration-") as tmpdir:
@@ -487,8 +501,26 @@ def run_suite(
         finally:
             if diagnostics_dir is not None:
                 diagnostics_dir.mkdir(parents=True, exist_ok=True)
+                collected = {}
+                for node in (*partition.serial, *partition.isolated):
+                    address = mangle_test_address(node)
+                    collected[(".".join(address[:-1]), address[-1])] = node
                 for xml_file in tmp.glob("*.xml"):
                     try:
+                        for case in ET.parse(xml_file).iter("testcase"):
+                            node = collected.get((case.get("classname"), case.get("name")))
+                            if node is None or node in observed_nodes:
+                                integrity_errors.append("Unexpected or duplicated JUnit node")
+                                continue
+                            outcome = next(
+                                (
+                                    tag
+                                    for tag in ("failure", "error", "skipped")
+                                    if case.find(tag) is not None
+                                ),
+                                "passed",
+                            )
+                            observed_nodes[node] = outcome
                         export_junit(xml_file, diagnostics_dir / xml_file.name)
                     except (ET.ParseError, OSError) as exc:
                         integrity_errors.append(f"JUnit export failed: {exc}")
@@ -591,6 +623,8 @@ def run_suite(
             "duration_s": round(elapsed, 3),
             "collected": partition.total,
             "executed": total_tests,
+            "credited": credited,
+            "node_outcomes": observed_nodes,
             "passed": total_passed,
             "skipped": total_skipped,
             "failed": total_failures,
@@ -646,6 +680,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional directory to write JUnit XMLs and structured JSON summary.",
     )
+    parser.add_argument("--write-coverage", type=Path)
     parser.add_argument(
         "targets",
         nargs="*",
@@ -668,6 +703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workers,
             groups=selected_groups,
             diagnostics_dir=args.diagnostics_dir,
+            write_coverage=args.write_coverage,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)

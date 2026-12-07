@@ -15,6 +15,17 @@ test_stack=(docker compose --env-file .env.test.example -f compose.yaml -p "$tes
 dev_stack=(docker compose --env-file .env.example -f compose.yaml -f compose.override.yaml -p "$dev_project")
 private_pid=
 diagnostics=${EUREKA_CI_DIAGNOSTICS:-}
+selection=${EUREKA_COMPOSE_SELECTION:-}
+science_groups=(study method visibility)
+if [[ -n $selection ]]; then
+  # Command substitution propagates JSON and input errors with errexit.
+  selected=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["scenarios"]; print(" ".join(k for k in ("study","method","visibility") if s[k]["selected"]))' "$selection")
+  read -ra science_groups <<< "$selected"
+  if [[ $lane == science && ${#science_groups[@]} == 0 ]]; then
+    echo "No research scenario has a dependency in this diff; see compose-inputs.json"
+    exit 0
+  fi
+fi
 if [[ -n $diagnostics ]]; then
   mkdir -p "$diagnostics"
   date -u +'%FT%TZ' > "$diagnostics/started.txt"
@@ -29,6 +40,10 @@ run_suite() {
     sudo chown 65532 "$diagnostics/$phase"
     opts=(-v "$diagnostics/$phase:/evidence")
     args=(--diagnostics-dir /evidence)
+  fi
+  if [[ $phase == write && -n $selection ]]; then
+    opts+=(-v "$selection:/run/compose-inputs.json:ro")
+    args+=(--write-coverage /run/compose-inputs.json)
   fi
   "$@" run --rm "${opts[@]}" -e EUREKA_SMOKE_PHASE="$phase" verify python tools/run_integration.py "${args[@]}" tests/integration
 }
@@ -100,10 +115,15 @@ echo "Acceptance images ready in $((SECONDS - build_started))s"
 
 if [[ $lane != phases ]]; then
   study_started=$SECONDS
-  bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev"
-  bash tools/check_method_pilot_compose.sh "$test_project-python:dev" "$test_project-web:dev"
-  for scenario in complete timeout failed; do
-    bash tools/check_visibility_compose.sh "$test_project-python:dev" "$scenario"
+  for group in "${science_groups[@]}"; do
+    case "$group" in
+      study) bash tools/check_study_compose.sh "$test_project-python:dev" "$test_project-web:dev" ;;
+      method) bash tools/check_method_pilot_compose.sh "$test_project-python:dev" "$test_project-web:dev" ;;
+      visibility)
+        for scenario in complete timeout failed; do
+          bash tools/check_visibility_compose.sh "$test_project-python:dev" "$scenario"
+        done ;;
+    esac
   done
   echo "Study acceptance completed in $((SECONDS - study_started))s"
 fi
