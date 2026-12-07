@@ -7,8 +7,15 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from eureka import paired_counter
-from eureka.dare.domain.authority import Rejected, Scope
-from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
+from eureka.dare.domain.authority import CommandContext, Rejected, Scope
+from eureka.dare.domain.claims import (
+    AnalysisMode,
+    Assessment,
+    JudgmentDisposition,
+    JudgmentSpec,
+    KnowledgeSpec,
+)
+from eureka.dare.foundation_refs import discovery_knowledge
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_publications import PostgresPublications
@@ -40,6 +47,7 @@ def exercise_formal_support(
     unit: Link,
     hypothesis: Link,
     code: CodeSnapshot,
+    selected: CommandContext,
 ) -> None:
     ctx, goal = case.ctx, case.goal.id
     claims = PostgresClaims(database)
@@ -227,6 +235,18 @@ def exercise_formal_support(
         return claims.append_judgment(next_command(reviewer, 0), spec).judgment_ref
 
     judgment = judge(None)
+    knowledge = claims.record_knowledge(
+        next_command(ctx, 0),
+        KnowledgeSpec(claim, "public synthesis", "synthetic", (case.source,), judgment_id=judgment),
+    )
+    with kernel._authorized(ctx, Scope.RESEARCH_READ) as (db, _, _):
+        _, closure = discovery_knowledge(db, ctx, goal, (knowledge.revision_ref,))
+        assert code.artifact_ref in closure
+    with (
+        pytest.raises(Rejected, match="material_scope"),
+        kernel._authorized(selected, Scope.RESEARCH_READ) as (db, _, _),
+    ):
+        discovery_knowledge(db, selected, goal, (knowledge.revision_ref,))
     with pytest.raises(Rejected, match="claim_version_mismatch"):
         judge(judgment)
     with psycopg.connect(database) as db:

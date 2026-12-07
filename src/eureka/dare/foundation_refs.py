@@ -12,6 +12,7 @@ from eureka.dare.research_foundation import (
     REQUIRED_LINKS,
     ContextManifest,
     EvidenceProfile,
+    KnowledgeInput,
     Program,
     ResearchDraft,
     ResearchFinding,
@@ -34,6 +35,26 @@ def readable(db: Connection, ctx: CommandContext, ids: Iterable[UUID]) -> bool:
             raise
         return False
     return True
+
+
+def require_visible_goal(db: Connection, ctx: CommandContext, goal: UUID) -> None:
+    sources = db.execute(
+        "SELECT DISTINCT source_id FROM planned_window WHERE (project_id,goal_id)=(%s,%s)",
+        (ctx.project, goal),
+    ).fetchall()
+    if not any(readable(db, ctx, [source]) for (source,) in sources):
+        raise Rejected("material_scope")
+
+
+def version_ancestry(db: Connection, ctx: CommandContext, ref: UUID) -> tuple[bool, list[UUID]]:
+    (goal,) = _one(
+        db.execute(
+            "SELECT goal_ref FROM research_version WHERE (project_id,version_ref)=(%s,%s)",
+            (ctx.project, ref),
+        )
+    )
+    require_visible_goal(db, ctx, goal)
+    return ancestors(db, ctx.project, ref)
 
 
 def ancestors(db: Connection, project: UUID, ref: UUID) -> tuple[bool, list[UUID]]:
@@ -76,6 +97,62 @@ def _entity_sources(db: Connection, project: UUID, refs: list[UUID]) -> list[UUI
     return [ref for ref, kind, _ in rows if kind == "artifact"]
 
 
+def discovery_knowledge(
+    db: Connection, ctx: CommandContext, goal: UUID, refs: tuple[UUID, ...]
+) -> tuple[list[KnowledgeInput], list[UUID]]:
+    """Only project-public, unretracted exact knowledge and its permitted ancestry."""
+    if not refs:
+        return [], []
+    rows = db.execute(
+        """SELECT k.revision_id,k.scope,k.summary FROM knowledge_revision k JOIN claim_head h
+        ON (h.project_id,h.id)=(k.project_id,k.claim_id)
+        WHERE (k.project_id,h.goal_id)=(%s,%s) AND k.revision_id=ANY(%s)
+        AND k.visibility='public' AND NOT EXISTS (SELECT FROM knowledge_retraction r
+        WHERE (r.project_id,r.revision_id)=(k.project_id,k.revision_id))
+        AND NOT EXISTS (SELECT FROM publication_blocked b
+        WHERE (b.project_id,b.id)=(k.project_id,k.revision_id)) ORDER BY k.revision_id""",
+        (ctx.project, goal, list(refs)),
+    ).fetchall()
+    if len(rows) != len(refs):
+        raise Rejected("material_scope")
+    # A judgment's bound research manifest and the manifest's sources are separate from provenance_edge.
+    closure = db.execute(
+        """WITH RECURSIVE origins(id) AS (
+            SELECT unnest(%(refs)s::uuid[]) UNION
+            SELECT d.source FROM origins o JOIN research_dependency d
+            ON (d.project_id,d.consumer)=(%(project)s,o.id))
+        SELECT a.id,v.visibility FROM origins o
+        LEFT JOIN artifact_version a ON (a.project_id,a.id)=(%(project)s,o.id)
+        LEFT JOIN entity_version v ON (v.project_id,v.id)=(%(project)s,o.id)
+        ORDER BY o.id""",
+        dict(project=ctx.project, refs=list(refs)),
+    ).fetchall()
+    if any(visibility == "hidden" for _, visibility in closure):
+        raise Rejected("material_scope")
+    sources = [artifact for artifact, _ in closure if artifact is not None]
+    checked_sources(db, ctx, sources)
+    return [
+        KnowledgeInput(revision_ref=ref, scope=scope, summary=summary)
+        for ref, scope, summary in rows
+    ], sources
+
+
+def discovery_method(db: Connection, project: UUID, goal: UUID, method: UUID | None) -> bool:
+    return (
+        db.execute(
+            """SELECT 1 FROM approved_method a JOIN project cur ON (cur.id,cur.policy_id)=(a.project_id,a.policy_id)
+        JOIN research_goal g ON g.project_id=a.project_id
+        JOIN research_pack p ON (p.project_id,p.id)=(g.project_id,g.pack_id)
+        JOIN research_template t ON (t.project_id,t.policy_id,t.method_id)=(a.project_id,p.policy_id,a.id)
+        AND (t.task_type,t.protocol,t.phase,t.output_schema)=(p.baseline_type,a.protocol,a.phase,a.output_schema)
+        WHERE (a.project_id,a.id,g.id)=(%s,%s,%s)
+        AND (a.protocol,a.phase,a.output_schema)=(p.protocol,'pilot',p.output_schema)""",
+            (project, method, goal),
+        ).fetchone()
+        is not None
+    )
+
+
 def validate_draft(
     db: Connection, ctx: CommandContext, draft: ResearchDraft
 ) -> tuple[list[dict[str, str]], UUID | None]:
@@ -83,17 +160,13 @@ def validate_draft(
     claim_version: UUID | None = None
     project = ctx.project
     goal = draft.goal_ref
-    (goal_event,) = _one(
+    goal_event, goal_title = _one(
         db.execute(
-            "SELECT created_event FROM research_goal WHERE (project_id,id)=(%s,%s)", (project, goal)
+            "SELECT created_event,question FROM research_goal WHERE (project_id,id)=(%s,%s)",
+            (project, goal),
         )
     )
-    goal_sources = db.execute(
-        "SELECT DISTINCT source_id FROM planned_window WHERE (project_id,goal_id)=(%s,%s)",
-        (project, goal),
-    ).fetchall()
-    if not any(readable(db, ctx, [source]) for (source,) in goal_sources):
-        raise Rejected("material_scope")
+    require_visible_goal(db, ctx, goal)
     ids = list(draft.source_refs)
     if len(set(ids)) != len(ids) or len({link.version_ref for link in draft.links}) != len(
         draft.links
@@ -114,9 +187,27 @@ def validate_draft(
             raise Rejected("withdrawn_reference")
         ids.extend(inherited)
     entities: list[UUID] = []
+    if isinstance(payload, ContextManifest) and payload.discovery:
+        if payload.discovery.method_ref and not discovery_method(
+            db, project, goal, payload.discovery.method_ref
+        ):
+            raise Rejected("method_unavailable")
+        _, knowledge_sources = discovery_knowledge(
+            db, ctx, goal, payload.discovery.knowledge_versions
+        )
+        ids.extend(knowledge_sources)
     if isinstance(payload, Program):
         if draft.record_id != goal:
             raise Rejected("invalid_program")
+        if payload.goal_event_ref is not None and (
+            payload.goal_event_ref != goal_event
+            or payload.category != "primary"
+            or payload.account_refs
+            or payload.scope != goal_title.strip()
+            or draft.source_refs
+            or ctx.expected_version != 0
+        ):
+            raise Rejected("invalid_program_root")
         for account in payload.account_refs:
             _one(
                 db.execute(

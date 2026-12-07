@@ -7,7 +7,7 @@ from psycopg import Connection
 from eureka.dare.arp_access import Fields
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentSpec
-from eureka.dare.foundation_refs import ancestors, checked_sources
+from eureka.dare.foundation_refs import checked_sources, version_ancestry
 from eureka.dare.research_foundation import EvidenceProfile, ExperimentPlan, ResearchManifest
 
 
@@ -103,7 +103,7 @@ def check_foundation_support(
     if binding is None:
         raise Rejected("evidence_profile_required")
     manifest, data, profile_ref = binding
-    withdrawn, sources = ancestors(db, ctx.project, manifest)
+    withdrawn, sources = version_ancestry(db, ctx, manifest)
     checked_sources(db, ctx, sources)
     if withdrawn:
         raise Rejected("withdrawn_reference")

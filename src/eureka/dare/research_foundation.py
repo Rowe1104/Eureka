@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,39}$")]
+Integer = Annotated[int, Field(strict=True, ge=-1_000_000, le=1_000_000)]
+Features = Annotated[dict[Identifier, Integer], Field(min_length=1, max_length=8)]
 Texts = Annotated[tuple[Text, ...], Field(min_length=1, max_length=100)]
 Kind = Literal[
     "program",
@@ -31,6 +34,7 @@ class Program(Contract):
     scope: Text
     category: Literal["primary", "derived"]
     account_refs: tuple[UUID, ...] = Field(max_length=100)
+    goal_event_ref: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ResearchUnit(Contract):
@@ -43,6 +47,13 @@ class ResearchUnit(Contract):
 class Prediction(Contract):
     explanation: Text
     prediction: Text
+
+
+class Forecast(Contract):
+    effect: Literal["effect", "no_effect"] | None
+    predictions: dict[str, int]
+    alternative_predictions: tuple[dict[str, int], ...]
+    falsifiers: dict[str, int]
 
 
 class MechanismHypothesis(Contract):
@@ -63,12 +74,49 @@ class MechanismHypothesis(Contract):
     prior_difference: Text
     resources: Texts
     methods: Texts
+    forecast: Forecast | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def differentiates(self) -> Self:
         if any(alt.prediction == self.prediction for alt in self.alternatives):
             raise ValueError("each alternative needs a discriminating prediction")
         return self
+
+
+class DiscoveryBarrier(Contract):
+    category: Literal[
+        "theoretical_conflict",
+        "unobservable",
+        "unidentifiable",
+        "missing_method",
+        "resource_authorization",
+        "existing_research",
+    ]
+    reason: Text
+    restart_condition: Text
+
+
+class Condition(Contract):
+    id: Identifier
+    features: Features
+
+
+class KnowledgeInput(Contract):
+    revision_ref: UUID
+    scope: Text
+    summary: Text
+
+
+class Discovery(Contract):
+    engine_version: Text
+    mode: Literal["offline_synthetic"] = "offline_synthetic"
+    actual_cost: Literal[0] | None
+    status: Literal["candidate", "rejected", "waiting"]
+    barrier: DiscoveryBarrier | None
+    knowledge_versions: tuple[UUID, ...] = Field(default=(), max_length=32)
+    request_sha256: Digest
+    method_ref: UUID | None
+    conditions: tuple[Condition, ...] = Field(max_length=64)
 
 
 class ContextManifest(Contract):
@@ -82,6 +130,7 @@ class ContextManifest(Contract):
     visible_summary: Text
     exposure: Text
     limit: int = Field(strict=True, ge=1)
+    discovery: Discovery | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HypothesisReview(Contract):
@@ -265,9 +314,17 @@ class ResearchDraft(Contract):
     schema_version: Literal["1.0.0"] = "1.0.0"
     goal_ref: UUID
     record_id: UUID
-    source_refs: tuple[UUID, ...] = Field(min_length=1, max_length=100)
+    source_refs: tuple[UUID, ...] = Field(max_length=100)
     links: tuple[Link, ...] = Field(default=(), max_length=100)
     payload: Payload
+
+    @model_validator(mode="after")
+    def requires_provenance(self) -> Self:
+        if not self.source_refs and not (
+            isinstance(self.payload, Program) and self.payload.goal_event_ref is not None
+        ):
+            raise ValueError("a material source or an exact Program root event is required")
+        return self
 
 
 class ManifestReceipt(Contract):
