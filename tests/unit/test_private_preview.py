@@ -197,3 +197,29 @@ def test_isolation_stops_only_control_after_partial_start(
     with pytest.raises(RuntimeError, match="partial startup"):
         preview.isolation(current, control)
     assert calls == [(control, "up"), (control, "stop")]
+
+
+def test_optional_slot_networks_preserve_service_topology_and_avoid_host_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    monkeypatch.delenv("EUREKA_PREVIEW_IPV4_POOL", raising=False)
+    preview.configure_networks(tmp_path)
+    target = tmp_path / "compose.networks.json"
+    assert not target.exists()
+    monkeypatch.setattr(preview, "run", lambda *a, **kw: '[{"dst":"default"},{"dst":"10.217.0.7"}]')
+    monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "10.217.0.0/23")
+    preview.configure_networks(tmp_path)
+    networks = json.loads(target.read_text())["networks"]
+    assert set(networks) == {"database", "storage", "vault", "frontend", "arp-ingress"}
+    assert {row["ipam"]["config"][0]["subnet"] for row in networks.values()} == {
+        f"10.217.1.{i}/27" for i in (0, 32, 64, 96, 128)
+    }
+    assert all(set(row) == {"ipam"} for row in networks.values())
+    monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "10.217.0.0/24")
+    with pytest.raises(ValueError, match="No unrouted"):
+        preview.configure_networks(tmp_path)
+    monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "8.8.8.0/24")
+    with pytest.raises(ValueError, match="RFC 1918"):
+        preview.configure_networks(tmp_path)

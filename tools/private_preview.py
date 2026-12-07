@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -57,7 +58,10 @@ def gh_api(path: str) -> bytes:
 
 
 def get_pr(pr: int) -> dict[str, Any]:
-    return json.loads(gh_api(f"pulls/{pr}"))
+    data = json.loads(gh_api(f"pulls/{pr}"))
+    if not isinstance(data, dict):
+        raise ValueError("Expected a GitHub pull request object")
+    return data
 
 
 def identity(pr: dict[str, Any]) -> dict[str, str] | None:
@@ -117,11 +121,42 @@ def write_json(path: Path, data: dict[str, Any], *, public: bool = False) -> Non
     os.replace(handle.name, path)
 
 
+def configure_networks(slot: Path) -> None:
+    """Optional host IPAM override; the exact five networks stay owned by the slot."""
+    configured = os.environ.get("EUREKA_PREVIEW_IPV4_POOL")
+    if not configured:
+        return
+    pool = ipaddress.IPv4Network(configured)
+    private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if not 16 <= pool.prefixlen <= 24 or not any(
+        pool.subnet_of(ipaddress.IPv4Network(block)) for block in private
+    ):
+        raise ValueError("Preview pool requires an RFC 1918 /16 through /24")
+    routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all", capture=True))
+    busy = [
+        ipaddress.IPv4Network(r["dst"], strict=False)
+        for r in routes
+        if r.get("dst") and r["dst"] not in {"default", "0.0.0.0/0"}
+    ]
+    for block in pool.subnets(new_prefix=24):
+        if any(block.overlaps(route) for route in busy):
+            continue
+        names = ("database", "storage", "vault", "frontend", "arp-ingress")
+        nets = {
+            name: {"ipam": {"config": [{"subnet": str(subnet)}]}}
+            for name, subnet in zip(names, block.subnets(new_prefix=27), strict=False)
+        }
+        write_json(slot / "compose.networks.json", {"networks": nets})
+        return
+    raise ValueError("No unrouted /24 remains in the configured Preview pool")
+
+
 def stack(slot: Path, *args: str, capture: bool = False) -> str:
     src = slot / "src"
     owner = json.loads((slot / "owner.json").read_text())
     if owner["project"] != f"eureka-preview-{slot.parent.name}-{slot.name}":
         raise ValueError("Preview ownership marker differs from its slot")
+    network_file = slot / "compose.networks.json"
     return run(
         *DOCKER,
         "compose",
@@ -135,6 +170,7 @@ def stack(slot: Path, *args: str, capture: bool = False) -> str:
         str(src / "compose.private.yaml"),
         "-f",
         str(src / "compose.preview.yaml"),
+        *(["-f", str(network_file)] if network_file.is_file() else []),
         *args,
         capture=capture,
     )
@@ -190,6 +226,7 @@ def prepare(
         slot / "owner.json",
         dict(project=project, port=port, run_id=run_id, candidate=ids["tested_candidate_sha"]),
     )
+    configure_networks(slot)
     src = slot / "src"
     src.mkdir()
     extract_candidate(gh_api("tarball/" + ids["tested_candidate_sha"]), src)
