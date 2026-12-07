@@ -46,21 +46,29 @@ def upgrade() -> None:
         );
     """)
     op.execute("""
+        CREATE TRIGGER invalidate_research_withdrawal_snapshot AFTER INSERT ON research_append
+          FOR EACH ROW WHEN (NEW.operation='withdraw') EXECUTE FUNCTION invalidate_publication_snapshot();
         ALTER VIEW publication_blocked RENAME TO publication_legacy_blocked;
         CREATE VIEW publication_blocked WITH (security_invoker=true) AS
         WITH RECURSIVE dependencies(project_id,consumer,source) AS (
             SELECT v.project_id,v.version_ref,(l->>'version_ref')::uuid FROM research_version v
               CROSS JOIN LATERAL jsonb_array_elements(v.links) l
+            UNION ALL SELECT v.project_id,v.version_ref,(v.payload->>f)::uuid FROM research_version v
+              CROSS JOIN unnest(ARRAY['knowledge_version_ref','claim_version_ref','analysis_ref','snapshot_ref']) f
+              WHERE v.payload->>f IS NOT NULL
+            UNION ALL SELECT v.project_id,v.version_ref,(s->>'id')::uuid FROM research_version v
+              CROSS JOIN LATERAL jsonb_array_elements(v.source_refs) s
             UNION ALL SELECT project_id,judgment_ref,manifest_ref FROM research_support
             UNION ALL SELECT project_id,from_version_id,to_version_id FROM provenance_edge
               WHERE kind NOT IN ('supersedes','reopens')
             UNION ALL SELECT j.project_id,c.version_ref,j.id FROM evidence_judgment j JOIN claim_revision c
               ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
         ), impacted(project_id,id) AS (
-            SELECT project_id,version_ref FROM research_append WHERE operation='withdraw'
+            (SELECT project_id,version_ref FROM research_append WHERE operation='withdraw'
+             UNION SELECT * FROM publication_legacy_blocked)
             UNION SELECT d.project_id,d.consumer FROM impacted i JOIN dependencies d
               ON (d.project_id,d.source)=(i.project_id,i.id)
-        ) SELECT * FROM publication_legacy_blocked UNION SELECT * FROM impacted;
+        ) SELECT * FROM impacted;
         DO $$ BEGIN EXECUTE 'GRANT SELECT ON publication_blocked TO ' ||
             quote_ident('eureka_kernel_'||(SELECT oid FROM pg_database WHERE datname=current_database()));
         END $$;

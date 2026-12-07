@@ -48,14 +48,11 @@ def ancestors(db: Connection, project: UUID, ref: UUID) -> tuple[bool, list[UUID
             JOIN research_version parent ON parent.project_id=%s
                 AND parent.version_ref=(link->>'version_ref')::uuid
         )
-        SELECT coalesce(bool_or(EXISTS(SELECT FROM research_append w
-            WHERE (w.project_id,w.version_ref)=(c.project_id,c.version_ref) AND w.operation='withdraw')
-            OR EXISTS (SELECT FROM knowledge_retraction k WHERE k.project_id=c.project_id AND
-                k.revision_id=(c.payload->>'knowledge_version_ref')::uuid)),false),
+        SELECT EXISTS(SELECT FROM publication_blocked WHERE (project_id,id)=(%s,%s)),
             coalesce(array_agg(DISTINCT (s->>'id')::uuid) FILTER (WHERE s IS NOT NULL),'{}'::uuid[])
         FROM chain c LEFT JOIN LATERAL jsonb_array_elements(c.source_refs) s ON true
     """,
-            (project, ref, project),
+            (project, ref, project, project, ref),
         )
     )
 
@@ -136,14 +133,15 @@ def validate_draft(
             )
             ids.extend(UUID(source["id"]) for source in package.get("source_versions", []))
     if isinstance(payload, ContextManifest) and payload.event_ref != goal_event:
-        _one(
+        (versions,) = _one(
             db.execute(
-                """SELECT 1 FROM domain_event e JOIN research_proposal p
-            ON (p.project_id,p.id)=(e.project_id,e.aggregate_id)
-            WHERE (e.project_id,p.goal_id,e.id)=(%s,%s,%s)""",
+                """
+            SELECT p.source_versions FROM research_proposal p
+            WHERE (p.project_id,p.goal_id)=(%s,%s) AND %s IN (p.received,p.decided)""",
                 (project, goal, payload.event_ref),
             )
         )
+        ids.extend(UUID(source["id"]) for source in versions)
     if isinstance(payload, EvidenceProfile):
         ver, claim_scope = _one(
             db.execute(
@@ -172,6 +170,7 @@ def validate_draft(
                     (project, goal, payload.snapshot_ref),
                 )
             )
+            entities.append(payload.snapshot_ref)
     if isinstance(payload, ResearchFinding):
         for ref, query in (
             (
@@ -209,5 +208,10 @@ def validate_draft(
                 )
             )
             entities.append(judgment)
+    if db.execute(
+        "SELECT FROM publication_blocked WHERE project_id=%s AND id=ANY(%s) LIMIT 1",
+        (project, entities),
+    ).fetchone():
+        raise Rejected("withdrawn_reference")
     ids.extend(_entity_sources(db, project, entities))
     return checked_sources(db, ctx, ids), claim_version

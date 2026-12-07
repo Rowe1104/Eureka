@@ -195,7 +195,9 @@ def reopen(
     return ops.resume_all(apply, approval, ledger)
 
 
-@pytest.mark.parametrize("snapshot_stage", ["published", "reviewed", "judged"])
+@pytest.mark.parametrize(
+    "snapshot_stage", ["published", "reviewed", "judged", "research_withdrawn"]
+)
 def test_old_pair_keeps_denials(
     snapshot_stage: str,
     database: str,
@@ -312,6 +314,24 @@ def test_old_pair_keeps_denials(
         if snapshot_stage != "published":
             publish(database, replace(publisher, global_generation=2), ref, call)
         current = replace(ctx, global_generation=2)
+        if snapshot_stage == "research_withdrawn":
+            PostgresResearchFoundation(
+                database, MaterialStore(objects[1], QUARANTINE, MATERIALS)
+            ).retract_research_version(
+                next_command(current, 0), study_version, "synthetic withdrawal"
+            )
+            ops.stop_all(next_command(replace(operator, global_generation=2), 2), ledger)
+            incident = retire(database, ledger)
+            with pytest.raises(Rejected, match="snapshot_inventory_mismatch"):
+                recover(pair, target, restored, ledger, incident, material_reader=material_reader)
+            with psycopg.connect(target) as db, psycopg.connect(ledger.vault) as journal:
+                assert db.execute(
+                    "SELECT phase,state FROM recovery_control,global_gate"
+                ).fetchone() == ("loading", "stopped")
+                assert journal.execute("SELECT count(*) FROM deny_vault.activation").fetchone() == (
+                    0,
+                )
+            return
         assert ops.current_policy(replace(victim, global_generation=2))
         later = Consent(
             uuid4(), victim.actor, 1, (Scope.READ,), datetime.now(UTC) + timedelta(minutes=5)

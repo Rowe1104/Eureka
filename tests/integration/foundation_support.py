@@ -11,6 +11,7 @@ from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
 from eureka.dare.postgres import _digest
 from eureka.dare.postgres_claims import PostgresClaims
+from eureka.dare.postgres_publications import PostgresPublications
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_research_foundation import PostgresResearchFoundation
 from eureka.dare.research_foundation import (
@@ -25,6 +26,7 @@ from eureka.dare.research_foundation import (
 
 from .authority_support import actor, next_command
 from .test_confirmation import archive
+from .test_disaster_recovery import publish, review_publication
 from .test_research import Case, probe
 from .test_strategy_versioning import grant
 
@@ -153,7 +155,13 @@ def exercise_formal_support(
         kernel.freeze_research_manifest(next_command(ctx, 0), draft(manifest, exp_link, strict))
     with pytest.raises(Rejected, match="claim_version_mismatch"):
         add(profile.model_copy(update={"claim_version_ref": uuid4()}), exp_link)
-    profile_link = add(profile, exp_link)
+    profile_author = grant(database, ctx, Scope.ADMIN)
+    profile_link = Link(
+        role=profile.kind,
+        version_ref=kernel.record_research_version(
+            next_command(profile_author, 0), draft(profile, exp_link)
+        ),
+    )
     manifest_ref = kernel.freeze_research_manifest(
         next_command(ctx, 0), draft(manifest, exp_link, profile_link)
     )
@@ -224,8 +232,31 @@ def exercise_formal_support(
             "SELECT manifest_ref FROM research_support WHERE judgment_ref=%s", (judgment,)
         ).fetchone() == (manifest_ref,)
         assert not db.execute("SELECT FROM publication_blocked WHERE id=%s", (judgment,)).fetchall()
+    release_reviewer = grant(database, ctx, Scope.PUBLICATION_REVIEW)
+    release_owner = grant(database, ctx, Scope.PUBLICATION_APPROVE, Scope.RESEARCH_READ)
+    contributor_peer = grant(database, ctx, Scope.PUBLICATION_REVIEW, Scope.PUBLICATION_APPROVE)
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE actor SET team_id=(SELECT team_id FROM actor WHERE id=%s) WHERE id=%s",
+            (profile_author.actor, contributor_peer.actor),
+        )
+        for member in (release_reviewer, release_owner, contributor_peer):
+            db.execute(
+                "INSERT INTO publication_human VALUES (%s,%s,%s)",
+                (ctx.project, member.actor, member.grant),
+            )
+    with pytest.raises(Rejected, match="independence_unmet"):
+        review_publication(database, contributor_peer, judgment)
+    release, call = review_publication(database, release_reviewer, judgment)
+    with pytest.raises(Rejected, match="independence_unmet"):
+        publish(database, contributor_peer, release, call)
+    publish(database, release_owner, release, call)
     kernel.retract_research_version(
         next_command(ctx, 0), profile_link.version_ref, "synthetic withdrawal"
     )
     with psycopg.connect(database) as db:
         assert db.execute("SELECT FROM publication_blocked WHERE id=%s", (judgment,)).fetchall()
+    with pytest.raises(Rejected, match="not_found"):
+        PostgresPublications(database).released_projection(release_owner, release)
+    with pytest.raises(Rejected, match="not_found"):
+        PostgresPublications(database).preview(release_reviewer, judgment)

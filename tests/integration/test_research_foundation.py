@@ -19,7 +19,7 @@ from sqlalchemy.exc import ProgrammingError
 from eureka import private_foundation_assets as assets
 from eureka import private_study_setup
 from eureka.dare.arp_access import Fields
-from eureka.dare.domain.authority import Rejected, Scope
+from eureka.dare.domain.authority import Consent, MaterialConsent, Rejected, Scope
 from eureka.dare.domain.claims import (
     AnalysisMode,
     Assessment,
@@ -55,7 +55,7 @@ from eureka.private_config import PrivateConfig
 from eureka.private_study_setup import StudyInput
 from eureka.research_reads import ResearchReads
 
-from .authority_support import create, next_command
+from .authority_support import actor, create, next_command
 from .foundation_support import exercise_formal_support
 from .test_claims import _seed_snapshot
 from .test_research import setup_case
@@ -337,6 +337,31 @@ def test_research_chain_and_protective_rollback(
         unit,
         Link(role="research_manifest", version_ref=manifest_ref),
     )
+    selected = replace(next_command(ctx, 0), actor=actor(database, governance=True), grant=uuid4())
+    kernel.issue_grant(
+        next_command(ctx, 0),
+        Consent(
+            selected.grant,
+            selected.actor,
+            1,
+            (Scope.READ, Scope.RESEARCH_READ),
+            datetime.now(UTC) + timedelta(hours=1),
+        ),
+        materials=MaterialConsent("synthetic", "local", "selected_inputs", (), 0, (case.source,)),
+    )
+    selected_token = uuid4().hex
+    selected_reads = ResearchReads(
+        database,
+        ctx.project,
+        uuid4().hex,
+        (credential(selected, selected_token, (Scope.RESEARCH_READ,)),),
+    )
+    selected_page = selected_reads.research_foundation(selected_token, "", goal)
+    assert selected_page["records"] and selected_page["receipts"] == []
+    projection = json.dumps(selected_page)
+    for excluded in (code_id, manifest_ref, finding.version_ref, receipt_ref):
+        assert str(excluded) not in projection
+
     visible = view()
     assert {r["kind"] for r in visible["records"]} == {
         "program",
