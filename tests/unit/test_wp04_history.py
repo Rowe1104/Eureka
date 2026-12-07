@@ -230,7 +230,12 @@ def orca_history() -> tuple[dict[str, Any], dict[str, Any]]:
                 usage=dict.fromkeys(usage),
             )
         if study["detail"]["event"] == "proposed":
-            study["detail"]["receipt"]["channel"] = "product_gpt"
+            study["detail"]["receipt"].update(
+                channel="product_gpt",
+                provider_receipt_ref=turn["turn_ref"],
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+            )
     evidence = {
         k: turn[k]
         for k in (
@@ -363,4 +368,43 @@ def test_late_completion_cannot_replace_the_answer_that_authorized_intervention(
     evidence["ended_at"] = late
     pg = Snapshot.model_validate(data)
     with pytest.raises(ValueError, match="replaced"):
+        reconcile(pg, pg, TransportEvidence.model_validate(evidence))
+
+
+def test_answered_receipt_can_only_fill_unknown_usage() -> None:
+    data, evidence = orca_history()
+    original = data["records"][-1]
+    turn = original["bounded_study"]["turn"]
+    enriched = {**turn["usage"], "backend_requests": 12}
+    final = {
+        **original["bounded_study"],
+        "previous_version_ref": original["version_ref"],
+        "turn": {**turn, "usage": enriched},
+    }
+    data["records"].append({"version_ref": ref(88), "bounded_study": final})
+    evidence["usage"] = enriched
+    pg = Snapshot.model_validate(data)
+    assert reconcile(pg, pg, TransportEvidence.model_validate(evidence))["backend_requests"] == 12
+    enriched["input_tokens"] += 1
+    bad = Snapshot.model_validate(data)
+    with pytest.raises(ValueError):
+        reconcile(bad, bad, TransportEvidence.model_validate(evidence))
+
+
+@pytest.mark.parametrize(
+    "change", ["submit_after_answer", "account_ref", "coverage_ref", "proposal_receipt"]
+)
+def test_turn_remains_bound_to_original_time_and_coverage(change: str) -> None:
+    data, evidence = orca_history()
+    proposed = data["records"][1]["bounded_study"]["detail"]["receipt"]
+    if change == "submit_after_answer":
+        evidence["submit_attempts"] = ["2026-01-01T00:20:00Z"]
+    elif change == "proposal_receipt":
+        proposed["provider_receipt_ref"] = "other-turn"
+    else:
+        for record in data["records"][1:]:
+            record["bounded_study"]["turn"][change] = "other"
+        proposed[change] = "other"
+    pg = Snapshot.model_validate(data)
+    with pytest.raises(ValueError):
         reconcile(pg, pg, TransportEvidence.model_validate(evidence))

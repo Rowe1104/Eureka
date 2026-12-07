@@ -108,6 +108,16 @@ class Snapshot(BaseModel):
         return self
 
 
+def preserves_answer(previous: OrcaTurnReceipt, current: OrcaTurnReceipt) -> bool:
+    if previous.model_dump(exclude={"usage"}) != current.model_dump(exclude={"usage"}):
+        return False
+    latest = current.usage.model_dump()
+    return all(
+        amount is None or latest[field] == amount
+        for field, amount in previous.usage.model_dump().items()
+    )
+
+
 def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, int | None]:
     first = pg.records[0].bounded_study
     assert isinstance(first, OrcaStudy)
@@ -131,12 +141,14 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 or turn.request_ref != prior.request_ref
                 or turn.request_sha256 != prior.request_sha256
                 or turn.reserved_at != prior.reserved_at
+                or turn.account_ref != prior.account_ref
+                or turn.coverage_ref != prior.coverage_ref
                 or (prior.confirmed_submissions == 1 and turn.confirmed_submissions != 1)
                 or (
                     prior.state in {"send_unknown", "submitted", "answered"}
                     and turn.state == "reserved"
                 )
-                or (prior.state == "answered" and turn != prior)
+                or (prior.state == "answered" and not preserves_answer(prior, turn))
                 or (
                     prior.response_sha256 is not None
                     and prior.response_sha256 != turn.response_sha256
@@ -161,6 +173,12 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
                 turn.usage.incremental_cost != 0
                 or receipt.channel != "product_gpt"
                 or receipt.request_ref != turn.request_ref
+                or receipt.account_ref != turn.account_ref
+                or receipt.coverage_ref != turn.coverage_ref
+                or receipt.model != turn.actual_model
+                or receipt.provider_receipt_ref != turn.turn_ref
+                or receipt.input_tokens != turn.usage.input_tokens
+                or receipt.output_tokens != turn.usage.output_tokens
             ):
                 raise ValueError("intervention lacks the covered product turn")
             accepted.append(study.detail.proposal)
@@ -191,8 +209,10 @@ def verify_turn(pg: Snapshot, evidence: TransportEvidence | None) -> dict[str, i
             ):
                 raise ValueError("missing or duplicate host-to-Orca submission")
             for attempt in attempts:
-                if prior.reserved_at is None or not (
-                    prior.reserved_at <= attempt < first.permission.deadline
+                if (
+                    prior.reserved_at is None
+                    or not prior.reserved_at <= attempt < first.permission.deadline
+                    or (prior.ended_at is not None and attempt > prior.ended_at)
                 ):
                     raise ValueError("submission outside the authorized window")
     return {
