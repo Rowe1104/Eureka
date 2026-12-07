@@ -5,12 +5,18 @@ mkdir -p "$out"
 umask 077
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-sha256sum docs/research-protocols/*.json > "$out/protocols.txt"
 start=$(date -u +'%FT%TZ')
 rc=0
-bash tools/check_study_compose.sh > "$log" 2>&1 || rc=$?
+protocols=(docs/research-protocols/{失败记录可见性,合成提案质量}-1.0.0.md.frozen)
+if sha256sum "${protocols[@]}" > "$out/protocols.txt"; then
+  bash tools/check_study_compose.sh > "$log" 2>&1 || rc=$?
+else
+  rc=$?
+  echo frozen_protocol_unavailable > "$log"
+fi
 # Export only enumerated synthetic case names, numerical outcomes and known error classes.
 awk '
+  /^frozen_protocol_unavailable$/ {print}
   /^M2 study scenario=(normal|null|missing|budget|stop)$/ {print}
   /^M2 scenario=(normal|null|missing|budget|stop) automatic_followups=[0-9]+\/[0-9]+ traced_completed_tasks=[0-9]+\/[0-9]+ false_upgrade_scenarios=[0-9]+\/1 manual_next_task=0 harness_restarts=[0-9]+$/ {print}
   /^M2 missing fact/ {print "condition_timeout"}
