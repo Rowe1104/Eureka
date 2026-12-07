@@ -123,6 +123,8 @@ def evaluate_gate(
         )
 
     head_only = bool(plan.get("head_only", False))
+    if event_name == "pull_request" and head_only != (source_head_sha == tested_candidate_sha):
+        failures.append("PR head-only marker is inconsistent with source and candidate SHAs")
     if head_only and event_name == "pull_request" and not allow_head_only:
         failures.append(
             "PR verification ran as head-only; merge-candidate acceptance is required before merge"

@@ -167,3 +167,23 @@ def test_gate_rejects_incomplete_or_inconsistent_registry(defect: str) -> None:
     if defect == "event":
         results[0]["event_name"] = "workflow_dispatch"
     assert not _load("quality_gate").evaluate_gate(plan, results).passed
+
+
+def test_source_checkout_cannot_masquerade_as_merge_candidate() -> None:
+    plan = (
+        _load("change_impact")
+        .classify_changes(
+            ["README.md"],
+            event_name="pull_request",
+            source_head_sha=HEAD_SHA,
+            base_sha=BASE_SHA,
+            tested_candidate_sha=HEAD_SHA,
+        )
+        .to_dict()
+    )
+    gate = _load("quality_gate")
+    assert plan["head_only"] is True
+    assert not gate.evaluate_gate(plan, _results_for_plan(plan)).passed
+    assert gate.evaluate_gate(plan, _results_for_plan(plan), allow_head_only=True).passed
+    plan["head_only"] = False
+    assert not gate.evaluate_gate(plan, _results_for_plan(plan), allow_head_only=True).passed

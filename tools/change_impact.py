@@ -429,7 +429,8 @@ def classify_changes(
         source_head_sha=source_head_sha,
         base_sha=base_sha,
         tested_candidate_sha=tested_candidate_sha,
-        head_only=head_only,
+        head_only=head_only
+        or (event_name == "pull_request" and tested_candidate_sha == source_head_sha),
         changed_files=normalized,
         matched_rules=tuple(sorted(matched_rules)),
         unrecognized_files=tuple(sorted(unrecognized)),
