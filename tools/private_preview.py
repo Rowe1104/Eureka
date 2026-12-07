@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import UTC, datetime
@@ -61,6 +62,13 @@ def get_pr(pr: int) -> dict[str, Any]:
     data = json.loads(gh_api(f"pulls/{pr}"))
     if not isinstance(data, dict):
         raise ValueError("Expected a GitHub pull request object")
+    if data["state"] == "open":
+        base = data["base"]
+        branch = urllib.parse.quote(base["ref"], safe="/")
+        tip = json.loads(gh_api(f"git/ref/heads/{branch}"))["object"]["sha"]
+        # GitHub can still report the previous base and merge ref after the branch advances.
+        if tip != base["sha"]:
+            data["merge_commit_sha"] = None
     return data
 
 

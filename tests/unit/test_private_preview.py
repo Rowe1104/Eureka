@@ -223,3 +223,22 @@ def test_optional_slot_networks_preserve_service_topology_and_avoid_host_routes(
     monkeypatch.setenv("EUREKA_PREVIEW_IPV4_POOL", "8.8.8.0/24")
     with pytest.raises(ValueError, match="RFC 1918"):
         preview.configure_networks(tmp_path)
+
+
+def test_live_branch_tip_invalidates_cached_merge_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    pr = {
+        "state": "open",
+        "head": {"repo": {"full_name": preview.REPO}, "sha": "1" * 40},
+        "base": {"ref": "main", "sha": "2" * 40},
+        "merge_commit_sha": "3" * 40,
+    }
+    ref = {"object": {"sha": "4" * 40}}
+    responses = {"pulls/63": pr, "git/ref/heads/main": ref}
+    monkeypatch.setattr(preview, "gh_api", lambda key: json.dumps(responses[key]).encode())
+    assert preview.identity(preview.get_pr(63)) is None
+    ref["object"]["sha"] = "2" * 40
+    assert preview.identity(preview.get_pr(63))["tested_candidate_sha"] == "3" * 40
