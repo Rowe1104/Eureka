@@ -10,13 +10,16 @@ import {
 import { isRow, query, screens, type Row, type Screen } from "./data";
 import { useEssence } from "./essence";
 import { ResearchEvents } from "./events";
+import { readFoundation } from "./foundation-reads";
 import Governance, { initialDraft } from "./governance";
 import { failure, message, WorkspaceError } from "./messages";
 import { ResearchPage, type Position } from "./research-page";
+import { ResearchFoundation } from "./research-foundation";
 import { ExecutorResources } from "./executor-resources";
 
 const titles: Record<Screen, string> = {
   goals: "Research goals",
+  research_foundation: "Research foundation",
   timeline: "Research timeline",
   events: "Research events",
   decisions: "Research decisions",
@@ -39,6 +42,7 @@ const groups = [
       "timeline",
       "events",
       "goals",
+      "research_foundation",
       "decisions",
       "decision_rounds",
       "evidence",
@@ -106,6 +110,7 @@ function Studio({
 }) {
   const { t } = useEssence(),
     [screen, setScreen] = useState(session.landing),
+    [foundationAvailable, setFoundationAvailable] = useState(false),
     [preview, setPreview] = useState(session.preview),
     [positions, setPositions] = useState<Partial<Record<Screen, Position>>>({}),
     [draft, setDraft] = useState(initialDraft);
@@ -116,16 +121,22 @@ function Studio({
   );
   useEffect(() => {
     history.replaceState(history.state, "", "#" + session.landing);
+  }, [session]);
+  useEffect(() => {
     function back() {
       const key = location.hash.slice(1) as Screen;
-      if (session.views.has(key)) setScreen(key);
+      if (
+        session.views.has(key) ||
+        (key === "research_foundation" && foundationAvailable)
+      )
+        setScreen(key);
       else setScreen(session.landing);
     }
     window.addEventListener("popstate", back);
     return () => {
       window.removeEventListener("popstate", back);
     };
-  }, [session]);
+  }, [session, foundationAvailable]);
   const verify = useCallback(
     async (signal: AbortSignal) => {
       try {
@@ -198,6 +209,35 @@ function Studio({
     },
     [session, leave, verify],
   );
+  useEffect(() => {
+    if (!session.views.has("goals")) return;
+    const controller = new AbortController();
+    let retry: ReturnType<typeof setTimeout>;
+    async function checkFoundation() {
+      try {
+        await readFoundation(
+          request,
+          session.project,
+          undefined,
+          1,
+          null,
+          controller.signal,
+        );
+        if (!controller.signal.aborted) setFoundationAvailable(true);
+      } catch (err) {
+        if (
+          !controller.signal.aborted &&
+          !["BAD_REQUEST", "SCOPE_DENIED"].includes(failure(err).code)
+        )
+          retry = setTimeout(checkFoundation, 15_000);
+      }
+    }
+    void checkFoundation();
+    return () => {
+      controller.abort();
+      clearTimeout(retry);
+    };
+  }, [request, session]);
   function navigate(key: Screen) {
     if (screen !== key) {
       history.pushState(history.state, "", "#" + key);
@@ -207,7 +247,11 @@ function Studio({
   const available = groups
     .map(({ name, views }) => ({
       name,
-      views: views.filter((view) => session.views.has(view)),
+      views: views.filter((view) =>
+        view === "research_foundation"
+          ? foundationAvailable
+          : session.views.has(view),
+      ),
     }))
     .filter(({ views }) => views.length);
   const current = available.find(({ views }) => views.includes(screen));
@@ -307,6 +351,8 @@ function Studio({
           request={request}
           leave={leave}
         />
+      ) : screen === "research_foundation" ? (
+        <ResearchFoundation project={session.project} request={request} />
       ) : screen === "executors" ? (
         <ExecutorResources
           request={request}
