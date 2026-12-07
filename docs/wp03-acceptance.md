@@ -16,6 +16,20 @@
 python3 tools/check_wp03_counter.py "$OUT/persistence.json" "$OUT/mechanism.json" > "$OUT/recomputed.json"
 cmp "$OUT/mechanism.json" "$OUT/replay.json"
 cmp "$OUT/persistence.json" "$OUT/replayed-persistence.json"
+docker exec -i "$CONTAINER" python - "$PROJECT" "$CANDIDATE" "$MANIFEST" "$FINDING" \
+  < tools/check_wp03_authority.py > "$OUT/authority.json"
+```
+
+取正常宿主回执中的 `manifest_ref` 和 `finding_ref` 作为 `MANIFEST`、`FINDING`。重放后再跑权限与账本核查，逐字比较两个导出。在独立的实库 verify 环境使用候选源码和锁定依赖。将 C 的 `tools` 目录只读挂到容器 `/checks`，在候选目录运行下列检查。探针接到 A 原有四个分支用例，在生产执行入口前从第二个数据库连接读已提交的调用和预留事实，再检查原有失败处理与重放。
+
+```sh
+PYTHONPATH="/checks${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -p probe_wp03_dispatch -q \
+  tests/unit/test_counter_experiment.py tests/integration/test_counter_intervention.py
+python -m pytest -q tests/unit/test_hypothesis_engine.py \
+  tests/integration/test_research.py::test_equivalent_requirements_and_formal_method_gaps \
+  tests/integration/test_authority.py::test_permissions_scope_clock_versions_and_replay \
+  tests/integration/test_budget.py::test_unknown_survives_close_and_reconciles_once \
+  tests/integration/test_lease_recovery.py::test_recover_replay_and_new_generation
 ```
 
 ## 初次实测
@@ -25,9 +39,15 @@ cmp "$OUT/persistence.json" "$OUT/replayed-persistence.json"
 | WP-02 候选、保留审核、五臂冻结、有效分母、竞争及恢复 | PASS。冻结 Manifest `a461dd53-723d-47c8-b41b-bac9aa6e5237`。每批分配和收到均为 150 臂、30 个不同长度，两个批次长度互不重叠且超出公开输入 1、2。完整、负对照、恢复各命中 30/30，移除及竞争臂各命中主要预测 0/30，竞争臂落在冻结的竞争预测中。 |
 | 事前效果和范围 | PASS。按已登记阈值复算，两批差值均为 1.0，区间均为 `[0.5040914429646035, 1.0]`。私有 `support` 判断版本 `087794ba-bd03-46be-b642-625c9b14b4ac` 只覆盖冻结的合成长度 3–62。 |
 | PG 精确版本和 S3 字节 | PASS。本地运行导出 10 个科研版本、2 份回执、4 个指定 S3 对象版本。每个对象的 SHA-256 和字节数与持久记录一致。 |
-| 宿主幂等重放 | PASS。两次命令回执及两次 PG/S3 导出各自逐字一致。 |
-| 真实浏览器 | PASS。Chrome 通过正常研究导航打开精确实验方案、假设与审查、冻结 Manifest、两份运行回执和精确判断；退出、刷新和无效码拒绝通过。 |
-| 许可、结算、授予材料及计划负例 | 复查进行中。 |
+| 宿主幂等重放 | PASS。命令回执、PG/S3 导出及许可和账本导出在重放前后各自逐字一致，保留 2 条调用、2 条计量行和 2 份回执。 |
+| 许可、预算、独立打分与确认 | PASS。两条不同许可均为 `CONSUMED`，两条任务均为 `ACCEPTED`。每批结算 150 个动作，访问次数为 4800、4950。正常程序、复验执行者、评分者与判断者各有独立宿主身份和团队。评分者每批获选公开源、代码快照及本批受限结果，读取另一批的结果被拒绝。精确 `finding_ref` 为独立判断者写入，正式判断记录为 0。 |
+| 真实浏览器 | PASS。Chrome `158.0.8127.108` 通过正常研究导航打开精确实验方案、假设与审查、冻结 Manifest、两份运行回执和精确判断。退出、刷新和无效码拒绝通过。共保存 6 张截图。 |
+| 零效应、混淆、竞争未区分、缺样本、事后改判据、重复计算 | PASS。运行 `test_counter_experiment.py`，覆盖零效应挑战、混淆和缺样本未定、恢复失败、拒绝未分配观察、分析代码摘要或阈值变更及相同数据复算。 |
+| 预算不足、资源预留、执行失败、丢失投递 | PASS。预算仅 149 动作时无许可、调用或计量。另一个数据库连接在子进程前读到唯一调用及 150 动作、4800/4950 访问的最大预留。成功的两批各执行一次。丢失投递重试未重跑首批。模拟子进程失败后仅保留 1 次调用，150 动作和 4800 访问仍是未知，两批各保留 150 个计划臂、0 实测、0 有效单位，无材料计量或正式费用结算。 |
+| 数据泄露和跨授权 | PASS。实际子进程输入只有 30 条本批分配，环境为空。独立评分授权核对、反向读取拒绝、结果授权撤销和研究者无结果授权均实测。另跑真实 PG 的项目权限、旧租约与重放检查。 |
+| 缺方法与迁移兼容 | PASS。共享编译守卫在正式方法缺失时等待，WP-02 候选引擎在缺方法时等待。已实测 m020 空历史往返和 m021 有调用历史时拒绝退迁。 |
 | 合入后完整三阶段 Actions、正式操作者 Preview 及回退 | NOT RUN。等待 A/B 合入。 |
 
-原始证据目录为执行者工作区 `.local/wp03c/6e66055-003c4dc/`。`local-build.json`、`mechanism.json`、`persistence.json`、`replay.json`、`replayed-persistence.json` 和 `browser/browser.json` 分别保存候选绑定、执行、持久化核对、重放和真实浏览器截图索引。私有凭据留在自有 slot，本报告仅提交可复跑步骤及合成验收摘要。
+带执行边界探针的 WP-03 回归 7/7，补充权限、恢复、预算与引擎用例 12/12。实库验证使用 D 盘独占 ext4 后端。启动首次因 Docker 默认地址池已满而失败，使用独立 Preview IPAM 分配后通过。浏览器临时目录和验收工件位于 D 盘。
+
+初次原始证据在执行者工作区 `.local/wp03c/6e66055-003c4dc/`。其中 `local-build.json`、`mechanism.json`、`persistence.json`、`replayed-persistence.json`、`authority.json`、`authority-replay.json`、`recomputed.json`、`dispatch-probe.log`、`supporting-negatives.log` 和 `browser/browser.json` 保存候选绑定、执行、精确持久化、重放、复算、负例和截图索引。两份持久化导出同为 SHA-256 `0c2a9272d3de9e0a1b4ef477c26bdf7f332fccb6b649f54c8a01b87eac03e1a9`，浏览器索引为 `6fab6f3247d91846cd86d23b50418e45df4e6305a62ecca61b7ff823cadbd3c3`。私有凭据留在自有 slot，本报告提交可复跑步骤及合成验收摘要。
