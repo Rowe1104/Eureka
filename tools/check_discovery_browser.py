@@ -38,8 +38,10 @@ def navigate(page: Page, output: Path, export: Row, receipt: Row) -> Row:
         expect(key_cell.locator("..").get_by_role("cell")).to_have_text(value)
 
     def selected(record: Row) -> None:
+        field("Record id", record["record_id"])
         field("Version ref", record["version_ref"])
         field("Sha256", record["sha256"])
+        expect(page.locator(".studio h3")).to_contain_text(f"Revision {record['revision']}")
         for src in record["source_refs"]:
             table = page.get_by_role("table", name="Source versions")
             row = table.get_by_role("row").filter(
@@ -117,6 +119,16 @@ def navigate(page: Page, output: Path, export: Row, receipt: Row) -> Row:
                     .filter(has_text=alt["prediction"])
                 ).to_have_count(1)
             shot("hypothesis-" + hyp["version_ref"])
+            for other in records:
+                if (
+                    other["kind"] == hyp["kind"]
+                    and other["record_id"] == hyp["record_id"]
+                    and other["version_ref"] != hyp["version_ref"]
+                ):
+                    visit(other)
+                    field("Prediction", other["payload"]["prediction"])
+                    back()
+                    selected(hyp)
             for review in records:
                 if review["kind"] != "hypothesis_review" or not linked(
                     review, "mechanism_hypothesis", hyp["version_ref"]

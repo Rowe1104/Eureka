@@ -7,8 +7,6 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from eureka.discovery_host import DiscoveryHost, DiscoveryRequest
-from eureka.hypothesis_engine import Condition
 from mypy_boto3_s3 import S3Client
 
 from eureka.dare.domain.authority import Rejected, Scope
@@ -16,6 +14,8 @@ from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_research_foundation import PostgresResearchFoundation
 from eureka.dare.research_foundation import Program, ResearchDraft
+from eureka.discovery_host import DiscoveryHost, DiscoveryRequest
+from eureka.hypothesis_engine import Condition
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.research_reads import ResearchReads
 from tests.integration.authority_support import next_command

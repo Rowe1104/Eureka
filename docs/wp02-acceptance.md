@@ -65,4 +65,10 @@ Chrome 158.0.8127.108 实际访问项目 `36ab6553-534f-5f42-8034-c7161d58d342`�
 
 ## 待核收
 
-引擎修订后的候选、跨候选恢复及基准脱敏回执须逐项补录。Preview 使用同一 PR 下上一已验证 slot 执行 `rollback --pr "$PR"`，以原项目、原候选和 `export_discovery_preview.py --restored` 回读 S3/PG，对比原导出。用 `check_discovery_preview.py --rollback-run "$OLD_RUN"` 验证旧 Gate、运行镜像、端口与恢复后的授权分页；再次 rollback 返回新候选并复核其导出。原 L3、C1/C2、G0-D、真实科研及真实费用均未运行。
+引擎修订后 [#75 Gate 47819676691](https://github.com/Rowe1104/Eureka/actions/runs/47819676691) 的实测候选为 `6b61b7f2cf587455866d1cc5795929ab5229a3f1`。该候选与已合 main `6114fea7aa99cedace02ee058cc5890909939297` 的树均为 `a86854bd6be032ac87db6c7ef3550e2e738e53db`。独立 PG/S3 项目 `eureka-wp02-accept-78b6adfccff1` 的双项目、分页、v1/v2 审查与往返 PASS 1/1；同目标受限首轮与公开次轮隔离、每个竞争解释的预测区分、保护性退版及其他引擎回归 PASS 9/9。该次 Preview 在激活前遇到 PR 合并，正常部署器拒绝切换并清理未激活资源。旧 slot 的状态文件及数据卷保留，web/postgres 当时均已停止；原始证据已保存。此轮浏览器与 slot 往返未运行。
+
+独立评分方第三轮脱敏回执为 `wp02-benchmark-run-3-redacted.json`，负责人转交的 SHA-256 为 `00fa39820cc5333fd75a502ee47f7a608fa77dca20fa90382c4a6ce1847e364a`。记录对应引擎 `6d7e9987` 和评分器 #76。六类公开报告的开发场景，每臂 13 份分配、12 个独立单位、26 个候选槽、39 个预测位。完整流程提交 10、拒绝 3、缺回执 0。机制恢复 5/11、误发现 3/8、预测正确 22/39、覆盖 30/39；未覆盖的 9 位保留在分母中。18/18 个竞争解释各有可区分预测。三轮共 65 次执行，产品模型调用 0、费用 0。单次模型臂 13 项、正式留出、真实质量评估均为 NOT RUN。此处只核对脱敏记录，真值与封存材料保留在评分方。
+
+使用开放的 #77 建立同 PR 的两个已验证 slot。首个同步 main 的候选 `906352a4` 同样通过隔离实库 1/1 与引擎 9/9，[Actions 47821008418 的 Python Lint](https://github.com/Rowe1104/Eureka/actions/runs/47821008418/job/146635703893) 检出新合入模块的导入分组错误，故未部署。修正导入并以 Ruff 无缓存检查全树。
+
+执行 `rollback --pr "$PR"`，以原项目、原候选和 `export_discovery_preview.py --restored` 回读 S3/PG，对比原导出。用 `check_discovery_preview.py --rollback-run "$OLD_RUN"` 验证旧 Gate、运行镜像、端口与恢复后的授权分页；再次 rollback 返回新候选并复核其导出。原 L3、C1/C2、G0-D、真实科研及真实费用均未运行。
