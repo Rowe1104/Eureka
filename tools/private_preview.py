@@ -235,6 +235,24 @@ def extract_candidate(blob: bytes, src: Path) -> None:
                 (src / member.name).chmod(0o755)
 
 
+def study_bootstrap(work_package: str) -> list[str]:
+    samples = (("a",), ("a", "b"))
+    # WP-02 and WP-03 expose only the observed inputs and outputs of this public counter.
+    counts = [
+        len(sample) if work_package == "WP-01" else sum(2 for _ in sample) for sample in samples
+    ]
+    observation = dict(
+        previous=len(samples[0]),
+        current=len(samples[1]),
+        previous_score=counts[0],
+        current_score=counts[1],
+        previous_config="synthetic",
+        current_config="synthetic",
+    )
+    flags = {"WP-01": ["--wp01-preview"], "WP-02": [], "WP-03": ["--wp03-preview"]}
+    return [*flags[work_package], "--study", json.dumps(observation)]
+
+
 def prepare(
     root: Path, pr: int, ids: dict[str, str], port: int, run_id: int, work_package: str
 ) -> Path:
@@ -343,25 +361,7 @@ def prepare(
         stack(slot, "up", "-d", "--no-build", "--wait", "postgres", "objects", "deny-vault")
         for service in ("migrate", "material-buckets"):
             stack(slot, "run", "--rm", "--no-deps", service)
-        if work_package in {"WP-01", "WP-02"}:
-            observation = dict(
-                previous=1,
-                current=2,
-                previous_score=1,
-                current_score=2,
-                previous_config="synthetic",
-                current_config="synthetic",
-            )
-            if work_package == "WP-02":
-                # Measure a small public program; only its input sizes and outputs enter discovery.
-                samples = (("a",), ("a", "b"))
-                counts = [sum(2 for _ in sample) for sample in samples]
-                observation.update(
-                    previous=len(samples[0]),
-                    current=len(samples[1]),
-                    previous_score=counts[0],
-                    current_score=counts[1],
-                )
+        if work_package in {"WP-01", "WP-02", "WP-03"}:
             stack(
                 slot,
                 "run",
@@ -375,9 +375,7 @@ def prepare(
                 "python",
                 "-m",
                 "eureka.private_bootstrap",
-                *(["--wp01-preview"] if work_package == "WP-01" else []),
-                "--study",
-                json.dumps(observation),
+                *study_bootstrap(work_package),
             )
         else:
             stack(slot, "run", "--rm", "--no-deps", "private-bootstrap")
@@ -725,12 +723,19 @@ def operate(args: argparse.Namespace, root: Path) -> None:
         if not current:
             raise ValueError("No active preview")
         result = inspect_live(current)
-    elif args.command in {"seed-foundation", "discover"}:
-        package = "WP-02" if args.command == "discover" else "WP-01"
+    elif args.command in {"seed-foundation", "discover", "mechanism"}:
+        package = {"seed-foundation": "WP-01", "discover": "WP-02", "mechanism": "WP-03"}[
+            args.command
+        ]
         if current is None or ids is None or not fresh or facts["work_package"] != package:
             raise ValueError(f"This operation requires the current verified {package} Preview")
         status = inspect_live(current)
-        helper = current / "src/tools/seed_foundation_preview.py"
+        if package == "WP-01":
+            helper = current / "src/tools/seed_foundation_preview.py"
+            command = ["-c", helper.read_text()]
+        else:
+            module = "private_discovery" if package == "WP-02" else "private_mechanism"
+            command = ["-m", f"eureka.{module}"]
         result = json.loads(
             stack(
                 current,
@@ -738,11 +743,7 @@ def operate(args: argparse.Namespace, root: Path) -> None:
                 "-T",
                 "private-workspace",
                 "python",
-                *(
-                    ["-m", "eureka.private_discovery"]
-                    if package == "WP-02"
-                    else ["-c", helper.read_text()]
-                ),
+                *command,
                 status["project"],
                 ids["tested_candidate_sha"],
                 capture=True,
@@ -844,6 +845,7 @@ def main() -> None:
             "check-isolation",
             "seed-foundation",
             "discover",
+            "mechanism",
         ],
     )
     parser.add_argument("--pr", type=int, required=True)

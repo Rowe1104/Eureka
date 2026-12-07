@@ -81,6 +81,21 @@ export function discoveryFor(record: Version): Discovery | undefined {
   return discovery;
 }
 
+function optionalDetails(value: unknown): Row | undefined {
+  if (value === undefined || value === null) return;
+  if (!isRow(value)) invalid();
+  return Object.keys(value).length ? value : undefined;
+}
+
+export function counterPanelFor(record: Version) {
+  if (record.kind === "experiment_plan")
+    return optionalDetails(record.payload.counter_panel);
+}
+
+export function counterResultFor(receipt: Receipt) {
+  return optionalDetails(receipt.payload.counter_result);
+}
+
 function isVersion(row: unknown): row is Version {
   return (
     isRow(row) &&
@@ -157,10 +172,13 @@ export async function readFoundation(
       title = data.title;
       for (const record of rows(data.records, isVersion)) {
         discoveryFor(record);
+        counterPanelFor(record);
         records.set(record.version_ref, record);
       }
-      for (const receipt of rows(data.receipts, isReceipt))
+      for (const receipt of rows(data.receipts, isReceipt)) {
+        counterResultFor(receipt);
         receipts.set(receipt.receipt_ref, receipt);
+      }
     } else {
       for (const item of rows(data.items, isGoal))
         goals.set(item.goal_ref, item);

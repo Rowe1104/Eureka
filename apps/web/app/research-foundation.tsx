@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { isRow } from "./data";
 import { useEssence } from "./essence";
 import {
+  counterPanelFor,
+  counterResultFor,
   discoveryFor,
   readFoundation,
   referencesTo,
   sameRecord,
+  type Receipt,
   type Version,
 } from "./foundation-reads";
 import {
@@ -50,6 +53,32 @@ function RecordPayload({
 }) {
   const { t } = useEssence();
   const discovery = discoveryFor(record);
+  if (record.kind === "experiment_plan") {
+    const fields = { ...record.payload };
+    const { arms } = fields;
+    const panel = counterPanelFor(record);
+    const hasArms = Array.isArray(arms) && arms.every(isRow) && arms.length > 0;
+    delete fields.counter_panel;
+    if (hasArms) delete fields.arms;
+    return (
+      <>
+        <Fields row={fields} caption={caption} />
+        {hasArms && (
+          <Grid
+            rows={arms}
+            keys={["name", "allocation", "intervention"]}
+            caption={t("Experiment arms", "实验臂")}
+          />
+        )}
+        {panel && (
+          <Fields
+            row={panel}
+            caption={t("Frozen counter panel", "冻结计数实验面板")}
+          />
+        )}
+      </>
+    );
+  }
   if (discovery) {
     const context = { ...record.payload };
     delete context.discovery;
@@ -92,6 +121,23 @@ function RecordPayload({
         keys={["explanation", "prediction"]}
         caption={t("Competing explanations", "竞争解释")}
       />
+    </>
+  );
+}
+
+function RunReceipt({ receipt }: { receipt: Receipt }) {
+  const { t } = useEssence();
+  const { payload, ...identity } = receipt;
+  const result = counterResultFor(receipt);
+  const execution = { ...payload };
+  delete execution.counter_result;
+  return (
+    <>
+      <Fields row={identity} caption={t("Receipt", "回执")} />
+      <Fields row={execution} caption={t("Execution", "执行记录")} />
+      {result && (
+        <Fields row={result} caption={t("Counter results", "计数实验结果")} />
+      )}
     </>
   );
 }
@@ -375,10 +421,9 @@ function FoundationView({
                           receipt.manifest_version_ref === versionRef,
                       )
                       .map((receipt) => (
-                        <Fields
+                        <RunReceipt
                           key={receipt.receipt_ref}
-                          row={receipt}
-                          caption={t("Receipt", "回执")}
+                          receipt={receipt}
                         />
                       ))
                   ) : (

@@ -91,6 +91,19 @@ const extra: Record<string, string> = {
   snapshot_sha256: "快照摘要",
   window_event: "窗口事件",
   independent_review_ref: "独立审查引用",
+  allocation: "样本分配",
+  intervention: "干预",
+  denominator: "分母",
+  independent_unit: "独立单位",
+  blinding: "盲法",
+  missing: "缺失处理",
+  multiplicity: "多重检验",
+  stopping: "停止规则",
+  scoring: "评分规则",
+  scoring_version: "评分版本",
+  protocol_version: "协议版本",
+  data_versions: "数据版本",
+  fault: "故障",
 };
 export function Fields({ row, caption }: { row: Row; caption?: string }) {
   const { field, value, t } = useFormat();

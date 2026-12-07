@@ -29,8 +29,14 @@ const hooks = registerHooks({
     return next(url, context);
   },
 });
-const { discoveryFor, readFoundation, referencesTo, sameRecord } =
-  await import("../app/foundation-reads.ts");
+const {
+  counterPanelFor,
+  counterResultFor,
+  discoveryFor,
+  readFoundation,
+  referencesTo,
+  sameRecord,
+} = await import("../app/foundation-reads.ts");
 hooks.deregister();
 
 const version = (kind, ref, revision, extra = {}) => ({
@@ -58,6 +64,58 @@ const page = (records, next_cursor = null, receipts = []) => ({
   next_cursor,
 });
 const signal = () => new globalThis.AbortController().signal;
+
+test("keeps historical plans and run receipts readable without a counter result", async () => {
+  const plan = version("experiment_plan", "plan", 1);
+  const manifest = version("research_manifest", "manifest", 1, {
+    links: [{ role: plan.kind, version_ref: plan.version_ref }],
+  });
+  const legacy = {
+    manifest_version_ref: manifest.version_ref,
+    receipt_ref: "legacy",
+    recorded_at: manifest.recorded_at,
+    payload: { result: "Recorded by an earlier runtime" },
+  };
+  const data = await readFoundation(
+    async () => page([plan, manifest], null, [legacy]),
+    "project",
+    "goal",
+    1,
+    null,
+    signal(),
+  );
+  assert.equal(counterPanelFor(data.records.get(plan.version_ref)), undefined);
+  assert.equal(counterResultFor(data.receipts[0]), undefined);
+  assert.deepEqual(data.receipts, [legacy]);
+  assert.deepEqual(referencesTo([...data.records.values()], plan), [manifest]);
+});
+
+test("rejects malformed counter payloads in the authorized response", async () => {
+  const plan = version("experiment_plan", "plan", 1);
+  const manifest = version("research_manifest", "manifest", 1);
+  const receipt = {
+    manifest_version_ref: manifest.version_ref,
+    receipt_ref: "bad",
+    recorded_at: manifest.recorded_at,
+    payload: { counter_result: [] },
+  };
+  for (const response of [
+    page([{ ...plan, payload: { ...plan.payload, counter_panel: "invalid" } }]),
+    page([manifest], null, [receipt]),
+  ]) {
+    await assert.rejects(
+      readFoundation(
+        async () => response,
+        "project",
+        "goal",
+        1,
+        null,
+        signal(),
+      ),
+      /INVALID_RESPONSE/,
+    );
+  }
+});
 
 test("seeks a pinned version on a later goal page without replacing it with a newer revision", async () => {
   const earlier = version("research_manifest", "frozen-v1", 1, {

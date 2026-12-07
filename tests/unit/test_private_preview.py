@@ -16,6 +16,90 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 
 
+def test_wp03_bootstrap_reuses_public_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    discovery = preview.study_bootstrap("WP-02")
+    mechanism = preview.study_bootstrap("WP-03")
+    assert discovery == ["--study", mechanism[-1]]
+    assert mechanism == ["--wp03-preview", *discovery]
+    assert json.loads(mechanism[-1]) == {
+        "previous": 1,
+        "current": 2,
+        "previous_score": 2,
+        "current_score": 4,
+        "previous_config": "synthetic",
+        "current_config": "synthetic",
+    }
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_wp", "stale", "wrong_project", "pr_changed"])
+def test_mechanism_preview_binds_command_to_verified_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str | None,
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    slot = tmp_path / "active"
+    public = slot / "public"
+    public.mkdir(parents=True)
+    (tmp_path / "state.json").write_text('{"active":"active"}')
+    ids = {"tested_candidate_sha": "3" * 40}
+    (public / "build.json").write_text(
+        json.dumps(
+            {
+                "tested_candidate_sha": "4" * 40
+                if fault == "stale"
+                else ids["tested_candidate_sha"],
+                "work_package": "WP-02" if fault == "wrong_wp" else "WP-03",
+                "freshness": "current",
+            }
+        )
+    )
+    prs = iter([ids, None if fault == "pr_changed" else ids])
+    monkeypatch.setattr(preview, "get_pr", lambda _pr: next(prs))
+    monkeypatch.setattr(preview, "identity", lambda pr: pr)
+    monkeypatch.setattr(preview, "inspect_live", lambda _slot: {"project": "project"})
+    calls = []
+    receipt = {**ids, "project_id": "other" if fault == "wrong_project" else "project"}
+
+    def stack(*args: str, capture: bool) -> str:
+        calls.append((args, capture))
+        return json.dumps(receipt)
+
+    monkeypatch.setattr(preview, "stack", stack)
+    args = argparse.Namespace(pr=99, command="mechanism")
+    if fault is None:
+        preview.operate(args, tmp_path)
+        assert json.loads(capsys.readouterr().out) == receipt
+    else:
+        with pytest.raises(ValueError):
+            preview.operate(args, tmp_path)
+        assert not capsys.readouterr().out
+    assert calls == (
+        []
+        if fault in {"wrong_wp", "stale"}
+        else [
+            (
+                (
+                    slot,
+                    "exec",
+                    "-T",
+                    "private-workspace",
+                    "python",
+                    "-m",
+                    "eureka.private_mechanism",
+                    "project",
+                    ids["tested_candidate_sha"],
+                ),
+                True,
+            )
+        ]
+    )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Linux/WSL Preview host")
 def test_private_umask_keeps_host_private_and_image_migrations_traversable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
