@@ -82,8 +82,8 @@ def test_private_finding_export_uses_publication_reference(monkeypatch: pytest.M
         "lost_version",
         "changed_link",
         "duplicate_receipt",
-        "stale",
-        "became_stale",
+        "leaked_build",
+        "lost_access",
     ],
 )
 def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,16 +114,11 @@ def test_foundation_projection_comparison(fault: str, monkeypatch: pytest.Monkey
         nonlocal entry_reads
         if query == {"view": "entry"}:
             entry_reads += 1
-            stale = fault == "stale" or (fault == "became_stale" and entry_reads > 1)
             return {
                 "project_id": "p",
-                "can_read_goals": True,
-                "preview": {
-                    "data_type": "synthetic",
-                    "work_package": "WP-01",
-                    "freshness": "stale" if stale else "current",
-                    "tested_candidate_sha": "a" * 40,
-                },
+                "can_read_goals": not (fault == "lost_access" and entry_reads > 1),
+                "data_type": "synthetic",
+                **({"preview": {"pr": 42}} if fault == "leaked_build" else {}),
             }
         assert query["view"] == "research_foundation"
         page: dict[str, Any] = {"project_id": "p", "next_cursor": None}

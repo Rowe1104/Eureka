@@ -605,25 +605,3 @@ code {
 .studio select {
   width: 100%;
 }
-
-.preview-build {
-  margin: 1rem 0;
-  padding: 0.85rem 1rem;
-  border: 1px solid currentColor;
-}
-.preview-build summary {
-  cursor: pointer;
-  font-weight: 600;
-}
-.preview-build dl {
-  margin: 0.8rem 0 0;
-}
-.preview-build dl > div {
-  display: grid;
-  grid-template-columns: minmax(7rem, 22%) 1fr;
-  gap: 0.6rem;
-}
-.preview-build dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}

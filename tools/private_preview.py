@@ -416,10 +416,28 @@ def browser_code(slot: Path) -> str:
 def inspect_live(slot: Path) -> dict[str, Any]:
     owner = json.loads((slot / "owner.json").read_text())
     facts = json.loads((slot / "public/build.json").read_text())
+    if facts["tested_candidate_sha"] != owner["candidate"] or facts["pr"] != int(slot.parent.name):
+        raise ValueError("Build facts differ from the selected Preview slot")
     for service, key in (("web", "web_image"), ("private-workspace", "runtime_image")):
         container = stack(slot, "ps", "-q", service, capture=True)
         if run(*DOCKER, "inspect", "--format", "{{.Image}}", container, capture=True) != facts[key]:
             raise ValueError(f"Unexpected running {service} image")
+        labels = json.loads(
+            run(
+                *DOCKER,
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Labels}}",
+                facts[key],
+                capture=True,
+            )
+        )
+        if any(
+            labels.get("eureka." + k) != facts[k]
+            for k in ("tested_candidate_sha", "source_head_sha", "base_sha")
+        ):
+            raise ValueError(f"Unexpected candidate labels on {service} image")
     address = stack(slot, "port", "web", "3000", capture=True)
     if address != f"127.0.0.1:{owner['port']}":
         raise ValueError("Unexpected Preview browser binding")
@@ -434,10 +452,34 @@ def inspect_live(slot: Path) -> dict[str, Any]:
     )
     with urllib.request.urlopen(req, timeout=30) as response:
         entry = json.load(response)
-    if not all(entry["preview"].get(k) == v for k, v in facts.items() if k != "updated_at"):
-        raise ValueError("Studio read model differs from the verified build")
+    # Query the selected container over the operator channel, including when rolling back.
+    live = json.loads(
+        stack(
+            slot,
+            "exec",
+            "-T",
+            "private-workspace",
+            "python",
+            "-c",
+            """import json
+import yaml
+from eureka.private_runtime import CONTRACT, Deployment
+
+deployment = Deployment.load()
+deployment.check()
+print(json.dumps({
+    "project": str(deployment.config.ref("project")),
+    "migration": ", ".join(sorted(deployment.heads)),
+    "protocol": "ARP " + str(yaml.safe_load(CONTRACT.read_bytes())["info"]["version"]),
+}))
+""",
+            capture=True,
+        )
+    )
+    if live["project"] != entry["project_id"]:
+        raise ValueError("Studio project differs from the selected deployment")
     return dict(
-        url="http://" + address + "/studio", project=entry["project_id"], **entry["preview"]
+        url="http://" + address + "/studio", **live, **facts, status="ready", run_id=owner["run_id"]
     )
 
 

@@ -18,13 +18,9 @@ const labels = {
 
 export function verifyFoundationEntry(entry, expected) {
   assert.equal(entry.project_id, expected.project_id);
-  assert.equal(
-    entry.preview?.tested_candidate_sha,
-    expected.tested_candidate_sha,
-  );
-  assert.equal(entry.preview.work_package, "WP-01");
-  assert.equal(entry.preview.data_type, "synthetic");
-  assert.equal(entry.preview.freshness, "current");
+  assert.equal(entry.data_type, "synthetic");
+  assert.equal(entry.can_read_goals, true);
+  assert(!Object.hasOwn(entry, "preview"));
 }
 
 function label(record) {

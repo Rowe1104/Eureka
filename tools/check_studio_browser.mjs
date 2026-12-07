@@ -1,26 +1,47 @@
 // Real Chromium navigation against a loopback private host. Read the access code only from stdin.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [address, output, expectedSha, mode, expectedFile] =
+const [address, output, expectedSha, pr, mode, expectedFile, ...extra] =
   process.argv.slice(2);
-const follow = mode === "--watch-stale";
 assert(
-  (!mode && !expectedFile) ||
-    (follow && expectedSha && !expectedFile) ||
-    (mode === "--foundation" && expectedSha && expectedFile),
+  !extra.length &&
+    ((!expectedSha && !pr) ||
+      (/^[0-9a-f]{40}$/.test(expectedSha) && /^[1-9][0-9]*$/.test(pr))),
 );
+assert(
+  (!mode && !expectedFile) || (mode === "--foundation" && pr && expectedFile),
+);
+function operatorStatus() {
+  const script = fileURLToPath(
+    new URL("./private_preview.py", import.meta.url),
+  );
+  const status = JSON.parse(
+    execFileSync("python3", [script, "status", "--pr", pr], {
+      encoding: "utf8",
+    }),
+  );
+  assert.equal(status.pr, Number(pr));
+  assert.equal(status.tested_candidate_sha, expectedSha);
+  assert.equal(status.url, address);
+  assert.equal(status.data_type, "synthetic");
+  assert.equal(status.freshness, "current");
+  if (mode === "--foundation") assert.equal(status.work_package, "WP-01");
+  return status;
+}
 const url = new URL(address);
 assert(
   url.protocol === "http:" &&
     url.hostname === "127.0.0.1" &&
     url.pathname === "/studio",
 );
+const operator = pr ? operatorStatus() : null;
 let code = "";
 for await (const chunk of process.stdin) code += chunk;
 assert(code.trim().length > 0 && code.trim().length <= 2048);
@@ -78,6 +99,7 @@ try {
     finalEntry;
   const statuses = [];
   let responseReadErrors = 0;
+  const exposedBuildFields = new Set();
   const pending = new Map();
   socket.addEventListener("message", ({ data }) => {
     const msg = JSON.parse(data);
@@ -103,6 +125,18 @@ try {
       send("Network.getResponseBody", { requestId: msg.params.requestId })
         .then(({ body }) => {
           const row = JSON.parse(body);
+          if (operator) {
+            for (const key of [
+              "source_head_sha",
+              "base_sha",
+              "tested_candidate_sha",
+              "runtime_image",
+              "web_image",
+            ]) {
+              if (body.includes(operator[key]) || Object.hasOwn(row, key))
+                exposedBuildFields.add(key);
+            }
+          }
           if (row.project_id && row.identity) entry = row;
           if (
             finalRequests.delete(msg.params.requestId) &&
@@ -200,23 +234,42 @@ try {
     throw error;
   }
   const report = {
-    tested_candidate_sha: expectedSha || process.env.GITHUB_SHA || null,
+    operator,
     project: entry.project_id,
     projection: operations.projection_ref,
     ready_count: operations.ready_count,
-    preview: entry.preview ?? null,
   };
-  if (expectedSha) {
-    assert.equal(report.preview?.tested_candidate_sha, expectedSha);
-    assert.equal(report.preview.data_type, "synthetic");
-    assert(
-      await inspect(
-        'document.querySelector(".preview-build")?.innerText.includes(' +
-          JSON.stringify(expectedSha) +
-          ")",
-      ),
-    );
+  async function checkResearchEntry(row) {
+    for (const field of [
+      "preview",
+      "pr",
+      "source_head_sha",
+      "base_sha",
+      "tested_candidate_sha",
+      "runtime_image",
+      "web_image",
+      "run_id",
+      "work_package",
+      "freshness",
+    ])
+      assert(!Object.hasOwn(row, field), field);
+    if (operator) {
+      assert.equal(row.data_type, "synthetic");
+      assert.equal(row.project_id, operator.project);
+      const text = await inspect("document.body.innerText");
+      assert(text.includes("Synthetic data"));
+      assert(!/PR #|Tested candidate|Runtime image ID/.test(text));
+      for (const key of [
+        "source_head_sha",
+        "base_sha",
+        "tested_candidate_sha",
+        "runtime_image",
+        "web_image",
+      ])
+        assert(!text.includes(operator[key]), key);
+    }
   }
+  await checkResearchEntry(entry);
   await mkdir(output, { recursive: true });
   const shot = await send("Page.captureScreenshot", {
     format: "png",
@@ -244,31 +297,7 @@ try {
     navigationComplete = true;
     await until(() => finalEntry, "fresh entry after foundation navigation");
     verifyFoundationEntry(finalEntry, expected);
-    report.preview = finalEntry.preview;
-  }
-  if (follow) {
-    assert.equal(entry.preview.freshness, "current");
-    await writeFile(
-      path.join(output, "watching.json"),
-      JSON.stringify({ candidate: expectedSha, project: entry.project_id }),
-    );
-    await until(
-      async () =>
-        entry?.preview?.freshness === "stale" &&
-        (await inspect(
-          'document.querySelector(".preview-build")?.innerText.includes("stale")',
-        )),
-      "signed-in candidate becoming stale",
-      15 * 60 * 1000,
-    );
-    assert.equal(entry.project_id, report.project);
-    assert.equal(entry.preview.tested_candidate_sha, expectedSha);
-    report.signed_in_freshness = ["current", "stale"];
-    const stale = await send("Page.captureScreenshot", { format: "png" });
-    await writeFile(
-      path.join(output, "stale.png"),
-      Buffer.from(stale.data, "base64"),
-    );
+    await checkResearchEntry(finalEntry);
   }
   await inspect('document.querySelector(".byline button").click()');
   await until(
@@ -297,6 +326,11 @@ try {
       ),
     "credential denial",
   );
+  if (operator) {
+    assert.equal(responseReadErrors, 0);
+    assert.deepEqual([...exposedBuildFields], []);
+    assert.deepEqual(operatorStatus(), operator);
+  }
   const version = await send("Browser.getVersion");
   await writeFile(
     path.join(output, "browser.json"),
