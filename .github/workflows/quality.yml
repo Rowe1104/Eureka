@@ -197,7 +197,7 @@ jobs:
   compose_parts:
     name: Compose (${{ matrix.lane }})
     needs: [plan, components]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped')
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_l2 == 'true' && (needs.components.result == 'success' || needs.components.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -292,7 +292,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           printf '%s\n' "$NEEDS" > "$RUNNER_TEMP/needs.json"
-          mkdir -p verification/na
+          mkdir -p verification/na receipts
           python3 tools/quality_gate.py evaluate --actions-needs "$RUNNER_TEMP/needs.json" --plan verification/plan.json --results verification/na receipts --output-json verdict.json --summary-markdown "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
