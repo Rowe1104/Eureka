@@ -40,6 +40,6 @@ RUN uv sync --locked --no-editable --group contracts --group integration
 COPY alembic.ini AGENTS.md README.md ./
 COPY migrations ./migrations
 COPY docs ./docs
-COPY tools/check_contracts.py tools/enable_dev_worker.py tools/run_integration.py tools/serve_arp_fixture.py ./tools/
+COPY tools/change_impact.py tools/check_contracts.py tools/ci_groups.py tools/enable_dev_worker.py tools/measure_pg_locks.py tools/quality_gate.py tools/run_integration.py tools/serve_arp_fixture.py ./tools/
 COPY tests ./tests
 USER 65532:65532
