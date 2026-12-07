@@ -87,6 +87,9 @@ def test_plan_outputs_match_applicable_executors(
     assert json.loads(values["static_only"]) is static
     assert json.loads(values["run_python"]) is python
     assert json.loads(values["run_web"]) is web
+    assert json.loads(values["na_checks"]) == [
+        name for name, applicable in (("S0 Python", python), ("S0 Web", web)) if not applicable
+    ]
     assert json.loads(values["compose_lanes"]) == lanes
     assert json.loads(values["distributed_write"]) is (lanes == STRICT_LANES)
     if paths == DOCS_66:

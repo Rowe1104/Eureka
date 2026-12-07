@@ -205,7 +205,7 @@ python3 tools/private_preview.py discover --pr "$PR"
 | 普通标签增删 | 独立并发组内跳过执行，保留当前候选的运行及必选检查。Ready 的 `ci-risk` 也按普通标签处理。 |
 | 手动运行 | Actions → Engineering quality → Run workflow，选择分支与已有选项；核对该提交和第一父提交。主干 Contract validation 继续独立运行。 |
 
-Draft 和手动验证的汇总检查使用 `Preflight` 名称。合并按 Ready 运行核对 GitHub Actions 的 S0 Compose、S0 Python、S0 Web 及 Eureka Quality Gate，查看适用项的实际结果与不适用理由。工作包指定完整三阶段时确保使用完整计划，并逐阶段核对日志。
+Draft 和手动验证的执行结果使用 `Preflight` 名称。合并按 Ready 运行核对 GitHub Actions 的 S0 Compose、S0 Python、S0 Web 及 Eureka Quality Gate。若 Python 或 Web 不适用，Gate 校验该候选的不适用回执后，Actions 才在对应的 S0 检查摘要注明原因所在。工作包指定完整三阶段时确保使用完整计划，并逐阶段核对日志。
 
 普通 Markdown、契约目录的说明与索引、证据截图只检查本地链接及图片。CI 用 Docker 的 `verify-files` 目标对照 checkout 与实际复制进 verify 的文件，运行时不启动服务。设计检查器读取的 DEV、INV、SEQ、FMEA、TC 表仍执行契约校验。机读契约、冻结协议和随服务发布的 `src/eureka/join.md` 按运行输入验证。
 

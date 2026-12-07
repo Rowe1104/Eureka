@@ -13,11 +13,15 @@ const statusFunctions = new Map(['always', 'cancelled'].map(name => [
 
 // Evaluate the checked-in expressions with the Actions language library.
 // Job scheduling and GitHub's check-run publication are verified on the PR.
-function evaluate(expression, context) {
+function evaluateValue(expression, context) {
   const tokens = new Lexer(expression).lex().tokens;
   const ast = new Parser(tokens, Object.keys(context), [...statusFunctions.values()]).parse();
   const values = JSON.parse(JSON.stringify(context), data.reviver);
-  return new Evaluator(ast, values, statusFunctions).evaluate().coerceString();
+  return new Evaluator(ast, values, statusFunctions).evaluate();
+}
+
+function evaluate(expression, context) {
+  return evaluateValue(expression, context).coerceString();
 }
 
 function render(template, context) {
@@ -115,4 +119,27 @@ test('failed Ready plan reaches both joins and manual verification stays separat
   assertRoute(manual, { heavy: true });
   assert.equal(manual.cancel, 'false');
   assert.notEqual(manual.group, exercise({ action: 'opened', draft: false }).group);
+});
+
+test('inapplicable S0 contexts require the Ready verdict for this plan', () => {
+  const report = jobs.inapplicable_l0;
+  assert.deepEqual(report.needs, ['plan', 'gate']);
+  const na = ['S0 Python', 'S0 Web'];
+  const context = {
+    github: { event: { pull_request: { draft: false } } },
+    needs: { plan: { result: 'success', outputs: { na_checks: JSON.stringify(na) } }, gate: {} },
+  };
+  for (const result of ['skipped', 'failure', 'cancelled', 'success']) {
+    context.needs.gate.result = result;
+    assert.equal(evaluate(report.if, context), String(result === 'success'));
+  }
+  const matrix = evaluateValue(report.strategy.matrix.check.slice(3, -2), context);
+  assert.deepEqual(matrix.values().map(value => render(report.name, {
+    matrix: { check: value.coerceString() },
+  })), na);
+  context.github.event.pull_request.draft = true;
+  assert.equal(evaluate(report.if, context), 'false');
+  context.github.event.pull_request.draft = false;
+  context.needs.plan.outputs.na_checks = '[]';
+  assert.equal(evaluate(report.if, context), 'false');
 });

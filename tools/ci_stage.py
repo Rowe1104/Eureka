@@ -112,6 +112,12 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
             if any(row["selected"] for row in data["compose"]["scenarios"].values()):
                 lanes.append("science")
     with github_output.open("a") as handle:
+        na_checks = [
+            name
+            for name, job in (("S0 Python", "l0-python"), ("S0 Web", "l0-web"))
+            if job not in required
+        ]
+        print("na_checks=" + json.dumps(na_checks), file=handle)
         for job in ("python", "web"):
             print(f"run_{job}=" + str(f"l0-{job}" in required).lower(), file=handle)
         static_only = plan.matched_rules == ("static-docs",)

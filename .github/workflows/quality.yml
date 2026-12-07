@@ -46,6 +46,7 @@ jobs:
         ${{ (!github.event.pull_request.draft ||
         contains(github.event.pull_request.labels.*.name, 'release-candidate') ||
         contains(github.event.pull_request.labels.*.name, 'ci-risk')) && 'true' || 'false' }}
+      na_checks: ${{ steps.plan.outputs.na_checks }}
       components: ${{ steps.plan.outputs.components }}
       run_components: ${{ steps.plan.outputs.run_components }}
       run_l2: ${{ steps.plan.outputs.run_l2 }}
@@ -80,6 +81,25 @@ jobs:
           name: plan-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verification/
           retention-days: 14
+
+  # GitHub can publish a skipped dynamic job under the raw name expression.
+  # Report a required L0 context only after the Gate verified its N/A receipt.
+  inapplicable_l0:
+    needs: [plan, gate]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.gate.result == 'success' &&
+      github.event.pull_request && !github.event.pull_request.draft &&
+      needs.plan.outputs.na_checks != '[]'
+    strategy:
+      matrix:
+        check: ${{ fromJSON(needs.plan.outputs.na_checks) }}
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record verified non-applicability
+        env:
+          CHECK: ${{ matrix.check }}
+        run: echo "$CHECK is not applicable to $GITHUB_SHA. See the plan and verified Gate verdict for this run." >> "$GITHUB_STEP_SUMMARY"
 
   contracts:
     name: ${{ github.event.pull_request && !github.event.pull_request.draft && (!github.event.label || github.event.label.name == 'release-candidate') && 'validate' || 'Preflight contracts' }}
