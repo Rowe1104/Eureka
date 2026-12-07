@@ -58,6 +58,8 @@ def upgrade() -> None:
               WHERE v.payload->>f IS NOT NULL
             UNION ALL SELECT v.project_id,v.version_ref,(s->>'id')::uuid FROM research_version v
               CROSS JOIN LATERAL jsonb_array_elements(v.source_refs) s
+            UNION ALL SELECT v.project_id,v.version_ref,p.judgment_id FROM research_version v
+              JOIN publication_release p ON (p.project_id,p.id)=(v.project_id,(v.payload->>'publication_ref')::uuid)
             UNION ALL SELECT project_id,judgment_ref,manifest_ref FROM research_support
             UNION ALL SELECT project_id,from_version_id,to_version_id FROM provenance_edge
               WHERE kind NOT IN ('supersedes','reopens')

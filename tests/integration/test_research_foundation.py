@@ -437,7 +437,7 @@ def test_research_chain_and_protective_rollback(
         == code_bytes
     )
 
-    exercise_formal_support(database, case, kernel, claim, hypothesis, code)
+    exercise_formal_support(database, case, kernel, claim, unit, hypothesis, code)
     for i in range(11):
         add(ResearchUnit(question=f"Question {i}", phenomenon="synthetic"), program)
     first = view()

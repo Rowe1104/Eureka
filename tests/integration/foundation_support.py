@@ -21,6 +21,7 @@ from eureka.dare.research_foundation import (
     ExperimentPlan,
     Link,
     ResearchDraft,
+    ResearchFinding,
     ResearchManifest,
 )
 
@@ -36,6 +37,7 @@ def exercise_formal_support(
     case: Case,
     kernel: PostgresResearchFoundation,
     claim: UUID,
+    unit: Link,
     hypothesis: Link,
     code: CodeSnapshot,
 ) -> None:
@@ -75,7 +77,7 @@ def exercise_formal_support(
         )
 
     def draft(
-        payload: ExperimentPlan | EvidenceProfile | ResearchManifest, *links: Link
+        payload: ExperimentPlan | EvidenceProfile | ResearchManifest | ResearchFinding, *links: Link
     ) -> ResearchDraft:
         return ResearchDraft(
             goal_ref=goal,
@@ -251,11 +253,35 @@ def exercise_formal_support(
     with pytest.raises(Rejected, match="independence_unmet"):
         publish(database, contributor_peer, release, call)
     publish(database, release_owner, release, call)
+    finding = ResearchFinding(
+        finding_type="synthesis",
+        outcome="derived",
+        summary="synthetic release summary",
+        claim_version_ref=None,
+        knowledge_version_ref=None,
+        analysis_ref=None,
+        publication_ref=release,
+        novelty_search="unknown",
+        value="synthetic release reference",
+        limits=("synthetic",),
+        reuse=("reviewed release",),
+        contributions=("fixture author",),
+    )
+    finding_ref = kernel.record_research_version(next_command(ctx, 0), draft(finding, unit))
     kernel.retract_research_version(
         next_command(ctx, 0), profile_link.version_ref, "synthetic withdrawal"
     )
     with psycopg.connect(database) as db:
         assert db.execute("SELECT FROM publication_blocked WHERE id=%s", (judgment,)).fetchall()
+    with pytest.raises(Rejected, match="withdrawn_reference"):
+        kernel.record_research_version(
+            next_command(ctx, 0),
+            draft(
+                finding.model_copy(update={"publication_ref": None}),
+                unit,
+                Link(role="research_finding", version_ref=finding_ref),
+            ),
+        )
     with pytest.raises(Rejected, match="not_found"):
         PostgresPublications(database).released_projection(release_owner, release)
     with pytest.raises(Rejected, match="not_found"):
