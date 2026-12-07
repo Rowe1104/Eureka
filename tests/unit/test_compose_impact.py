@@ -33,7 +33,7 @@ def test_scenario_selection(
     monkeypatch.syspath_prepend(str(TOOLS))
     impact = importlib.import_module("compose_impact")
     selection = impact.select_science(
-        {"changed_files": paths, "fail_closed_reason": None}, release=release
+        {"l2_paths": paths, "fail_closed_reason": None}, release=release
     )
     assert {name for name, row in selection["scenarios"].items() if row["selected"]} == expected
     assert all(row["reason"] for row in selection["scenarios"].values())

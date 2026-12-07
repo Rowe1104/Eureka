@@ -49,8 +49,8 @@ def test_pure_markdown_docs_mark_l1_l2_l3_not_applicable_with_reason() -> None:
     assert plan.tested_candidate_sha == CANDIDATE_SHA
     jobs = _job_map(plan)
     assert jobs["l0-contracts"][0] == "REQUIRED"
-    assert jobs["l0-python"][0] == "REQUIRED"
-    assert jobs["l0-web"][0] == "REQUIRED"
+    assert jobs["l0-python"][0] == "NOT_APPLICABLE"
+    assert jobs["l0-web"][0] == "NOT_APPLICABLE"
     for group in mod.L1_COMPONENT_GROUPS:
         req, reason = jobs[f"l1-{group}"]
         assert req == "NOT_APPLICABLE"
@@ -60,7 +60,9 @@ def test_pure_markdown_docs_mark_l1_l2_l3_not_applicable_with_reason() -> None:
     assert jobs["l4-long-running-validation"] == ("NOT_APPLICABLE", "manual_or_scheduled_only")
 
 
-@pytest.mark.parametrize("contract", ["openapi.yaml", "method-strategy.schema.json", "README.md"])
+@pytest.mark.parametrize(
+    "contract", ["openapi.yaml", "method-strategy.schema.json", "kernel-state-machines.json"]
+)
 def test_contracts_and_frozen_protocols_are_never_treated_as_docs_only(contract: str) -> None:
     mod = _load_module()
     oas_plan = mod.classify_changes(

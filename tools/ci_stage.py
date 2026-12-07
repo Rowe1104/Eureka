@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import ParseError
 
-from change_impact import classify_changes, git_changed_files, git_rev_parse
+from change_impact import (
+    DESIGN_INPUTS,
+    classify_changes,
+    git_changed_files,
+    git_rev_parse,
+    is_static_doc,
+)
 from ci_groups import L1_JOB_BY_GROUP, L3_JOB, L4_JOB
 from compose_coverage import covered_cases
 from compose_impact import select_science
@@ -92,7 +98,27 @@ def plan_candidate(output: Path, github_output: Path, long_run: bool) -> None:
             )
     (output / "plan.json").write_text(json.dumps(data, indent=2) + "\n")
     components = [j for j in (*L1_JOB_BY_GROUP.values(), L3_JOB, L4_JOB) if j in required]
+    lanes: list[str] = []
+    if "l2-system-acceptance" in required:
+        if data["compose"]["web_smoke_only"]:
+            lanes = ["web-smoke"]
+        elif os.environ.get("COMPOSE_MODE") == "serial":
+            lanes = ["all"]
+        else:
+            lanes = ["phases"]
+            if any(row["selected"] for row in data["compose"]["scenarios"].values()):
+                lanes.append("science")
     with github_output.open("a") as handle:
+        for job in ("python", "web"):
+            print(f"run_{job}=" + str(f"l0-{job}" in required).lower(), file=handle)
+        static_only = plan.matched_rules == ("static-docs",)
+        doc_image = plan.fail_closed or any(
+            is_static_doc(p) or p in DESIGN_INPUTS or p in {"Dockerfile", ".dockerignore"}
+            for p in files
+        )
+        print("doc_image=" + str(doc_image).lower(), file=handle)
+        print("static_only=" + str(static_only).lower(), file=handle)
+        print("compose_lanes=" + json.dumps(lanes), file=handle)
         print("components=" + json.dumps(components), file=handle)
         print("run_components=" + str(bool(components)).lower(), file=handle)
         print("run_l2=" + str("l2-system-acceptance" in required).lower(), file=handle)
@@ -107,7 +133,9 @@ def verify_compose(receipts: Path, ids: dict[str, str]) -> None:
         if result != "skipped":
             raise ValueError("Unexpected Compose result for inapplicable L2")
         return
-    lanes = {"parallel": {"science", "phases"}, "serial": {"all"}}[os.environ["COMPOSE_MODE"]]
+    lanes = set(json.loads(os.environ["COMPOSE_LANES"]))
+    if lanes not in ({"science", "phases"}, {"phases"}, {"all"}, {"web-smoke"}):
+        raise ValueError("Invalid Compose lane plan")
     if result != "success" or {p.stem for p in receipts.glob("*.json")} != lanes:
         raise ValueError("Missing successful Compose lane")
     for lane in lanes:

@@ -9,6 +9,7 @@
 !tests/
 !tests/**
 !tools/
+!tools/check_doc_links.py
 !tools/check_contracts.py
 !tools/enable_dev_worker.py
 !docs/

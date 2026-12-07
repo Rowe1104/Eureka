@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import re
 from collections import Counter
+from check_doc_links import check_doc_links
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_spec
@@ -224,15 +225,7 @@ def check_design():
     assert set(range(1, 16)) <= seq_ids
     risk_ids = {int(x) for x in re.findall(r"^\| F-(\d{2}) \|", risk, re.M)}
     assert set(range(1, 25)) <= risk_ids
-    checked = 0
-    for path in [ROOT / "README.md", ROOT / "AGENTS.md", *(ROOT / "docs").rglob("*.md")]:
-        for link in re.findall(r"\[[^\]\n]*\]\(([^)\n]+)\)", path.read_text(encoding="utf-8")):
-            if re.match(r"^(https?:|mailto:|#|<|/)", link):
-                continue
-            target = link.split("#", 1)[0]
-            if target:
-                assert (path.parent / target).exists(), f"Broken local path: {path.name}: {link}"
-                checked += 1
+    checked = check_doc_links(ROOT)
     print(f"Design: {len(tasks)} tasks ({sum(map(len, tasks.values()))} dependency edges, acyclic), {len(inv_ids)} invariants, {len(seq_ids)} sequences, {len(risk_ids)} FMEA entries, {checked} local document links.")
 
 def main():

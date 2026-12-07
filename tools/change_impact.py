@@ -128,6 +128,7 @@ class VerificationPlan:
     tested_candidate_sha: str
     head_only: bool
     changed_files: tuple[str, ...]
+    l2_paths: tuple[str, ...]
     matched_rules: tuple[str, ...]
     unrecognized_files: tuple[str, ...]
     fail_closed: bool
@@ -144,6 +145,7 @@ class VerificationPlan:
             "head_only": self.head_only,
             "changed_files": list(self.changed_files),
             "matched_rules": list(self.matched_rules),
+            "l2_paths": list(self.l2_paths),
             "unrecognized_files": list(self.unrecognized_files),
             "fail_closed": self.fail_closed,
             "fail_closed_reason": self.fail_closed_reason,
@@ -159,14 +161,30 @@ def _matches_any(path: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
 
 
-def is_pure_markdown_doc(path: str) -> bool:
-    if path in {"README.md", "AGENTS.md"}:
+# These Markdown tables are parsed by check_contracts.check_design.
+DESIGN_INPUTS = {
+    "docs/standards/06-测试用例.md",
+    "docs/standards/15-开发任务计划.md",
+    "docs/standards/18-系统架构不变量规范.md",
+    "docs/standards/19-核心业务交互时序设计.md",
+    "docs/standards/20-系统风险分析与FMEA.md",
+}
+
+# Reviewed display inputs served by the Studio image. Routing, private HTTP,
+# package/build configuration and new unreviewed modules retain full L2.
+STUDIO_DISPLAY = {
+    "apps/web/app/workspace.css",
+    "apps/web/app/observatory.css",
+    "apps/web/app/presentation.tsx",
+}
+
+
+def is_static_doc(path: str) -> bool:
+    if path in {"README.md", "AGENTS.md", "docs/research-protocols/README.md"}:
         return True
-    if not path.startswith("docs/") or not path.endswith(".md"):
+    if path.startswith("docs/research-protocols/"):
         return False
-    if path.startswith("docs/standards/contracts/") or path.startswith("docs/research-protocols/"):
-        return False
-    return True
+    return path.startswith("docs/") and path.endswith((".md", ".png")) and path not in DESIGN_INPUTS
 
 
 def _is_contract_or_protocol(path: str) -> bool:
@@ -204,6 +222,7 @@ def classify_changes(
     matched_rules: set[str] = set()
     unrecognized: list[str] = []
     l1_groups: dict[str, set[str]] = {}
+    l2_paths: set[str] = set()
     l2_reasons: set[str] = set()
     l3_reasons: set[str] = set()
     fail_closed_reason: str | None = None
@@ -215,14 +234,26 @@ def classify_changes(
         for group in L1_COMPONENT_GROUPS:
             require_l1(group, rule)
 
+    def require_l2(path: str, reason: str) -> None:
+        l2_paths.add(path)
+        l2_reasons.add(reason)
+
     if diff_error:
         fail_closed_reason = f"diff_error:{diff_error}"
     elif not normalized:
         fail_closed_reason = "empty_diff"
     else:
         for path in normalized:
-            if is_pure_markdown_doc(path):
-                matched_rules.add("pure-docs")
+            if is_static_doc(path):
+                matched_rules.add("static-docs")
+                continue
+
+            if path in DESIGN_INPUTS:
+                matched_rules.add("design-tables")
+                continue
+
+            if path == "apps/web/tests/web.test.mjs":
+                matched_rules.add("web-tests")
                 continue
 
             if _is_contract_or_protocol(path):
@@ -230,15 +261,15 @@ def classify_changes(
                 require_l1("kernel-authority", "contracts-or-protocols")
                 require_l1("agent-execution", "contracts-or-protocols")
                 require_l1("research-evidence", "contracts-or-protocols")
-                l2_reasons.add("runtime-contract-or-protocol")
+                require_l2(path, "runtime-contract-or-protocol")
                 if path.startswith("docs/research-protocols/"):
                     l3_reasons.add("frozen-research-protocol")
                 continue
 
             if path.startswith("apps/web/") or path == "src/eureka/web_workspace.py":
-                matched_rules.add("web-studio")
+                matched_rules.add("studio-display" if path in STUDIO_DISPLAY else "web-studio")
                 require_l1("web-workspace", "web-studio")
-                l2_reasons.add("web-studio")
+                require_l2(path, "web-studio")
                 continue
 
             if _matches_any(path, INFRA_MIGRATION_PATTERNS):
@@ -246,10 +277,10 @@ def classify_changes(
                 if path.startswith("migrations/") or path == "alembic.ini":
                     require_l1("storage-migration-recovery", "migrations")
                     require_l1("kernel-authority", "migrations")
-                    l2_reasons.add("migrations")
+                    require_l2(path, "migrations")
                 else:
                     require_all_l1("runtime-infra-or-dependencies")
-                    l2_reasons.add("runtime-infra-or-dependencies")
+                    require_l2(path, "runtime-infra-or-dependencies")
                     l3_reasons.add("runtime-infra-or-dependencies")
                 continue
 
@@ -258,7 +289,7 @@ def classify_changes(
                 require_l1("research-evidence", "research-evidence-code")
                 if path.startswith("src/eureka/dare/"):
                     require_l1("kernel-authority", "research-evidence-dare")
-                l2_reasons.add("research-evidence-code")
+                require_l2(path, "research-evidence-code")
                 l3_reasons.add("research-evidence-code")
                 continue
 
@@ -266,26 +297,26 @@ def classify_changes(
                 matched_rules.add("agent-execution-code")
                 require_l1("agent-execution", "agent-execution-code")
                 require_l1("kernel-authority", "agent-execution-code")
-                l2_reasons.add("agent-execution-code")
+                require_l2(path, "agent-execution-code")
                 continue
 
             if _matches_any(path, STORAGE_RECOVERY_MODULES):
                 matched_rules.add("storage-recovery-code")
                 require_l1("storage-migration-recovery", "storage-recovery-code")
                 require_l1("kernel-authority", "storage-recovery-code")
-                l2_reasons.add("storage-recovery-code")
+                require_l2(path, "storage-recovery-code")
                 continue
 
             if _matches_any(path, KERNEL_RUNTIME_MODULES):
                 matched_rules.add("dare-kernel-or-runtime")
                 require_all_l1("dare-kernel-or-runtime")
-                l2_reasons.add("dare-kernel-or-runtime")
+                require_l2(path, "dare-kernel-or-runtime")
                 continue
 
             if path.startswith(".github/workflows/") or path.startswith("tools/"):
                 matched_rules.add("ci-workflows-or-tools")
                 require_all_l1("ci-workflows-or-tools")
-                l2_reasons.add("ci-workflows-or-tools")
+                require_l2(path, "ci-workflows-or-tools")
                 l3_reasons.add("ci-workflows-or-tools")
                 continue
 
@@ -295,15 +326,15 @@ def classify_changes(
                 if group is None:
                     # Shared integration fixtures/helpers affect all integration groups and L2.
                     require_all_l1("integration-shared-support")
-                    l2_reasons.add("integration-shared-support")
+                    require_l2(path, "integration-shared-support")
                 elif group == "system-acceptance":
-                    l2_reasons.add("system-acceptance-test")
+                    require_l2(path, "system-acceptance-test")
                 else:
                     require_l1(group, "integration-test-group")
                     if group == "research-evidence":
                         l3_reasons.add("research-evidence-integration-test")
                     if group in {"storage-migration-recovery", "web-workspace"}:
-                        l2_reasons.add(f"{group}-integration-test")
+                        require_l2(path, f"{group}-integration-test")
                 continue
 
             if path.startswith("tests/unit/") or path.startswith("tests/architecture/"):
@@ -321,10 +352,16 @@ def classify_changes(
                     l3_reasons.add("scientific-unit-test")
                 if any(
                     token in path
-                    for token in ("run_integration", "ci_groups", "change_impact", "quality_gate")
+                    for token in (
+                        "run_integration",
+                        "ci_",
+                        "compose_impact",
+                        "change_impact",
+                        "quality_gate",
+                    )
                 ):
                     require_all_l1("ci-gate-self-test")
-                    l2_reasons.add("ci-gate-self-test")
+                    require_l2(path, "ci-gate-self-test")
                 continue
 
             if path in {".gitignore", ".gitattributes"}:
@@ -343,13 +380,32 @@ def classify_changes(
         l2_reasons.add(fail_closed_reason or "fail-closed")
         l3_reasons.add(fail_closed_reason or "fail-closed")
 
+    docs_only = not fail_closed and matched_rules <= {"static-docs", "design-tables"}
+    default_na_reason = "docs_only_change" if docs_only else "no_impacted_paths_for_job"
+    scoped = (
+        not fail_closed
+        and matched_rules
+        <= {
+            "static-docs",
+            "design-tables",
+            "web-tests",
+            "studio-display",
+            "unit-or-architecture-tests",
+        }
+        and "ci-gate-self-test" not in l2_reasons
+    )
+    l0_required = set(L0_JOBS)
+    if scoped:
+        if "unit-or-architecture-tests" not in matched_rules:
+            l0_required.remove("l0-python")
+        if matched_rules.isdisjoint({"web-tests", "studio-display"}):
+            l0_required.remove("l0-web")
     jobs = [
-        JobPlan(job=job, level="L0", requirement="REQUIRED", reason="L0 runs on every candidate")
+        JobPlan(job=job, level="L0", requirement="REQUIRED", reason="applicable static quality")
+        if job in l0_required
+        else JobPlan(job=job, level="L0", requirement="NOT_APPLICABLE", reason=default_na_reason)
         for job in L0_JOBS
     ]
-
-    docs_only = matched_rules == {"pure-docs"} and not fail_closed
-    default_na_reason = "docs_only_change" if docs_only else "no_impacted_paths_for_job"
 
     for group in L1_COMPONENT_GROUPS:
         job_name = L1_JOB_BY_GROUP[group]
@@ -432,6 +488,7 @@ def classify_changes(
         head_only=head_only
         or (event_name == "pull_request" and tested_candidate_sha == source_head_sha),
         changed_files=normalized,
+        l2_paths=tuple(sorted(l2_paths)),
         matched_rules=tuple(sorted(matched_rules)),
         unrecognized_files=tuple(sorted(unrecognized)),
         fail_closed=fail_closed,

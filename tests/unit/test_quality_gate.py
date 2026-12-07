@@ -205,9 +205,15 @@ def test_actions_cancelled_or_unexpected_skip_fails_even_with_matching_receipts(
     needs = {
         name: {"result": "success"} for name in ("plan", "contracts", "python", "web", "compose")
     }
-    needs["components"] = {"result": "skipped"}
+    for name in ("components", "python", "web"):
+        needs[name] = {"result": "skipped"}
     receipts = _results_for_plan(plan)
     assert gate.evaluate_gate(plan, receipts, actions_needs=needs).passed
+    for job in ("python", "web"):
+        for bad in ("cancelled", "failure", "success"):
+            needs[job]["result"] = bad
+            assert not gate.evaluate_gate(plan, receipts, actions_needs=needs).passed
+        needs[job]["result"] = "skipped"
     for bad in ("skipped", "cancelled", "timed_out", "failure"):
         needs["compose"]["result"] = bad
         assert not gate.evaluate_gate(plan, receipts, actions_needs=needs).passed

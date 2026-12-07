@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
 from typing import Any
 
-from change_impact import is_pure_markdown_doc
+from change_impact import STUDIO_DISPLAY
 
 SCIENCE = ("study", "method", "visibility")
 
@@ -34,14 +33,12 @@ INPUTS = {
 
 
 def select_science(plan: dict[str, Any], *, release: bool) -> dict[str, Any]:
-    paths = plan["changed_files"]
+    paths = plan["l2_paths"]
     reasons: dict[str, list[str]] = {name: [] for name in SCIENCE}
     full = "release_or_manual_validation" if release else plan["fail_closed_reason"]
     for path in paths:
-        if is_pure_markdown_doc(path):
-            continue
         domain = INPUTS.get(path)
-        if path.startswith("apps/web/app/") and PurePosixPath(path).suffix == ".css":
+        if path in STUDIO_DISPLAY:
             domain = "studio-display"
         if domain is None:
             full = full or f"shared_or_unclassified:{path}"
@@ -49,6 +46,7 @@ def select_science(plan: dict[str, Any], *, release: bool) -> dict[str, Any]:
         for scenario in CONSUMERS[domain]:
             reasons[scenario].append(f"{path} -> {domain} -> {scenario}")
     return {
+        "web_smoke_only": bool(paths) and not full and set(paths) <= STUDIO_DISPLAY,
         "full_reason": full,
         "scenarios": {
             name: {
