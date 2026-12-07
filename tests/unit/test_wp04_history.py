@@ -38,7 +38,10 @@ def history() -> dict[str, Any]:
         "incremental_cost": 0,
     }
     details = [
-        {"event": "observed", "observations": [reading]},
+        {
+            "event": "observed",
+            "observations": [{"trial": {"length": 3, "order": "ascending"}, "comparisons": 2}],
+        },
         {"event": "proposed", "proposal": proposal, "receipt": receipt},
         {"event": "observed", "observations": [reading]},
         {
@@ -430,3 +433,14 @@ def test_replayed_scientific_effects_are_rejected_even_with_new_versions(
     snapshot = Snapshot.model_validate(data)
     with pytest.raises(ValueError):
         reconcile(snapshot, snapshot, TransportEvidence.model_validate(evidence))
+
+
+@pytest.mark.parametrize("single_turn", [True, False])
+def test_proposed_experiment_must_add_a_new_condition(single_turn: bool) -> None:
+    data = orca_history()[0] if single_turn else history()
+    data["records"][0]["bounded_study"]["detail"]["observations"] = data["records"][2][
+        "bounded_study"
+    ]["detail"]["observations"]
+    snapshot = Snapshot.model_validate(data)
+    with pytest.raises(ValueError, match="already observed"):
+        reconcile(snapshot, snapshot)

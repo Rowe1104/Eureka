@@ -18,6 +18,7 @@ from eureka.dare.bounded_contracts import (
     OrcaTurnReceipt,
     Proposal,
     Proposed,
+    Trial,
     TurnUsage,
     UsageReceipt,
     Waiting,
@@ -257,10 +258,12 @@ def reconcile(
         product_gpt_reconciled=0,
     )
     requests: dict[UUID, UsageReceipt] = {}
+    observed_trials: set[Trial] = set()
     for index, record in enumerate(pg.records):
         study = record.bounded_study
         detail = study.detail
         if isinstance(detail, Observed):
+            observed_trials.update(row.trial for row in detail.observations)
             totals["observation_rows"] += len(detail.observations)
             if index == 0:
                 totals["initial_observation_rows"] = len(detail.observations)
@@ -289,6 +292,8 @@ def reconcile(
         if isinstance(detail, (Proposed, Waiting)):
             receipt = detail.receipt
             if isinstance(detail, Proposed):
+                if detail.proposal.trial in observed_trials:
+                    raise ValueError("proposed trial was already observed")
                 if receipt is None or receipt.disposition != "settled":
                     raise ValueError("proposal without settlement")
                 totals["proposals"] += 1
