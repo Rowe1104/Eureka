@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isRow } from "./data";
 import { useEssence } from "./essence";
 import { readFoundation, sameRecord, type Version } from "./foundation-reads";
 import {
@@ -7,7 +8,7 @@ import {
   type RequestView,
   type WorkspaceError,
 } from "./messages";
-import { Fields } from "./presentation";
+import { Fields, Grid } from "./presentation";
 
 const kinds: Record<string, [string, string]> = {
   program: ["Program", "研究计划"],
@@ -20,6 +21,39 @@ const kinds: Record<string, [string, string]> = {
   evidence_profile: ["Evidence requirements", "证据要求"],
   research_finding: ["Research finding", "研究成果"],
 };
+
+function RecordPayload({
+  record,
+  caption,
+}: {
+  record: Version;
+  caption: string;
+}) {
+  const { t } = useEssence();
+  const { alternatives, ...fields } = record.payload;
+  if (
+    record.kind !== "mechanism_hypothesis" ||
+    !Array.isArray(alternatives) ||
+    !alternatives.every(
+      (alternative) =>
+        isRow(alternative) &&
+        typeof alternative.explanation === "string" &&
+        typeof alternative.prediction === "string",
+    )
+  ) {
+    return <Fields row={record.payload} caption={caption} />;
+  }
+  return (
+    <>
+      <Fields row={fields} caption={caption} />
+      <Grid
+        rows={alternatives}
+        keys={["explanation", "prediction"]}
+        caption={t("Competing explanations", "竞争解释")}
+      />
+    </>
+  );
+}
 
 export function ResearchFoundation({
   request,
@@ -128,7 +162,7 @@ function FoundationView({
 
   function versionList(records: Version[]) {
     return (
-      <ul>
+      <ul className="relations">
         {records.map((record) => (
           <li key={record.version_ref}>
             <button className="link" onClick={() => open(record.version_ref)}>
@@ -221,8 +255,8 @@ function FoundationView({
                   source_refs: selected.source_refs,
                 }}
               />
-              <Fields
-                row={selected.payload}
+              <RecordPayload
+                record={selected}
                 caption={kindLabel(selected.kind)}
               />
               {selected.links.length > 0 && (
