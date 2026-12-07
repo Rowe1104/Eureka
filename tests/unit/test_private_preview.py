@@ -5,6 +5,8 @@ import hashlib
 import importlib
 import io
 import json
+import os
+import tarfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,32 @@ from typing import Any
 import pytest
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux/WSL Preview host")
+def test_private_umask_keeps_host_private_and_image_migrations_traversable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    preview = importlib.import_module("private_preview")
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name in ("candidate", "candidate/migrations", "candidate/migrations/versions"):
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            tar.addfile(entry)
+        entry = tarfile.TarInfo("candidate/migrations/versions/revision.py")
+        tar.addfile(entry)
+    mask = os.umask(0o077)
+    try:
+        src = tmp_path / "candidate"
+        src.mkdir()
+        preview.extract_candidate(archive.getvalue(), src)
+    finally:
+        os.umask(mask)
+    assert src.stat().st_mode & 0o777 == 0o700
+    assert (src / "migrations/versions").stat().st_mode & 0o777 == 0o755
+    assert (src / "migrations/versions/revision.py").stat().st_mode & 0o004
 
 
 @pytest.mark.parametrize(

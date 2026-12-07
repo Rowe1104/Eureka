@@ -141,6 +141,25 @@ def set_freshness(slot: Path, fresh: bool) -> None:
         write_json(path, facts, public=True)
 
 
+def extract_candidate(blob: bytes, src: Path) -> None:
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        files = tar.getmembers()
+        prefix = files[0].name.split("/")[0] + "/"
+        for member in files:
+            if member.name == prefix[:-1]:
+                continue
+            if not member.name.startswith(prefix) or not (member.isfile() or member.isdir()):
+                raise ValueError("Unexpected candidate archive member")
+            member.name = member.name[len(prefix) :]
+            if Path(member.name).is_absolute() or ".." in Path(member.name).parts:
+                raise ValueError("Invalid candidate archive path")
+            tar.extract(member, src, filter="data")
+            if member.isdir():
+                # data_filter leaves directory modes to the private operator umask.
+                # The candidate image runs as a different user and must traverse Git directories.
+                (src / member.name).chmod(0o755)
+
+
 def prepare(
     root: Path, pr: int, ids: dict[str, str], port: int, run_id: int, work_package: str
 ) -> Path:
@@ -165,18 +184,7 @@ def prepare(
     )
     src = slot / "src"
     src.mkdir()
-    with tarfile.open(
-        fileobj=io.BytesIO(gh_api("tarball/" + ids["tested_candidate_sha"])), mode="r:gz"
-    ) as tar:
-        files = tar.getmembers()
-        prefix = files[0].name.split("/")[0] + "/"
-        for member in files:
-            if member.name == prefix[:-1]:
-                continue
-            if not member.name.startswith(prefix) or not (member.isfile() or member.isdir()):
-                raise ValueError("Unexpected candidate archive member")
-            member.name = member.name[len(prefix) :]
-            tar.extract(member, src, filter="data")
+    extract_candidate(gh_api("tarball/" + ids["tested_candidate_sha"]), src)
     images = {}
     for component, context, options in (
         ("runtime", src, ["--target", "runtime"]),
