@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { isRow } from "./data";
 import { useEssence } from "./essence";
-import { readFoundation, sameRecord, type Version } from "./foundation-reads";
+import {
+  discoveryFor,
+  readFoundation,
+  referencesTo,
+  sameRecord,
+  type Version,
+} from "./foundation-reads";
 import {
   failure,
   message,
@@ -22,6 +28,19 @@ const kinds: Record<string, [string, string]> = {
   research_finding: ["Research finding", "研究成果"],
 };
 
+const discoveryStatuses = {
+  candidate: ["Candidate generated", "已生成候选"],
+  rejected: ["Rejected", "已拒绝"],
+  waiting: ["Waiting", "等待"],
+} satisfies Record<string, [string, string]>;
+
+const reviewDispositions = {
+  retain: ["Retain", "保留"],
+  revise: ["Revise", "修订"],
+  reject: ["Reject", "拒绝"],
+  wait: ["Wait", "等待"],
+} satisfies Record<string, [string, string]>;
+
 function RecordPayload({
   record,
   caption,
@@ -30,6 +49,28 @@ function RecordPayload({
   caption: string;
 }) {
   const { t } = useEssence();
+  const discovery = discoveryFor(record);
+  if (discovery) {
+    const context = { ...record.payload };
+    delete context.discovery;
+    return (
+      <>
+        <Fields
+          caption={t("Discovery", "发现")}
+          row={{
+            discovery_status: t(...discoveryStatuses[discovery.status]),
+            mode: t("Offline · synthetic", "离线 · 合成"),
+            engine_version: discovery.engine_version,
+            actual_cost: discovery.actual_cost ?? t("Unknown", "未知"),
+          }}
+        />
+        {discovery.barrier && (
+          <Fields row={discovery.barrier} caption={t("Barrier", "阻碍")} />
+        )}
+        <Fields row={context} caption={caption} />
+      </>
+    );
+  }
   const { alternatives, ...fields } = record.payload;
   if (
     record.kind !== "mechanism_hypothesis" ||
@@ -65,7 +106,7 @@ export function ResearchFoundation({
   const [goal, setGoal] = useState<string>();
   return (
     <FoundationView
-      key={goal ?? "goals"}
+      key={JSON.stringify([project, goal])}
       {...{ request, project, goal, setGoal }}
     />
   );
@@ -147,13 +188,26 @@ function FoundationView({
   }
 
   function recordLabel(record: Version) {
+    const discovery = discoveryFor(record);
+    const disposition = record.payload.disposition;
+    const review =
+      record.kind === "hypothesis_review" &&
+      typeof disposition === "string" &&
+      Object.hasOwn(reviewDispositions, disposition)
+        ? reviewDispositions[disposition as keyof typeof reviewDispositions]
+        : undefined;
     const summary =
-      record.payload.question ??
-      record.payload.mechanism ??
+      (discovery && record.payload.query) ||
+      record.payload.question ||
+      record.payload.mechanism ||
+      record.payload.reviewer ||
       record.payload.summary;
     return (
       <>
-        {kindLabel(record.kind)} · {t("Revision", "修订")} {record.revision}
+        {discovery ? t("Discovery", "发现") : kindLabel(record.kind)} ·{" "}
+        {t("Revision", "修订")} {record.revision}
+        {discovery && <> · {t(...discoveryStatuses[discovery.status])}</>}
+        {review && <> · {t(...review)}</>}
         {record.withdrawn && <> · {t("Withdrawn", "已撤回")}</>}
         {typeof summary === "string" && <> · {summary}</>}
       </>
@@ -168,6 +222,8 @@ function FoundationView({
             <button className="link" onClick={() => open(record.version_ref)}>
               {recordLabel(record)}
             </button>
+            {" · "}
+            <code>{record.version_ref}</code>
           </li>
         ))}
       </ul>
@@ -175,6 +231,7 @@ function FoundationView({
   }
 
   const records = data ? [...data.records.values()] : [];
+  const discoveries = records.filter(discoveryFor);
   const revisions = selected
     ? records
         .filter(
@@ -183,11 +240,7 @@ function FoundationView({
         )
         .sort((a, b) => b.revision - a.revision)
     : [];
-  const related = selected
-    ? records.filter((r) =>
-        r.links.some((link) => link.version_ref === selected.version_ref),
-      )
-    : [];
+  const related = selected ? referencesTo(records, selected) : [];
 
   return (
     <>
@@ -252,13 +305,19 @@ function FoundationView({
                   sha256: selected.sha256,
                   actor_ref: selected.actor_ref,
                   recorded_at: selected.recorded_at,
-                  source_refs: selected.source_refs,
                 }}
               />
               <RecordPayload
                 record={selected}
                 caption={kindLabel(selected.kind)}
               />
+              {selected.source_refs.length > 0 && (
+                <Grid
+                  rows={selected.source_refs}
+                  keys={["id", "version", "sha256", "visibility"]}
+                  caption={t("Source versions", "来源版本")}
+                />
+              )}
               {selected.links.length > 0 && (
                 <>
                   <h4>{t("Pinned versions", "固定版本引用")}</h4>
@@ -365,9 +424,15 @@ function FoundationView({
                     )}
                   </p>
                 )}
+              {discoveries.length > 0 && (
+                <section>
+                  <h4>{t("Discoveries", "发现")}</h4>
+                  {versionList(discoveries)}
+                </section>
+              )}
               {Object.keys(kinds).map((kind) => {
                 const matches = records.filter(
-                  (record) => record.kind === kind,
+                  (record) => record.kind === kind && !discoveryFor(record),
                 );
                 return (
                   matches.length > 0 && (
