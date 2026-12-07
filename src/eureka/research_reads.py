@@ -234,7 +234,7 @@ class ResearchReads(OfflineEvidence):
             ):
                 material_grant = self.result_materials[1]
                 if db.execute(
-                    "SELECT FROM grant_record WHERE (project_id,id,actor_id)=(%s,%s,%s)",
+                    "SELECT 1 FROM grant_record WHERE (project_id,id,actor_id)=(%s,%s,%s)",
                     (ctx.project, material_grant, ctx.actor),
                 ).fetchone():
                     ctx = replace(ctx, grant=material_grant)
