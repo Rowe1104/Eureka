@@ -10,6 +10,7 @@
 | [03 无人值守开发计划](03-无人值守开发计划.md) | WP-00～06、明确必做/默认/后置、依赖、科学/工程验收及 WP-X 预览 |
 | [04 证据与历史索引](04-证据与历史索引.md) | 以不可变 Git SHA 和 PR 追溯原始设计与验收 |
 | [运行与开发手册](development.md) | 实际启动、操作、检查及恢复 |
+| [WP-00 实测与流水线](wp00-ci-baseline.md) | 同候选回执、PostgreSQL 并发与 CI 运行映射 |
 | [代码审查指南](code-review.md) | 评审与质量门禁 |
 | [现行规范与正式契约](standards/README.md) | 既有 ADR、FR/AR/TC、INV/SEQ/FMEA、接口、权限、科研与工程约束 |
 | [冻结科研协议](research-protocols/README.md) | 真实协议版本、实验设计及适用边界 |

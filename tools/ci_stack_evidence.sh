@@ -6,7 +6,7 @@ mkdir -p "$out"
 stack=(docker compose --env-file "$env_file" -p "$project" -f compose.yaml)
 {
   candidate=$(git rev-parse HEAD)
-  base=${CI_BASE:-$(git rev-parse HEAD^1 2>/dev/null || git rev-parse HEAD)}
+  base=${CI_BASE:-$(git rev-parse --verify HEAD^1 2>/dev/null || git rev-parse HEAD)}
   source=${CI_SOURCE_HEAD:-$candidate}
   event=${GITHUB_EVENT_NAME:-local}
   for image in python:dev web:dev verify:latest; do

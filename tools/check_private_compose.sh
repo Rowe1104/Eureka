@@ -88,6 +88,10 @@ snapshot() {
     'deny',(SELECT jsonb_agg(to_jsonb(d) ORDER BY d.deny_id) FROM deny_confirmation d));"
 }
 
+if [[ -n ${EUREKA_CI_DIAGNOSTICS:-} ]]; then
+  node tools/check_studio_browser.mjs "$EUREKA_WEB_ORIGIN/studio" "$EUREKA_CI_DIAGNOSTICS/browser" < "$state/browser"
+fi
+
 echo 'M1 Phase 2: protected Web login, authorized counter claim and S3 submit, durable revocation'
 python3 tools/check_private.py submit
 [[ $(pg "SELECT (SELECT count(*) FROM project)=1 AND (SELECT count(*) FROM research_goal)=1
