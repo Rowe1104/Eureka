@@ -29,7 +29,7 @@ input='{"previous":10,"current":14,"previous_score":10,"current_score":17,"previ
 "${stack[@]}" run --rm -T --no-deps private-bootstrap python - roles < tools/check_method_pilot.py
 "${stack[@]}" up -d --no-deps worker recovery private-study
 await_fact "SELECT EXISTS(SELECT FROM event_followup WHERE terminal_reason='study:missing_method')"
-check admit "$(<docs/开发基线/contracts/method-strategy.schema.json)"
+check admit "$(<docs/standards/contracts/method-strategy.schema.json)"
 await_fact "SELECT count(*)=1 FROM event_followup WHERE terminal_reason='study:method_result_ready'"
 check approve
 await_fact "SELECT count(*)=2 FROM event_followup WHERE terminal_reason='study:method_result_ready'"

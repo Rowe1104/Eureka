@@ -62,7 +62,7 @@ def test_activation_and_rollback(database: str) -> None:
     proposer = grant(database, t.ctx, Scope.ADMIN)
     reviewer = grant(database, t.ctx, Scope.ADMIN)
     schema = Draft202012Validator(
-        json.loads(Path("docs/开发基线/contracts/method-strategy.schema.json").read_text("utf8"))
+        json.loads(Path("docs/standards/contracts/method-strategy.schema.json").read_text("utf8"))
     )
     plan_cmd = next_command(proposer, 0)
     candidate = host.propose(plan_cmd, "cost-aware@1")

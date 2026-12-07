@@ -52,7 +52,9 @@ class BrokenProposer(SyntheticProposer):
 
 
 def test_frozen_holdout_replays_every_pair() -> None:
-    protocol = Path("docs/科研协议/合成提案质量-1.0.0.md").read_text("utf8").encode()
+    protocol = (
+        Path("docs/research-protocols/合成提案质量-1.0.0.md.frozen").read_text("utf8").encode()
+    )
     assert (
         hashlib.sha256(protocol).hexdigest()
         == "6fb092fca2cda86f0efa7562ccf89371449bb20c39970a2706f7b0e0e0cce129"

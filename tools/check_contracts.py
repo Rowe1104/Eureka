@@ -8,7 +8,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate_spec
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACTS = ROOT / "docs" / "开发基线" / "contracts"
+CONTRACTS = ROOT / "docs" / "standards" / "contracts"
 def fail(msg):
     raise AssertionError(msg)
 def load(name):
@@ -225,7 +225,7 @@ def check_design():
     risk_ids = {int(x) for x in re.findall(r"^\| F-(\d{2}) \|", risk, re.M)}
     assert set(range(1, 25)) <= risk_ids
     checked = 0
-    for path in [ROOT / "README.md", ROOT / "AGENTS.md", *docs.rglob("*.md")]:
+    for path in [ROOT / "README.md", ROOT / "AGENTS.md", *(ROOT / "docs").rglob("*.md")]:
         for link in re.findall(r"\[[^\]\n]*\]\(([^)\n]+)\)", path.read_text(encoding="utf-8")):
             if re.match(r"^(https?:|mailto:|#|<|/)", link):
                 continue

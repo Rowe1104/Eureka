@@ -5,7 +5,7 @@ from eureka.dare.postgres_events import REGISTRY, SUBSCRIBERS, VERSION
 
 
 def test_installed_worker_registry_matches_the_frozen_contract() -> None:
-    path = Path("docs/开发基线/contracts/event-registry.json")
+    path = Path("docs/standards/contracts/event-registry.json")
     assert REGISTRY == json.loads(path.read_text(encoding="utf-8"))
     assert VERSION == "1.0"
     assert set(SUBSCRIBERS) == set(REGISTRY["consumers"]["Projection"])
