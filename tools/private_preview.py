@@ -202,7 +202,7 @@ def prepare(
         labels = [arg for key, value in ids.items() for arg in ("--label", f"eureka.{key}={value}")]
         # Send the checked-out modes and bytes explicitly, including after a failed deployment.
         with tempfile.TemporaryFile() as build_input:
-            with tarfile.open(fileobj=build_input, mode="w") as archive:
+            with tarfile.open(fileobj=build_input, mode="w:gz") as archive:
                 archive.add(context, arcname=".")
             build_input.seek(0)
             run(
