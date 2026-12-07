@@ -216,8 +216,14 @@ if [[ $write2_mode == slim ]]; then
   # Preserve the root schema and roles and provision buckets before verify starts.
   "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120 postgres objects
   "${test_stack[@]}" up --no-build --detach --no-deps migrate material-buckets
-  timeout 120 "${test_stack[@]}" wait migrate
-  timeout 120 "${test_stack[@]}" wait material-buckets
+  # Compose wait can miss one-shots that exit before it looks for running containers.
+  migration=$("${test_stack[@]}" ps --all --quiet migrate)
+  buckets=$("${test_stack[@]}" ps --all --quiet material-buckets)
+  bootstrap_status=$(timeout 120 docker wait "$migration" "$buckets")
+  if [[ $bootstrap_status != $'0\n0' ]]; then
+    printf 'Write bootstrap failed (migration, material buckets): %s\n' "$bootstrap_status" >&2
+    exit 1
+  fi
 else
   "${test_stack[@]}" up --no-build --detach --wait --wait-timeout 120
 fi
