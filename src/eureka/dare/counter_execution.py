@@ -6,8 +6,12 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from eureka.counter_experiment import METHOD, TASKS, CounterProgram, delivery_bytes, method_digest
-from eureka.dare.counter_contracts import Cohort
-from eureka.dare.counter_planning import approved_counter_methods, check_plan_authority
+from eureka.dare.counter_contracts import Cohort, CounterRegime
+from eureka.dare.counter_planning import (
+    approved_counter_methods,
+    check_plan_authority,
+    parse_counter_environment,
+)
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
@@ -51,6 +55,7 @@ class CounterExecution(PostgresExecution):
                     (manifest, ctx.project, task, TASKS[cohort], METHOD, code_sha256),
                 )
             )
+            environment = parse_counter_environment(requirements)
             if (
                 package_digest != _digest(package)
                 or package.get("method_sha256") != method_digest(TASKS[cohort], requirements)
@@ -141,7 +146,21 @@ class CounterExecution(PostgresExecution):
                     account,
                     Entry("unknown", attempt.run, n, unknown=n),
                 )
-        raw = CounterProgram(assignments).execute(issued)
+            regime: CounterRegime | None = None
+            if environment is not None:
+                (invocation_number,) = _one(
+                    db.execute(
+                        "SELECT count(*) FROM counter_invocation WHERE project_id=%s",
+                        (ctx.project,),
+                    )
+                )
+                regime = environment.regime_for_invocation(int(invocation_number))
+        program = (
+            CounterProgram(assignments)
+            if regime is None
+            else CounterProgram(assignments, regime=regime)
+        )
+        raw = program.execute(issued)
         try:
             output = json.loads(raw)
         except ValueError as error:

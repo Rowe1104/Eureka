@@ -1,11 +1,12 @@
 """Frozen, private data passed between the offline plan, executor and independent analysis."""
 
+import re
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from eureka.research_sdk.intervenable_counter import ARMS, ArmName
+from eureka.research_sdk.intervenable_counter import ARMS, ArmName, ConfoundMode
 
 Cohort = Literal["primary", "replication"]
 Direction = Literal["support", "challenge", "inconclusive"]
@@ -13,6 +14,73 @@ Direction = Literal["support", "challenge", "inconclusive"]
 
 class Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+class CounterRegime(Frozen):
+    gain: int = Field(default=2, strict=True, ge=0, le=10)
+    confound: ConfoundMode = "none"
+
+    @property
+    def is_default(self) -> bool:
+        return self.gain == 2 and self.confound == "none"
+
+
+class CounterEnvironment(Frozen):
+    initial: CounterRegime = CounterRegime()
+    shifted: CounterRegime | None = None
+    shift_after_invocations: int | None = Field(default=None, strict=True, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def check_shift(self) -> Self:
+        if (self.shifted is None) != (self.shift_after_invocations is None):
+            raise ValueError("shifted regime and shift_after_invocations must be paired")
+        if self.shifted is not None and self.shifted == self.initial:
+            raise ValueError("shifted regime must differ from initial regime")
+        return self
+
+    @property
+    def is_default(self) -> bool:
+        return self.initial.is_default and self.shifted is None
+
+    def regime_for_invocation(self, invocation_number: int) -> CounterRegime:
+        if type(invocation_number) is not int or invocation_number < 1:
+            raise ValueError("invocation number must be a positive integer")
+        if (
+            self.shifted is not None
+            and self.shift_after_invocations is not None
+            and invocation_number > self.shift_after_invocations
+        ):
+            return self.shifted
+        return self.initial
+
+    def to_ref(self) -> str:
+        base = f"counter-env@1:g{self.initial.gain}-c{self.initial.confound}"
+        if self.shifted is None or self.shift_after_invocations is None:
+            return base
+        return (
+            f"{base}>{self.shift_after_invocations}:g{self.shifted.gain}-c{self.shifted.confound}"
+        )
+
+    @classmethod
+    def from_ref(cls, ref: str) -> "CounterEnvironment":
+        match = _COUNTER_ENV_RE.fullmatch(ref)
+        if match is None:
+            raise ValueError("invalid counter environment ref")
+        gain_s, confound_s, after_s, sgain_s, sconfound_s = match.groups()
+        initial = CounterRegime.model_validate({"gain": int(gain_s), "confound": confound_s})
+        if after_s is None:
+            return cls(initial=initial)
+        return cls(
+            initial=initial,
+            shifted=CounterRegime.model_validate({"gain": int(sgain_s), "confound": sconfound_s}),
+            shift_after_invocations=int(after_s),
+        )
+
+
+_COUNTER_ENV_RE = re.compile(
+    r"^counter-env@1:g([0-9]|10)-c(none|sham_leak|removed_short_circuit)"
+    r"(?:>([1-5]):g([0-9]|10)-c(none|sham_leak|removed_short_circuit))?$"
+)
 
 
 class Assignment(Frozen):

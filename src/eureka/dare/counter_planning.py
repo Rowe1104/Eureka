@@ -1,13 +1,15 @@
 """Resolve the finite counter plan against the same pack and templates used by compilation."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 from uuid import UUID
 
 from psycopg import Connection
+from pydantic import ValidationError
 
 from eureka.agenda_host import selected_direction
 from eureka.counter_experiment import METHOD, TASKS, method_digest
-from eureka.dare.counter_contracts import Cohort, CounterMethod, CounterPanel
+from eureka.dare.counter_contracts import Cohort, CounterEnvironment, CounterMethod, CounterPanel
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
 from eureka.dare.domain.research import Step
 from eureka.dare.postgres import _authorize, _grants, _one
@@ -60,6 +62,21 @@ def counter_step(panel: CounterPanel, cohort: Cohort) -> Step:
     )
 
 
+def parse_counter_environment(requirements: Mapping[str, object]) -> CounterEnvironment | None:
+    raw = requirements.get("outcome_rules")
+    if raw is None or raw == "branch@1":
+        return None
+    if not isinstance(raw, str):
+        raise Rejected("counter_freeze_mismatch")
+    try:
+        environment = CounterEnvironment.from_ref(raw)
+    except (ValueError, ValidationError) as error:
+        raise Rejected("counter_freeze_mismatch") from error
+    if environment.is_default:
+        raise Rejected("counter_freeze_mismatch")
+    return environment
+
+
 def approved_counter_methods(
     db: Connection, project: UUID, policy: UUID, goal: UUID, panel: CounterPanel
 ) -> dict[Cohort, CounterMethod]:
@@ -70,6 +87,7 @@ def approved_counter_methods(
     )
     pack = _pack(db, project, pack_ref, policy)
     methods: dict[Cohort, CounterMethod] = {}
+    environments: dict[Cohort, CounterEnvironment | None] = {}
     for cohort in TASKS:
         step = counter_step(panel, cohort)
         status, binding = _binding(db, project, pack, step)
@@ -83,6 +101,7 @@ def approved_counter_methods(
                 (project, binding["template"]),
             )
         )
+        environments[cohort] = parse_counter_environment(requirements)
         if binding["verification"] != METHOD or binding["method_sha256"] != method_digest(
             step.task_type, requirements
         ):
@@ -93,4 +112,6 @@ def approved_counter_methods(
             template_ref=binding["template"],
             template_sha256=binding["template_sha256"],
         )
+    if environments["primary"] != environments["replication"]:
+        raise Rejected("counter_freeze_mismatch")
     return methods
