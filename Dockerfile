@@ -45,6 +45,7 @@ COPY migrations ./migrations
 COPY docs ./docs
 COPY tools/change_impact.py tools/check_doc_links.py tools/check_contracts.py tools/ci_groups.py tools/compose_lanes.py tools/enable_dev_worker.py tools/measure_pg_locks.py tools/quality_gate.py tools/run_integration.py tools/serve_arp_fixture.py ./tools/
 COPY tests ./tests
+COPY tools/examples/item132-c2-approval.example.json ./tools/examples/
 
 FROM verify-files AS verify
 COPY --from=uv /uv /bin/uv
