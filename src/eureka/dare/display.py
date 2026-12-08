@@ -435,12 +435,12 @@ class Observatory(PostgresAuthority):
                 result["counts"] = self._row(
                     db,
                     """SELECT count(*) AS configured_executors,
-                       count(*) FILTER (WHERE p.online) AS admitting_executors
-                       FROM (
-                         SELECT DISTINCT ON (grant_id) grant_id,online
-                         FROM executor_profile WHERE project_id=%(project)s
-                         ORDER BY grant_id,version DESC
-                       ) p""",
+                       count(*) FILTER (WHERE e.admission_enabled) AS admitting_executors
+                       FROM executor_admission e JOIN grant_record g ON
+                         (g.project_id,g.id,g.consent_version)=(e.project_id,e.grant_id,e.consent_version)
+                       WHERE e.project_id=%(project)s AND NOT g.pending AND g.revoked_at IS NULL
+                         AND g.expires_at>transaction_timestamp()
+                         AND g.scopes @> ARRAY['project:read','tasks:work']""",
                     args,
                 )
             if view in ("projects", "agents", "executors", "operations"):
