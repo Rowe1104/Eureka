@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -419,7 +420,69 @@ def _exercise_dispatch(
     released = release.model_copy(
         update={"request_ref": third.request_ref, "context_sha256": third.digest}
     )
+    deadline = datetime.now(UTC) + timedelta(seconds=5)
+    released = released.model_copy(update={"deadline": deadline})
+    raw_third = released.model_dump_json().encode()
+    pin_third = hashlib.sha256(raw_third).hexdigest()
+
+    def third_approval() -> tuple[str, AgendaRelease]:
+        return pin_third, release_record(raw_third, pin_third, released.candidate)
+
+    ticket = host.native(third_ctx, spec, "reserve", third_approval)
+    assert ticket.prompt == third.prompt()
+    third_data = {
+        **data,
+        "prompt_sha256": hashlib.sha256(third.prompt().encode()).hexdigest(),
+        "thread_ref": uuid4(),
+        "turn_ref": uuid4(),
+    }
+    timely = answer.model_copy(
+        update={"request_ref": third.request_ref, "context_sha256": third.digest}
+    )
+    late_replay = Replay(
+        format="codex_thread_read",
+        content=json.dumps({**third_data, "answer": timely.model_dump_json()}, default=str),
+    )
+    late_meter = meter.model_copy(
+        update={**third_data, "request_ref": third.request_ref, "release_sha256": pin_third}
+    )
+    time.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()) + 0.05)
+    restarted = AgendaDispatchHost(host._conninfo, host.store)
+    lookup = restarted.native(third_ctx, spec, "reserve", third_approval)
+    assert lookup.prompt is None and lookup.reservation == ticket.reservation
+    with pytest.raises(Rejected, match="release_expired"):
+        restarted.native(third_ctx, spec, "check", third_approval, reservation=ticket.reservation)
+    with pytest.raises(Rejected):
+        restarted.native(third_ctx, spec, "finish", third_approval, reservation=ticket.reservation)
+    with pytest.raises(Rejected):
+        restarted.native(
+            third_ctx,
+            spec,
+            "finish",
+            third_approval,
+            reservation=ticket.reservation,
+            replay=late_replay,
+            meter=late_meter.model_copy(update={"thread_ref": uuid4()}),
+        )
+
+    def deliver_late() -> DispatchView:
+        return restarted.native(
+            third_ctx,
+            spec,
+            "finish",
+            third_approval,
+            reservation=ticket.reservation,
+            replay=late_replay,
+            meter=late_meter,
+        )
+
+    reconciled = deliver_late()
+    assert reconciled == deliver_late() and reconciled.prompt is None
     assert (
-        host.native(third_ctx, spec, "reserve", lambda: ("d" * 64, released)).prompt
-        == third.prompt()
+        reconciled.submission.state == "reconciled_after_deadline"
+        and reconciled.submission.selection_version is None
+    )
+    assert (
+        reconciled.submission.meter == late_meter
+        and reconciled.submission.response_sha256 == late_replay.digest
     )

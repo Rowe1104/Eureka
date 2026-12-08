@@ -66,6 +66,12 @@ class CapturedTurn(Frozen):
     prompt_sha256: Digest
     answer: Annotated[str, Field(min_length=1, max_length=65536)]
 
+    @classmethod
+    def read(cls, replay: "Replay") -> "CapturedTurn":
+        if replay.format != "codex_thread_read":
+            raise Rejected("native_turn_required")
+        return cls.model_validate(json.loads(replay.content, object_pairs_hook=_unique))
+
 
 class Replay(Frozen):
     format: Literal["synthetic_json", "codex_exec_jsonl", "codex_thread_read"]
@@ -96,7 +102,7 @@ class ReplayProposer:
         text = self.replay.content
         thread = turn = model = None
         if self.replay.format == "codex_thread_read":
-            captured = CapturedTurn.model_validate(json.loads(text, object_pairs_hook=_unique))
+            captured = CapturedTurn.read(self.replay)
             if captured.prompt_sha256 != hashlib.sha256(context.prompt().encode()).hexdigest():
                 raise Rejected("agenda_replay_binding_mismatch")
             thread, turn, model = captured.thread_ref, captured.turn_ref, captured.model

@@ -47,6 +47,8 @@ class Submission(Frozen):
     request_ref: UUID
     context_version: UUID
     release_sha256: Digest
-    state: Literal["reserved_unknown", "settled_loopback"]
+    state: Literal["reserved_unknown", "settled_loopback", "reconciled_after_deadline"]
+    prompt_sha256: Digest | None = None
+    response_sha256: Digest | None = None
     meter: NativeMeter | None = None
     selection_version: UUID | None = None
