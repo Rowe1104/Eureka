@@ -134,6 +134,16 @@ class AgendaDispatchHost(AgendaHost):
                     return DispatchView(ref, entry, None)
             elif operation != "reserve":
                 raise Rejected("agenda_reservation_required")
+            elif db.execute(
+                """SELECT 1 FROM research_version v WHERE v.project_id=%s
+                AND v.kind='context_manifest' AND v.revision=1
+                AND v.payload->'agenda_submission'->>'state'='reserved_unknown'
+                AND NOT EXISTS (SELECT FROM research_version settled WHERE
+                    (settled.project_id,settled.kind,settled.record_id,settled.revision)=
+                    (v.project_id,v.kind,v.record_id,2)) LIMIT 1""",
+                (ctx.project,),
+            ).fetchone():
+                raise Rejected("agenda_original_request_unsettled")
             existing = db.execute(
                 """SELECT 1 FROM research_version WHERE (project_id,record_id,kind,revision)=
                 (%s,%s,'context_manifest',2)""",

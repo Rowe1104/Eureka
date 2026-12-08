@@ -312,6 +312,13 @@ def _exercise_dispatch(
     assert again.reservation == sent.reservation and again.prompt is None
     with pytest.raises(Rejected, match="reservation_mismatch"):
         host.native(ctx, spec, "check", approval, reservation=uuid4())
+    other_ctx = replace(ctx, command_id=uuid4())
+    _, later = host.freeze(other_ctx, spec)
+    new_release = release.model_copy(
+        update={"request_ref": later.request_ref, "context_sha256": later.digest}
+    )
+    with pytest.raises(Rejected, match="original_request_unsettled"):
+        host.native(other_ctx, spec, "reserve", lambda: ("c" * 64, new_release))
     checked = host.native(ctx, spec, "check", approval, reservation=sent.reservation)
     assert checked.prompt is None
     first = item.model_copy(update={"question": "Does a second cold start take longer?"})
