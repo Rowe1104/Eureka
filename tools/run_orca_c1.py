@@ -76,7 +76,8 @@ def host(
 class TrialJournal:
     """This single machine/user trial survives container, database and directory restarts."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, authority: str = AUTHORITY):
+        self.authority = authority
         self.db = sqlite3.connect(root / "journal.sqlite3", timeout=5)
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute(
@@ -91,7 +92,7 @@ class TrialJournal:
     def reserve(self, request: str, binding: dict[str, Any]) -> None:
         with self.db:
             created = self.db.execute(
-                "INSERT INTO trial VALUES (?,?) ON CONFLICT DO NOTHING", (AUTHORITY, request)
+                "INSERT INTO trial VALUES (?,?) ON CONFLICT DO NOTHING", (self.authority, request)
             ).rowcount
             if created:
                 self.db.execute(
@@ -102,7 +103,7 @@ class TrialJournal:
 
     def claim_launch(self, binding: dict[str, Any]) -> None:
         with self.db:
-            self.db.execute("INSERT INTO launch_claim VALUES (?)", (AUTHORITY,))
+            self.db.execute("INSERT INTO launch_claim VALUES (?)", (self.authority,))
             self.db.execute(
                 "INSERT INTO facts(kind,data) VALUES ('reservation',?)", (json.dumps(binding),)
             )
@@ -110,10 +111,10 @@ class TrialJournal:
     def send_once(self, request: str) -> None:
         with self.db:
             if self.db.execute(
-                "SELECT request FROM trial WHERE authority=?", (AUTHORITY,)
+                "SELECT request FROM trial WHERE authority=?", (self.authority,)
             ).fetchone() != (request,):
                 raise RuntimeError("machine_reservation_mismatch")
-            self.db.execute("INSERT INTO dispatched VALUES (?)", (AUTHORITY,))
+            self.db.execute("INSERT INTO dispatched VALUES (?)", (self.authority,))
 
     def fact(self, kind: str, data: dict[str, Any]) -> None:
         with self.db:
@@ -129,7 +130,9 @@ class TrialJournal:
         return json.loads(row[0]) if row else None
 
 
-def verify_coverage(path: Path, pinned: str, account_ref: str) -> dict[str, Any]:
+def verify_coverage(
+    path: Path, pinned: str, account_ref: str, authority: str = AUTHORITY
+) -> dict[str, Any]:
     raw = path.read_bytes()
     if len(raw) > 4096 or digest(raw) != pinned:
         raise ValueError("coverage_digest_mismatch")
@@ -137,7 +140,7 @@ def verify_coverage(path: Path, pinned: str, account_ref: str) -> dict[str, Any]
     observed = datetime.fromisoformat(fact["observed_at"])
     if (
         fact.get("account_ref") != account_ref
-        or fact.get("authority") != AUTHORITY
+        or fact.get("authority") != authority
         or fact.get("auto_reload") is not False
         or fact.get("credit_balance") != 0
         or fact.get("source") != "account_matched_native_billing_ui"

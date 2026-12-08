@@ -11,6 +11,10 @@
 !tools/
 !tools/check_doc_links.py
 !tools/check_contracts.py
+!tools/examples/item132-c2-approval.example.json
+!tools/orca_c1_client.py
+!tools/run_orca_c1.py
+!tools/run_sort_study.py
 !tools/enable_dev_worker.py
 !docs/
 !docs/**

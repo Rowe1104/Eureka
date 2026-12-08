@@ -12,6 +12,7 @@ export function useStudyEventLabel() {
     judged: t("Predictions tested", "已检验预测"),
     waiting: t("Durable wait", "持久等待"),
     orca_turn: t("Orca Codex submission", "Orca Codex 提交"),
+    measurement_reserved: t("Program intervention reserved", "已预留程序干预"),
   };
   return (event: Study["event"]) =>
     event ? labels[event] : t("Study details unavailable", "研究详情暂缺");
@@ -38,11 +39,14 @@ function OrcaTurn({ orca }: { orca: NonNullable<Study["orca"]> }) {
   return (
     <>
       <Fields
-        caption={t("Single Orca Codex submission", "Orca Codex 单轮提交")}
+        caption={t("Orca Codex submission", "Orca Codex 提交")}
         row={{
           authority: permission.authority,
           parent_authority: permission.parent_authority,
-          scope: permission.scope && t("Shared trial", "全局试跑"),
+          scope:
+            permission.scope === "one_private_study"
+              ? t("Private study", "私有研究")
+              : permission.scope && t("Shared trial", "全局试跑"),
           channel: permission.channel && "Orca Codex",
           submission_state: turn.state ? states[turn.state] : unknown,
           slots_consumed: turn.slots_consumed ?? unknown,
@@ -169,6 +173,15 @@ export function BoundedStudyView({ study }: { study: Study }) {
         <Fields caption={t("Durable wait", "持久等待")} row={study.waiting} />
       )}
       {orca && <OrcaTurn orca={orca} />}
+      {study.followup && (
+        <Fields
+          caption={t(
+            "Previous result and experiment choice",
+            "前次实测与后继实验选择",
+          )}
+          row={study.followup}
+        />
+      )}
       {permission && (
         <Fields
           caption={t(

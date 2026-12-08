@@ -1,10 +1,12 @@
 """Count inference POSTs at a loopback-only, credential-free substitute for Codex exec."""
 
+import argparse
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -13,7 +15,12 @@ from orca_c1_client import check_profile, isolated_command
 from run_orca_c1 import result as read_receipt
 
 
-def probe(binary: str, scenario: str) -> dict[str, object]:
+def probe(
+    binary: str,
+    scenario: str,
+    command_for: Callable[[str], list[str]] = isolated_command,
+    check_events: Callable[[bytes], None] | None = None,
+) -> dict[str, object]:
     calls: list[str] = []
     tool_names: list[str] = []
     sentinel = "local-private-instruction-5cd724"
@@ -122,7 +129,7 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                 "analytics.enabled": "false",
                 "web_search": '"disabled"',
             }
-            command = isolated_command(binary)
+            command = command_for(binary)
             if scenario != "success":
                 command.append("--ephemeral")
             for name, value in settings.items():
@@ -140,10 +147,11 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                     timeout=30,
                     check=False,
                 )
-                events = [
-                    json.loads(s)["type"] for s in result.stdout.splitlines() if s.startswith("{")
-                ]
+                rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith("{")]
+                events = [r["type"] for r in rows]
                 if scenario == "success":
+                    if check_events:
+                        check_events(result.stdout.encode())
                     _, _, model, _, answer = read_receipt(
                         result.stdout.encode(), workspace, env=env
                     )
@@ -155,6 +163,7 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
                     exit_code=result.returncode,
                     events=events,
                     advertised_tools=sorted(set(tool_names)),
+                    item_types=[r["item"]["type"] for r in rows if "item" in r],
                 )
             finally:
                 server.shutdown()
@@ -162,8 +171,19 @@ def probe(binary: str, scenario: str) -> dict[str, object]:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--item132", action="store_true")
+    args = parser.parse_args()
     executable = shutil.which("codex.exe") or shutil.which("codex")
     if not executable:
         raise SystemExit("Codex CLI required")
     for case in ("success", "disconnect", "tool"):
-        print(json.dumps(probe(executable, case)))
+        if args.item132:
+            from run_sort_study import proposal_command, verify_text_turn
+
+            fact = probe(executable, case, proposal_command, verify_text_turn)
+            if fact["advertised_tools"]:
+                raise SystemExit("Research client advertised tools")
+        else:
+            fact = probe(executable, case)
+        print(json.dumps(fact))
