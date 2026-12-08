@@ -213,6 +213,36 @@ Web 入口测试文件单独修改时运行 Web 组件检查。已列入影响�
 
 ## WP-04 有限本地研究对象
 
+### Item 132 双轮开发域探索
+
+在独立 Development 项目引导已批准的目标，记录项目、目标、程序物理版本和实际运行镜像。宿主的
+`bounded-study@3` 记录通过既有 Operations/Research 双权限研究读面展示。每轮先提交冻结预测，
+独立事务再预留干预，随后读取本地程序。进程在预留干预后丢失时保持未决。第二轮从第一轮已提交的
+测量读取准确条件、读数、冻结/测量版本与源对象标识，候选需引用该读数并说明新实验理由。
+
+Owner 在私有 Item 132 的放行须绑定[样例](../tools/examples/item132-c2-approval.example.json)
+所列字段，其中有效决定值为 `owner_c2_released`。协调方将签发的原始 UTF-8 文件
+`c2-approval.json` 放到双方约定的本机研究目录，并在 Item 独立登记文件 SHA-256。
+单独核实并保存该账号本轮的 `coverage.json`，使用[单轮渠道](#wp-04-有限本地研究对象)
+相同的原生计费证据格式，authority 取新研究目录名。将批准文件只读挂载到专用 Development
+工作区容器的 `/run/eureka-sort-release/c2-approval.json`，设置 `EUREKA_SORT_DOMAIN=development`、
+`EUREKA_SORT_OWNER_PIN` 和 `EUREKA_SORT_CANDIDATE`。每个值取自已核验的实际部署与批准。
+容器侧可在同目录创建 `withdrawn` 停止后续动作，或从权威内核撤销授权。Windows 控制器也检查
+本机研究目录内的同名文件。批准或费用未知时保留原槽位和等待记录。
+
+在零产品出站下执行 `python tools/probe_codex_request_bound.py --item132` 验证本机客户端配置。
+实际放行后，在该研究的中性空目录 `D:\EurekaRun\3bd1c8f0-6cf8-4517-b459-5f7b081ca41f\workspace`
+打开隔离 Orca 终端，使用获准候选内脚本的绝对路径。脚本自行推进两轮。
+
+```powershell
+python $bridge --container $immutableContainerId --project $projectId --account $accountRef --approval-sha256 $ownerItemPin --coverage-sha256 $billingDigest
+```
+
+原始应用消息、回答、原生 CLI 事件、额度快照和投递记录位于约定目录的两个 `slot-N/journal.sqlite3`。
+根目录的独立账本绑定项目、容器、批准与共同窗口。故障后在同一终端环境用相同参数再次运行，
+已占用的提交只按原始请求和线程核对。保留专用卷及受限原始证据，停止本次服务。已有研究版本
+使用现有 append-only 表和项目写锁，升级无需新迁移。
+
 在新的独立私有部署完成迁移、对象桶准备后，使用上方私有 Compose 命令数组初始化获准目标。设置 `GOAL` 为操作者获准的上层目标文本，`PROJECT` 取引导回执。保留原部署以及数据库和源对象卷。
 
 ```bash

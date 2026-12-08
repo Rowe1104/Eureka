@@ -25,6 +25,8 @@ def test_owner_release_binds_independent_digest_deployment_and_candidate() -> No
         project=str(project),
         goal=str(goal),
         candidate="1" * 40,
+        runtime_image="sha256:" + "3" * 64,
+        client_sha256="4" * 64,
         goal_sha256="2" * 64,
     )
     raw = json.dumps(sample).encode()

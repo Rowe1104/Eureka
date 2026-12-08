@@ -26,8 +26,12 @@ class SortApproval(Frozen):
     project: UUID
     goal: UUID
     candidate: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+    runtime_image: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
     protocol: Literal["bounded-study@3"]
+    science_protocol_blob: Literal["9ac0644f4251415f157f501d089aafa6d8ef8384"]
     client: Literal["local_orca_codex_cli"]
+    client_version: Literal["0.174.0"]
+    client_sha256: Digest
     model: Literal["gpt-6.2-astra"]
     destination: Literal["existing_chatgpt_subscription"]
     account_ref: Text

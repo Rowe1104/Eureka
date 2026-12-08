@@ -133,9 +133,11 @@ export function boundedStudyFor(record: Version) {
   const schema_version = choice(study.schema_version, [
     "bounded-study@1",
     "bounded-study@2",
+    "bounded-study@3",
   ]);
   if (record.kind !== "context_manifest" || !schema_version) return;
-  const singleTurn = schema_version === "bounded-study@2";
+  const twoRounds = schema_version === "bounded-study@3";
+  const productTurn = schema_version === "bounded-study@2" || twoRounds;
   const permission = object(study.permission);
   const detail = object(study.detail);
   const window = {
@@ -148,7 +150,8 @@ export function boundedStudyFor(record: Version) {
     "proposed",
     "judged",
     "waiting",
-    ...(singleTurn ? ["orca_turn" as const] : []),
+    ...(productTurn ? ["orca_turn" as const] : []),
+    ...(twoRounds ? ["measurement_reserved" as const] : []),
   ]);
   const judgment = object(detail.judgment);
   return {
@@ -156,21 +159,44 @@ export function boundedStudyFor(record: Version) {
     subject: choice(study.subject, ["integer-insertion-sort@1"]),
     run_ref: string(study.run_ref),
     previous_version_ref: string(study.previous_version_ref),
-    round_number: count(study.round_number, singleTurn ? 1 : 8),
-    orca: singleTurn
+    round_number: count(
+      study.round_number,
+      twoRounds ? 2 : productTurn ? 1 : 8,
+    ),
+    followup:
+      twoRounds && isRow(study.prior_result)
+        ? {
+            measured_version: string(study.prior_result.measured_version),
+            frozen_version: string(study.prior_result.frozen_version),
+            source_sha256: digest(study.prior_result.source_sha256),
+            prior_comparisons: reading(study.prior_result.actual).comparisons,
+            rationale: string(study.rationale),
+          }
+        : undefined,
+    orca: productTurn
       ? {
           permission: {
-            authority: choice(permission.authority, ["C1-130-e1529"]),
+            authority: choice(
+              permission.authority,
+              twoRounds ? ["WP04-132"] : ["C1-130-e1529"],
+            ),
             parent_authority: choice(permission.parent_authority, ["C1-129"]),
             channel: choice(permission.channel, ["orca_codex"]),
-            scope: choice(permission.scope, ["global_trial"]),
-            submission_limit: count(permission.submission_limit, 1, 1),
+            scope: choice(
+              permission.scope,
+              twoRounds ? ["one_private_study"] : ["global_trial"],
+            ),
+            submission_limit: count(
+              permission.submission_limit,
+              twoRounds ? 2 : 1,
+              twoRounds ? 2 : 1,
+            ),
             ...window,
           },
           turn: turnReceipt(study.turn),
         }
       : undefined,
-    permission: singleTurn
+    permission: productTurn
       ? undefined
       : {
           authority: choice(permission.authority, ["C1-129"]),
