@@ -53,6 +53,15 @@ class Interrupted(Stopped):
     """Raised when the local operator interrupts an active work loop."""
 
 
+class Unclaimable(Stopped):
+    """Raised when a task became unclaimable between listing and pre-claim inspection."""
+
+    def __init__(self, reason_code: str = "", state: str = ""):
+        super().__init__("Task is no longer claimable")
+        self.reason_code = reason_code
+        self.state = state
+
+
 class Refused(Stopped):
     def __init__(self, status: int, code: str = "", retry_after: float | None = None):
         suffix = f" ({code})" if code else ""
@@ -126,16 +135,13 @@ def preflight(value: Data, destination: str, upload_limit: int) -> None:
         raise Stopped("Invalid artifact initialization template or destination")
 
 
-def claimable_counter_task(task: Data, consent: Data) -> bool:
-    """Return True when a discovered task is claimable inside the counter pilot scope."""
-    resources = task.get("resources")
+def _matches_counter_scope(task: Data, consent: Data) -> bool:
+    """Return True when a task's schema, data scope, and tools fit the counter pilot."""
     scope = task.get("required_data_scope")
     schema_ref = task.get("output_schema_ref")
     allowed_tools = task.get("allowed_tools")
     return (
-        isinstance(resources, dict)
-        and bool(resources.get("claimable"))
-        and isinstance(schema_ref, str)
+        isinstance(schema_ref, str)
         and bool(_SCHEMA_REF_RE.fullmatch(schema_ref))
         and isinstance(scope, dict)
         and scope == consent.get("data_scope")
@@ -144,6 +150,16 @@ def claimable_counter_task(task: Data, consent: Data) -> bool:
         and isinstance(allowed_tools, list)
         and set(allowed_tools) == {"counter"}
         and "counter" in consent.get("allowed_tools", ())
+    )
+
+
+def claimable_counter_task(task: Data, consent: Data) -> bool:
+    """Return True when a discovered task is claimable inside the counter pilot scope."""
+    resources = task.get("resources")
+    return (
+        isinstance(resources, dict)
+        and bool(resources.get("claimable"))
+        and _matches_counter_scope(task, consent)
     )
 
 
@@ -289,6 +305,20 @@ class Pilot:
             return 0.0
         expires = datetime.fromisoformat(str(consent["expires_at"]))
         return (expires - datetime.now(UTC)).total_seconds()
+
+    def _renew_wait_cap(self, margin_seconds: float) -> float | None:
+        """Seconds until the next short-lived token renewal window, if renewal applies."""
+        s = self.state
+        raw_token_exp = s.get("token_expires_at")
+        raw_auth_exp = s.get("consent", {}).get("expires_at")
+        if not raw_token_exp or not raw_auth_exp:
+            return None
+        token_exp = datetime.fromisoformat(str(raw_token_exp))
+        auth_exp = datetime.fromisoformat(str(raw_auth_exp))
+        if auth_exp <= token_exp:
+            return None
+        remaining = (token_exp - datetime.now(UTC)).total_seconds() - margin_seconds
+        return max(0.0, remaining)
 
     def _archive_completed_task(self) -> None:
         s = self.state
@@ -533,12 +563,6 @@ class Pilot:
             local_max = max_tasks if max_tasks is not None else DEFAULT_TIMED_MAX_TASKS
             self.step("register", str(local_max))
 
-        preflight(
-            template,
-            s["consent"]["data_scope"]["destination_ref"],
-            s["consent"]["limits"]["max_upload_bytes"],
-        )
-
         started_mono = monotonic()
         run_deadline = (started_mono + max_duration) if max_duration is not None else None
         idle_since: float | None = None
@@ -550,6 +574,7 @@ class Pilot:
         retries = 0
         consecutive_conflicts = 0
         exit_reason = ""
+        completed_normally = False
 
         def is_interrupted() -> bool:
             return bool(self.stop_event is not None and self.stop_event.is_set())
@@ -604,6 +629,8 @@ class Pilot:
                 except Interrupted:
                     released_receipt = self._release_if_safe("user_stop")
                     return None, "interrupted", None
+                except Unclaimable as exc:
+                    return None, None, exc.reason_code or "NOT_CLAIMABLE"
                 except Refused as exc:
                     fatal = self._classify_fatal_refused(exc)
                     if fatal is not None:
@@ -659,268 +686,318 @@ class Pilot:
                         )
             raise Stopped("Transient retry limit exceeded")
 
-        while True:
-            if is_interrupted():
-                released_receipt = self._release_if_safe("user_stop")
-                exit_reason = "interrupted"
-                break
-            if is_stopped():
-                if self._is_once() and s.get("completed") == "submit" and s.get("receipt_verified"):
-                    exit_reason = "once_completed"
-                else:
-                    released_receipt = self._release_if_safe("user_stop")
-                    exit_reason = "stopped"
-                break
+        def finalize_revoke(*, suppress_errors: bool) -> bool:
+            grant_id = str(s.get("grant", ""))
+            already_revoked = exit_reason == "revoked" or "revocation" in s
+            if (
+                not revoke_on_exit
+                or not grant_id
+                or already_revoked
+                or exit_reason in {"revoked", "credential_expired"}
+            ):
+                return already_revoked
+            try:
+                self.step("revoke", None)
+                return True
+            except Refused as exc:
+                if exc.status in (401, 403):
+                    return exc.status == 403
+                if suppress_errors:
+                    return False
+                raise
+            except (Stopped, OSError, http.client.HTTPException):
+                if suppress_errors:
+                    return False
+                raise
 
-            in_flight = self._in_flight_task_id()
-            if in_flight is not None:
-                receipt, fatal, conflict_code = run_with_retry(in_flight)
-                if fatal is not None:
-                    exit_reason = fatal
-                    break
-                if conflict_code is not None:
-                    claim_conflicts += 1
-                    consecutive_conflicts += 1
-                    continue
-                if receipt is not None:
-                    receipts.append(receipt)
-                    idle_since = None
-                    backoff = poll_interval
-                    consecutive_conflicts = 0
-                if self._claims_used() >= self._max_tasks():
-                    exit_reason = "once_completed" if self._is_once() else "limit_reached"
-                    break
-                if max_tasks is not None and len(receipts) >= max_tasks:
-                    exit_reason = "limit_reached"
-                    break
-                continue
+        try:
+            preflight(
+                template,
+                s["consent"]["data_scope"]["destination_ref"],
+                s["consent"]["limits"]["max_upload_bytes"],
+            )
 
-            if self._claims_used() >= self._max_tasks():
-                exit_reason = "once_completed" if self._is_once() and receipts else "limit_reached"
-                break
-            if max_tasks is not None and len(receipts) >= max_tasks:
-                exit_reason = "limit_reached"
-                break
-
-            rem_auth = self._auth_remaining()
-            if rem_auth <= 0:
-                exit_reason = "expired"
-                break
-            if run_deadline is not None and monotonic() >= run_deadline:
-                exit_reason = "timeout"
-                break
-
-            # Proactively renew short-lived agent access tokens before expiry.
-            renew_failed = False
-            for attempt in range(TRANSIENT_RETRIES + 1):
-                try:
-                    self._maybe_renew(renew_margin)
-                    break
-                except Interrupted:
-                    exit_reason = "interrupted"
-                    renew_failed = True
-                    break
-                except Refused as exc:
-                    fatal = self._classify_fatal_refused(exc)
-                    if fatal is not None:
-                        exit_reason = fatal
-                        renew_failed = True
-                        break
-                    if exc.status in (429, 503) and attempt < TRANSIENT_RETRIES:
-                        pause = transient_pause(attempt, exc.retry_after)
-                        if pause is None:
-                            exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
-                            renew_failed = True
-                            break
-                        retries += 1
-                        if not wait_bounded(pause):
-                            exit_reason = "interrupted" if is_interrupted() else "stopped"
-                            renew_failed = True
-                            break
-                        continue
-                    raise
-                except (OSError, http.client.HTTPException):
-                    if attempt >= TRANSIENT_RETRIES:
-                        raise
-                    pause = transient_pause(attempt)
-                    if pause is None:
-                        exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
-                        renew_failed = True
-                        break
-                    retries += 1
-                    if not wait_bounded(pause):
-                        exit_reason = "interrupted" if is_interrupted() else "stopped"
-                        renew_failed = True
-                        break
-            if renew_failed:
-                break
-
-            # Discover claimable counter tasks with zero model calls.
-            items: list[Data] = []
-            list_failed = False
-            for attempt in range(TRANSIENT_RETRIES + 1):
-                try:
-                    items = self.list_all_tasks()
-                    break
-                except Interrupted:
-                    exit_reason = "interrupted"
-                    list_failed = True
-                    break
-                except Refused as exc:
-                    fatal = self._classify_fatal_refused(exc)
-                    if fatal is not None:
-                        exit_reason = fatal
-                        list_failed = True
-                        break
-                    if exc.status in (429, 503) and attempt < TRANSIENT_RETRIES:
-                        pause = transient_pause(attempt, exc.retry_after)
-                        if pause is None:
-                            exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
-                            list_failed = True
-                            break
-                        retries += 1
-                        if not wait_bounded(pause):
-                            exit_reason = "interrupted" if is_interrupted() else "stopped"
-                            list_failed = True
-                            break
-                        continue
-                    raise
-                except (OSError, http.client.HTTPException):
-                    if attempt >= TRANSIENT_RETRIES:
-                        raise
-                    pause = transient_pause(attempt)
-                    if pause is None:
-                        exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
-                        list_failed = True
-                        break
-                    retries += 1
-                    if not wait_bounded(pause):
-                        exit_reason = "interrupted" if is_interrupted() else "stopped"
-                        list_failed = True
-                        break
-            if list_failed:
-                break
-
-            eligible = [task for task in items if claimable_counter_task(task, s["consent"])]
-            if not eligible:
-                empty_polls += 1
-                now_mono = monotonic()
-                if idle_since is None:
-                    idle_since = now_mono
-                idle_rem = idle_timeout - (now_mono - idle_since)
-                if idle_rem <= 0:
-                    exit_reason = "idle_timeout"
-                    break
-                rem_auth = self._auth_remaining()
-                if rem_auth <= 0:
-                    exit_reason = "expired"
-                    break
-                wait_s = min(backoff, idle_rem, rem_auth)
-                if run_deadline is not None:
-                    dur_rem = run_deadline - now_mono
-                    if dur_rem <= 0:
-                        exit_reason = "timeout"
-                        break
-                    wait_s = min(wait_s, dur_rem)
-                if not wait_bounded(wait_s):
-                    exit_reason = "interrupted" if is_interrupted() else "stopped"
-                    break
-                backoff = min(backoff * 2.0, max_poll_interval)
-                continue
-
-            claimed_any = False
-            for candidate in eligible:
+            while True:
                 if is_interrupted():
+                    released_receipt = self._release_if_safe("user_stop")
                     exit_reason = "interrupted"
                     break
                 if is_stopped():
-                    exit_reason = "stopped"
-                    break
-                target_id = str(candidate["task_id"])
-                receipt, fatal, conflict_code = run_with_retry(target_id)
-                if fatal is not None:
-                    exit_reason = fatal
-                    break
-                if conflict_code is not None:
-                    claim_conflicts += 1
-                    consecutive_conflicts += 1
-                    if conflict_code == "BUDGET_EXHAUSTED":
-                        # Distinguish grant claim_limit exhaustion from transient budget contention.
-                        try:
-                            detail = self.call("/v1/tasks/" + target_id)
-                        except Refused as exc:
-                            fatal = self._classify_fatal_refused(exc)
-                            if fatal is not None:
-                                exit_reason = fatal
-                                break
-                            continue
-                        except (OSError, http.client.HTTPException):
-                            continue
-                        if (
-                            detail.get("resources", {}).get("reason_code") == "policy_blocked"
-                            and detail.get("state") == "READY"
-                        ):
-                            exit_reason = "limit_reached"
-                            break
-                    continue
-                if receipt is not None:
-                    receipts.append(receipt)
-                    idle_since = None
-                    backoff = poll_interval
-                    consecutive_conflicts = 0
-                    claimed_any = True
+                    if (
+                        self._is_once()
+                        and s.get("completed") == "submit"
+                        and s.get("receipt_verified")
+                    ):
+                        exit_reason = "once_completed"
+                    else:
+                        released_receipt = self._release_if_safe("user_stop")
+                        exit_reason = "stopped"
                     break
 
-            if exit_reason:
-                break
-            if claimed_any:
+                in_flight = self._in_flight_task_id()
+                if in_flight is not None:
+                    receipt, fatal, conflict_code = run_with_retry(in_flight)
+                    if fatal is not None:
+                        exit_reason = fatal
+                        break
+                    if conflict_code is not None:
+                        claim_conflicts += 1
+                        consecutive_conflicts += 1
+                        continue
+                    if receipt is not None:
+                        receipts.append(receipt)
+                        idle_since = None
+                        backoff = poll_interval
+                        consecutive_conflicts = 0
+                    if self._claims_used() >= self._max_tasks():
+                        exit_reason = "once_completed" if self._is_once() else "limit_reached"
+                        break
+                    if max_tasks is not None and len(receipts) >= max_tasks:
+                        exit_reason = "limit_reached"
+                        break
+                    continue
+
                 if self._claims_used() >= self._max_tasks():
-                    exit_reason = "once_completed" if self._is_once() else "limit_reached"
+                    exit_reason = (
+                        "once_completed" if self._is_once() and receipts else "limit_reached"
+                    )
                     break
                 if max_tasks is not None and len(receipts) >= max_tasks:
                     exit_reason = "limit_reached"
                     break
-            elif consecutive_conflicts > 1:
-                # Bound repeated contention without busy-spinning.
-                now_mono = monotonic()
-                if idle_since is None:
-                    idle_since = now_mono
-                idle_rem = idle_timeout - (now_mono - idle_since)
-                if idle_rem <= 0:
-                    exit_reason = "idle_timeout"
-                    break
+
                 rem_auth = self._auth_remaining()
                 if rem_auth <= 0:
                     exit_reason = "expired"
                     break
-                wait_s = min(backoff, idle_rem, rem_auth)
-                if run_deadline is not None:
-                    dur_rem = run_deadline - now_mono
-                    if dur_rem <= 0:
+                if run_deadline is not None and monotonic() >= run_deadline:
+                    exit_reason = "timeout"
+                    break
+
+                # Proactively renew short-lived agent access tokens before expiry.
+                renew_failed = False
+                for attempt in range(TRANSIENT_RETRIES + 1):
+                    try:
+                        self._maybe_renew(renew_margin)
+                        break
+                    except Interrupted:
+                        exit_reason = "interrupted"
+                        renew_failed = True
+                        break
+                    except Refused as exc:
+                        fatal = self._classify_fatal_refused(exc)
+                        if fatal is not None:
+                            exit_reason = fatal
+                            renew_failed = True
+                            break
+                        if exc.status in (429, 503) and attempt < TRANSIENT_RETRIES:
+                            pause = transient_pause(attempt, exc.retry_after)
+                            if pause is None:
+                                exit_reason = (
+                                    "expired" if self._auth_remaining() <= 0 else "timeout"
+                                )
+                                renew_failed = True
+                                break
+                            retries += 1
+                            if not wait_bounded(pause):
+                                exit_reason = "interrupted" if is_interrupted() else "stopped"
+                                renew_failed = True
+                                break
+                            continue
+                        raise
+                    except (OSError, http.client.HTTPException):
+                        if attempt >= TRANSIENT_RETRIES:
+                            raise
+                        pause = transient_pause(attempt)
+                        if pause is None:
+                            exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
+                            renew_failed = True
+                            break
+                        retries += 1
+                        if not wait_bounded(pause):
+                            exit_reason = "interrupted" if is_interrupted() else "stopped"
+                            renew_failed = True
+                            break
+                if renew_failed:
+                    break
+
+                # Discover claimable counter tasks with zero model calls.
+                items: list[Data] = []
+                list_failed = False
+                for attempt in range(TRANSIENT_RETRIES + 1):
+                    try:
+                        items = self.list_all_tasks()
+                        break
+                    except Interrupted:
+                        exit_reason = "interrupted"
+                        list_failed = True
+                        break
+                    except Refused as exc:
+                        fatal = self._classify_fatal_refused(exc)
+                        if fatal is not None:
+                            exit_reason = fatal
+                            list_failed = True
+                            break
+                        if exc.status in (429, 503) and attempt < TRANSIENT_RETRIES:
+                            pause = transient_pause(attempt, exc.retry_after)
+                            if pause is None:
+                                exit_reason = (
+                                    "expired" if self._auth_remaining() <= 0 else "timeout"
+                                )
+                                list_failed = True
+                                break
+                            retries += 1
+                            if not wait_bounded(pause):
+                                exit_reason = "interrupted" if is_interrupted() else "stopped"
+                                list_failed = True
+                                break
+                            continue
+                        raise
+                    except (OSError, http.client.HTTPException):
+                        if attempt >= TRANSIENT_RETRIES:
+                            raise
+                        pause = transient_pause(attempt)
+                        if pause is None:
+                            exit_reason = "expired" if self._auth_remaining() <= 0 else "timeout"
+                            list_failed = True
+                            break
+                        retries += 1
+                        if not wait_bounded(pause):
+                            exit_reason = "interrupted" if is_interrupted() else "stopped"
+                            list_failed = True
+                            break
+                if list_failed:
+                    break
+
+                eligible = [task for task in items if claimable_counter_task(task, s["consent"])]
+                if not eligible:
+                    empty_polls += 1
+                    now_mono = monotonic()
+                    if idle_since is None:
+                        idle_since = now_mono
+                    idle_rem = idle_timeout - (now_mono - idle_since)
+                    if idle_rem <= 0:
+                        exit_reason = "idle_timeout"
+                        break
+                    rem_auth = self._auth_remaining()
+                    if rem_auth <= 0:
+                        exit_reason = "expired"
+                        break
+                    wait_s = min(backoff, idle_rem, rem_auth)
+                    if run_deadline is not None:
+                        dur_rem = run_deadline - now_mono
+                        if dur_rem <= 0:
+                            exit_reason = "timeout"
+                            break
+                        wait_s = min(wait_s, dur_rem)
+                    renew_cap = self._renew_wait_cap(renew_margin)
+                    woke_for_renew = renew_cap is not None and renew_cap < wait_s
+                    if renew_cap is not None:
+                        wait_s = min(wait_s, renew_cap)
+                    if not wait_bounded(wait_s):
+                        exit_reason = "interrupted" if is_interrupted() else "stopped"
+                        break
+                    if not woke_for_renew:
+                        backoff = min(backoff * 2.0, max_poll_interval)
+                    continue
+
+                claimed_any = False
+                for candidate in eligible:
+                    if is_interrupted():
+                        exit_reason = "interrupted"
+                        break
+                    if is_stopped():
+                        exit_reason = "stopped"
+                        break
+                    if self._auth_remaining() <= 0:
+                        exit_reason = "expired"
+                        break
+                    if run_deadline is not None and monotonic() >= run_deadline:
                         exit_reason = "timeout"
                         break
-                    wait_s = min(wait_s, dur_rem)
-                if not wait_bounded(wait_s):
-                    exit_reason = "interrupted" if is_interrupted() else "stopped"
+                    target_id = str(candidate["task_id"])
+                    receipt, fatal, conflict_code = run_with_retry(target_id)
+                    if fatal is not None:
+                        exit_reason = fatal
+                        break
+                    if conflict_code is not None:
+                        claim_conflicts += 1
+                        consecutive_conflicts += 1
+                        if conflict_code == "BUDGET_EXHAUSTED":
+                            # Distinguish grant claim_limit exhaustion from transient budget contention.
+                            try:
+                                detail = self.call("/v1/tasks/" + target_id)
+                            except Refused as exc:
+                                fatal = self._classify_fatal_refused(exc)
+                                if fatal is not None:
+                                    exit_reason = fatal
+                                    break
+                                continue
+                            except (OSError, http.client.HTTPException):
+                                continue
+                            if (
+                                detail.get("resources", {}).get("reason_code") == "policy_blocked"
+                                and detail.get("state") == "READY"
+                            ):
+                                exit_reason = "limit_reached"
+                                break
+                        continue
+                    if receipt is not None:
+                        receipts.append(receipt)
+                        idle_since = None
+                        backoff = poll_interval
+                        consecutive_conflicts = 0
+                        claimed_any = True
+                        break
+
+                if exit_reason:
                     break
-                backoff = min(backoff * 2.0, max_poll_interval)
+                if claimed_any:
+                    if self._claims_used() >= self._max_tasks():
+                        exit_reason = "once_completed" if self._is_once() else "limit_reached"
+                        break
+                    if max_tasks is not None and len(receipts) >= max_tasks:
+                        exit_reason = "limit_reached"
+                        break
+                elif consecutive_conflicts > 1:
+                    # Bound repeated contention without busy-spinning.
+                    now_mono = monotonic()
+                    if idle_since is None:
+                        idle_since = now_mono
+                    idle_rem = idle_timeout - (now_mono - idle_since)
+                    if idle_rem <= 0:
+                        exit_reason = "idle_timeout"
+                        break
+                    rem_auth = self._auth_remaining()
+                    if rem_auth <= 0:
+                        exit_reason = "expired"
+                        break
+                    wait_s = min(backoff, idle_rem, rem_auth)
+                    if run_deadline is not None:
+                        dur_rem = run_deadline - now_mono
+                        if dur_rem <= 0:
+                            exit_reason = "timeout"
+                            break
+                        wait_s = min(wait_s, dur_rem)
+                    renew_cap = self._renew_wait_cap(renew_margin)
+                    woke_for_renew = renew_cap is not None and renew_cap < wait_s
+                    if renew_cap is not None:
+                        wait_s = min(wait_s, renew_cap)
+                    if not wait_bounded(wait_s):
+                        exit_reason = "interrupted" if is_interrupted() else "stopped"
+                        break
+                    if not woke_for_renew:
+                        backoff = min(backoff * 2.0, max_poll_interval)
+
+            completed_normally = True
+        finally:
+            if not completed_normally:
+                finalize_revoke(suppress_errors=True)
 
         mode = str(s.get("consent", {}).get("mode", "once"))
         grant_id = str(s.get("grant", ""))
         claims_used = self._claims_used()
-        revoked = exit_reason == "revoked" or "revocation" in s
-        if (
-            revoke_on_exit
-            and grant_id
-            and not revoked
-            and exit_reason not in {"revoked", "credential_expired"}
-        ):
-            try:
-                self.step("revoke", None)
-                revoked = True
-            except Refused as exc:
-                if exc.status in (401, 403):
-                    revoked = exc.status == 403
+        revoked = finalize_revoke(suppress_errors=False)
         summary: Data = {
             "mode": mode,
             "authorization_id": grant_id,
@@ -1044,7 +1121,13 @@ class Pilot:
                 raise Stopped("Authorization task limit reached")
             if "pending" not in s:
                 task = self.call(route)
-                if not claimable_counter_task(task, s["consent"]):
+                resources = task.get("resources")
+                if not isinstance(resources, dict) or not resources.get("claimable"):
+                    reason_code = (
+                        str(resources.get("reason_code", "")) if isinstance(resources, dict) else ""
+                    )
+                    raise Unclaimable(reason_code, str(task.get("state", "")))
+                if not _matches_counter_scope(task, s["consent"]):
                     raise Stopped("Task exceeds the public counter pilot scope")
                 s["task"] = task
             task = s["task"]
