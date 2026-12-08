@@ -71,3 +71,23 @@ python -m pytest -q \
 两种镜像的 ID 分别为 `sha256:61f4cfca37ce5fd86abc8a651519f06ac1cc554e49c65e2c6bef6bcf61b27c8f` 和 `sha256:966339bd11dd82e1122b43086be5a1e6fc7bffe7e3c64955c4edc5f963a6be14`。私有原始记录位于执行者工作区 `.local/wp04c-130/combo-3c9c902-8c21ad3/`，含启动命令、PG 与浏览器分别采集的 JSON、三张真实截图及重启回执。测试前 Linux/C/D 盘可用字节为 971503271936 / 41696116736 / 263208087552，退出后为 969377411072 / 41663655936 / 263186325504。已按本次项目身份移除容器、数据卷、网络、IPAM 预留、凭据及两个临时镜像标签，私有证据保留。
 
 两轮开发域研究的开窗、角色、出站和结果驱动核查见[协议 1.3.0](research-protocols/wp04-two-rounds-1.3.0.md)。
+
+## 两轮研究的独立取证
+
+在私有目录保存证据，从本机 Orca 直接导出 Item 的决定和后续事件至当前页尾。分页时核对连续游标与最终事件；提取器按事件顺序消费合并后的完整导出。开测前审阅问题的完整 `data`，用排序键、紧凑分隔符、UTF-8 Unicode 原文的 JSON 固定 SHA-256，记下同意选项的确切文字。核对 Owner 原始答复、协调方私有副本与后续撤权。协调方签发许可后，在同一个 Item 的评论单列 `c2-approval.json SHA-256=<64 位小写十六进制>`。新目标、账户及候选从实际部署独立取值。
+
+```sh
+python tools/check_sort_owner_source.py "$OUT/item.json" "$OUT/owner-source.json" \
+  --question-sha256 "$QUESTION_SHA256" --affirmative-option "$OPTION"
+python tools/check_sort_owner_source.py "$OUT/item.json" "$OUT/owner-source.json" \
+  --question-sha256 "$QUESTION_SHA256" --affirmative-option "$OPTION" \
+  --binding "$OUT/c2-approval.json" "$OUT/deployment.json" "$OUT/goal.utf8"
+python tools/check_sort_native_turn.py "$ROLLOUT" --thread "$THREAD" --turn "$TURN" --workspace "$NEUTRAL"
+PYTHONPATH=src python -m tools.check_sort_rounds "$OUT/pg.json" "$OUT/studio.json" \
+  "$OUT/program-readback" "$NEUTRAL" "$JOURNAL_ROOT" "$ROLLOUT1" "$ROLLOUT2"
+```
+
+- `deployment.json` 含部署实取的 `candidate/project/goal/account_ref` 和 PG 首次开窗的 `opened_at/deadline`。目标文件按数据库字符串编码，保留确切字节。源决定核对通过只表示该事件在导出时真实存在。执行方仍须在每个权限使用点核对实时撤回、期限、隔离和限额。
+- 独立审计者在停止写入后从 PG 按项目、目标及运行取全部版本，按 revision 升序，导出 `ref/at/transaction/study`。事务证据可用同一只读快照中每行的 PostgreSQL `xmin::text`，配合实际正常宿主代码及命令时间线验证冻结、预留和测量分属已提交事务。根字段为 `project/goal/run_ref/candidate/baseline_ref/goal_text/records/source`，最后一项从已授权来源取 `id/version/sha256`。独立回读指定物理版本的程序字节，并核对其与实际部署代码的关系。
+- 在正常浏览器的获准目标页读取全部页，保存截图、页尾和对账时刻，导出同一 `project/goal/run_ref/candidate` 及按相同顺序排列的 `records`，每条为 `ref/study`。保留最初的浏览器响应和 PG 快照以核查各自来源。独立收集正常出口两轮 SQLite journal（只读事务）、进程回执与确切线程的原生 rollout；从授权窗内全项目账本检查额外的运行、预留、提交、干预及未决事项。
+- 完整两轮核对工具比较原生回答、真实消息的数据段、冻结与干预版本、物理程序摘要、读数、判词和计量。审计者另查完整出站指令及工具声明/实际调用，确认第二轮理由是否解释了首轮结果如何影响所选新干预，并登记操作者、人工运维和科学分母。程序输出只给技术匹配结果。中断、未答、未知或等待的运行，保存原始分母和最后可核环节，按协议逐项报告。
