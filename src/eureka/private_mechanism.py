@@ -602,14 +602,11 @@ class CounterStudy(PostgresResearchFoundation):
                     actor, workflow, task, attempt, manifest, cohort, self.source, code_sha
                 )
             except Rejected as error:
-                if panel.methods and str(error) == "counter_unresolved_prior_run":
-                    raise Rejected("counter_invocation_pending") from error
                 if str(error) not in {
                     "counter_executor_unavailable",
                     "counter_invalid_output",
                     "counter_invalid_meter",
                     "counter_executor_limit",
-                    "counter_unresolved_prior_run",
                 }:
                     raise
                 failure = str(error)

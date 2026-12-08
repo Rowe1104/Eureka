@@ -1,6 +1,8 @@
 """Exercise the real agenda selection, approved counter methods, PG permits, S3 and EVP."""
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,14 +18,118 @@ from eureka.agenda_counter import CONSTANT, DISCRIMINATOR, PROPORTIONAL
 from eureka.agenda_host import AgendaHost
 from eureka.counter_experiment import CounterProgram
 from eureka.dare.agenda_contracts import AgendaAnswer, Direction, Explanation
-from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.authority import CommandContext, Rejected
+from eureka.dare.domain.execution import Attempt
 from eureka.dare.materials import MaterialStore
+from eureka.dare.postgres_budget import PostgresBudget
 from eureka.material_buckets import MATERIALS, QUARANTINE
 from eureka.private_agenda_counter import AgendaCounterStudy
 from eureka.private_bootstrap import install_project, source_version
 from eureka.private_config import PrivateConfig
 from eureka.private_foundation_assets import install_agenda_code
 from eureka.private_study_setup import StudyInput
+
+
+def _interrupted_invocation(
+    database: str,
+    host: AgendaCounterStudy,
+    selection: UUID,
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = host.config
+    calls = 0
+
+    def lost_receipt(*args: object) -> bytes:
+        nonlocal calls
+        calls += 1
+        raise ConnectionError("lost after invocation admission")
+
+    monkeypatch.setattr(CounterProgram, "execute", lost_receipt)
+    if scenario == "unregistered_shortfall":
+        original = host.execution.panel
+        effect = uuid4()
+
+        def hold_then_admit(
+            ctx: CommandContext, workflow: UUID, task: UUID, attempt: Attempt, *args: Any
+        ) -> bytes:
+            PostgresBudget(database).hold_effect(
+                replace(ctx, command_id=effect),
+                attempt.run,
+                config.ref("study/budget/action"),
+                effect,
+                1,
+            )
+            return original(ctx, workflow, task, attempt, *args)
+
+        monkeypatch.setattr(host.execution, "panel", hold_then_admit)
+        waiting = host.run_selected(selection)
+        assert (
+            waiting["reason"] == "counter_budget_required"
+            and host.run_selected(selection) == waiting
+        )
+        with psycopg.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM counter_invocation").fetchone() == (0,)
+            assert db.execute(
+                "SELECT sum(unknown_held),sum(spent) FROM budget_account"
+            ).fetchone() == (1, 0)
+        assert calls == 0
+        return
+
+    with pytest.raises(ConnectionError, match="lost after invocation"):
+        host.run_selected(selection)
+    with psycopg.connect(database) as db:
+        (original_run,) = db.execute("SELECT run_id FROM counter_invocation").fetchall()[0]
+    restarted = AgendaCounterStudy(database, host.store, config)
+    if scenario == "unknown_prior_run":
+        # Expire the first lease and let the real recovery and decision services claim its retry.
+        with psycopg.connect(database) as db:
+            db.execute(
+                "UPDATE policy_version SET attempt_limit=2 WHERE project_id=%s",
+                (config.ref("project"),),
+            )
+            db.execute(
+                "UPDATE lease SET issued_at=clock_timestamp()-interval '2 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE closed_at IS NULL"
+            )
+        scanner = config.context("scanner")
+        assert restarted.execution.recover_one(scanner)
+        with psycopg.connect(database) as db:
+            db.execute("UPDATE task SET retry_at=clock_timestamp() WHERE state='RETRY'")
+        assert restarted.execution.recover_one(scanner)
+        waiting = restarted.run_selected(selection)
+        assert waiting["reason"] == "counter_unresolved_prior_run", waiting
+    else:
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(restarted.run_selected, [selection, selection]))
+        waiting = outcomes[0]
+        assert waiting["reason"] == "counter_invocation_pending" and outcomes[1] == waiting
+    assert waiting["wait_version_ref"] and restarted.run_selected(selection) == waiting
+    with psycopg.connect(database) as db:
+        assert db.execute("SELECT run_id FROM counter_invocation").fetchall() == [(original_run,)]
+        assert db.execute("SELECT count(*) FROM run").fetchone() == (
+            2 if scenario == "unknown_prior_run" else 1,
+        )
+        assert db.execute("SELECT count(*) FROM counter_measurement").fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM research_append WHERE operation='receipt'"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT unit_ref,unknown_held,spent FROM budget_account WHERE kind='resource' ORDER BY unit_ref"
+        ).fetchall() == [
+            ("action", 150, 0),
+            ("actions", 0, 0),
+            ("seconds", 0, 0),
+            ("world_tick", 4800, 0),
+        ]
+        assert db.execute(
+            "SELECT DISTINCT run_id FROM budget_ledger WHERE kind='unknown'"
+        ).fetchall() == [(original_run,)]
+        db.execute(
+            "UPDATE grant_record SET revoked_at=clock_timestamp() WHERE id=%s",
+            (config.ref("manager/grant"),),
+        )
+    assert restarted.run_selected(selection)["reason"] == "forbidden"
+    assert calls == 1
 
 
 @pytest.mark.parametrize(
@@ -36,6 +142,9 @@ from eureka.private_study_setup import StudyInput
         "method_revised",
         "budget_reduced",
         "executor_failure",
+        "unknown_replay",
+        "unknown_prior_run",
+        "unregistered_shortfall",
     ],
 )
 def test_agenda_counter(
@@ -143,6 +252,9 @@ def test_agenda_counter(
         return initial, final
 
     pending, selected = select(proposal)
+    if scenario in {"unknown_replay", "unknown_prior_run", "unregistered_shortfall"}:
+        _interrupted_invocation(database, host, selected, scenario, monkeypatch)
+        return
     if scenario == "budget_reduced":
         with psycopg.connect(database) as db:
             db.execute(

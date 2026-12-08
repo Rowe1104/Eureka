@@ -104,10 +104,8 @@ class CounterExecution(PostgresExecution):
                 ORDER BY a.id FOR UPDATE OF a,r""",
                 (ctx.project, attempt.run),
             ).fetchall()
-            if {unit for _, unit, _ in accounts} != amounts.keys() or any(
-                available < amounts[unit] for _, unit, available in accounts
-            ):
-                raise Rejected("counter_budget_required")
+            # Resolve the invocation key before interpreting available units: a pending
+            # invocation already holds its full exposure. A shortfall rolls back a new key.
             admitted = db.execute(
                 """INSERT INTO counter_invocation VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING run_id""",
                 (ctx.project, attempt.run, manifest, cohort),
@@ -124,6 +122,10 @@ class CounterExecution(PostgresExecution):
                     if launched == attempt.run
                     else "counter_unresolved_prior_run"
                 )
+            if {unit for _, unit, _ in accounts} != amounts.keys() or any(
+                available < amounts[unit] for _, unit, available in accounts
+            ):
+                raise Rejected("counter_budget_required")
             for account, unit, _ in accounts:
                 n = amounts[unit]
                 db.execute(

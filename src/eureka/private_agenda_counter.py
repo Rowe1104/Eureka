@@ -28,6 +28,8 @@ RESTART = {
     "counter_freeze_mismatch": "Reconcile the frozen version and its approved method bindings.",
     "counter_waiting_for_permit": "Resume when the Decision Service issues the applicable permit.",
     "counter_invocation_pending": "Reconcile the original invocation before resuming.",
+    "counter_unresolved_prior_run": "Reconcile the earlier run for this frozen cohort before resuming.",
+    "counter_budget_required": "Resume when the live reservation covers the complete cohort.",
     "object_not_ready": "Restore the authorized physical version of the missing material.",
 }
 
