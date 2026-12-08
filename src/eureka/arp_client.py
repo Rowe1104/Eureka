@@ -723,16 +723,17 @@ class Pilot:
                     exit_reason = "interrupted"
                     break
                 if is_stopped():
-                    if (
-                        self._is_once()
-                        and s.get("completed") == "submit"
-                        and s.get("receipt_verified")
-                    ):
-                        exit_reason = "once_completed"
+                    if self._is_once() and s.get("completed") == "submit":
+                        if s.get("receipt_verified"):
+                            exit_reason = "once_completed"
+                            break
+                        if (self.path.parent / "stopped").exists():
+                            exit_reason = "stopped"
+                            break
                     else:
                         released_receipt = self._release_if_safe("user_stop")
                         exit_reason = "stopped"
-                    break
+                        break
 
                 in_flight = self._in_flight_task_id()
                 if in_flight is not None:

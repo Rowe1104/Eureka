@@ -809,3 +809,56 @@ def test_work_treats_pre_claim_detail_unclaimable_as_conflict_and_continues(
     assert summary["tasks_completed"] == 1
     assert summary["claim_conflicts"] == 1
     assert summary["receipts"][0]["task_id"] == task2
+
+
+def test_work_once_mode_resumes_unverified_submit_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_id = "00000000-0000-4000-8000-000000000015"
+    run_id = "00000000-0000-4000-8000-000000000035"
+    receipt_id = "00000000-0000-4000-8000-000000000045"
+    client = arp_client.Pilot(
+        tmp_path / "session.json", "https://arp.test", "https://objects.test", None
+    )
+    receipt = {
+        "receipt_id": receipt_id,
+        "task_id": task_id,
+        "run_id": run_id,
+        "state": "SUBMITTED",
+        "committed_at": datetime.now(UTC).isoformat(),
+        "row_version": 4,
+    }
+    client.state.update(
+        grant="00000000-0000-4000-8000-000000000001",
+        agent="00000000-0000-4000-8000-000000000002",
+        token="agent-token",
+        token_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        consent=_timed_consent(mode="once", max_tasks=1),
+        task={"task_id": task_id, "output_schema_ref": "schema@1"},
+        completed="submit",
+        stopped=True,
+        receipt=receipt,
+        claims_used=1,
+    )
+    client.persist()
+    verified_calls: list[str] = []
+
+    def verify_only(
+        base: str,
+        path: str,
+        method: str,
+        headers: dict[str, str],
+        raw: bytes | None,
+        ca: str | None,
+    ) -> bytes:
+        assert method == "GET" and path == f"/v1/tasks/{task_id}"
+        verified_calls.append(path)
+        return json.dumps({"task_id": task_id, "last_receipt_id": receipt_id}).encode()
+
+    monkeypatch.setattr(arp_client, "exchange", verify_only)
+    summary = client.work(_guide_template(), idle_timeout=0.0)
+    assert verified_calls == [f"/v1/tasks/{task_id}"]
+    assert summary["exit_reason"] == "once_completed"
+    assert summary["tasks_completed"] == 1
+    assert summary["receipts"] == [receipt]
+    assert client.state["receipt_verified"] is True
