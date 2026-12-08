@@ -28,6 +28,7 @@ from eureka.dare.research_foundation import (
     ExperimentPlan,
     ManifestReceipt,
     ResearchDraft,
+    ResearchFinding,
     ResearchManifest,
 )
 
@@ -82,6 +83,8 @@ class PostgresResearchFoundation(PostgresAuthority):
             )
 
     def record_research_version(self, ctx: CommandContext, draft: ResearchDraft) -> UUID:
+        if isinstance(draft.payload, ResearchFinding) and draft.payload.cycle is not None:
+            raise Rejected("agenda_cycle_host_required")
         if (
             isinstance(draft.payload, ContextManifest)
             and draft.payload.bounded_practice is not None

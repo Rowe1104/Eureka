@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from eureka.dare.agenda_admission import Submission
 from eureka.dare.agenda_contracts import AgendaAudit
+from eureka.dare.agenda_cycle_contracts import CycleDecision
 from eureka.dare.bounded_contracts import BoundedStudy, OrcaStudy
 from eureka.dare.counter_contracts import CounterPanel, CounterResult
 from eureka.dare.practice_contracts import PracticeEvent
@@ -294,6 +295,7 @@ class ResearchFinding(Contract):
     contributions: Texts
     # Public release remains exclusively owned by the publication aggregate.
     publication_ref: UUID | None = None
+    cycle: CycleDecision | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 Payload = Annotated[
