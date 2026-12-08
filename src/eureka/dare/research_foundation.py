@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from eureka.dare.agenda_contracts import AgendaAudit
 from eureka.dare.bounded_contracts import BoundedStudy, OrcaStudy
 from eureka.dare.counter_contracts import CounterPanel, CounterResult
 from eureka.dare.practice_contracts import PracticeEvent
@@ -140,6 +141,7 @@ class ContextManifest(Contract):
         Annotated[BoundedStudy | OrcaStudy | SortStudy, Field(discriminator="schema_version")]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
+    agenda: AgendaAudit | None = Field(default=None, exclude_if=lambda value: value is None)
     bounded_practice: PracticeEvent | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

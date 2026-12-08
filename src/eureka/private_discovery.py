@@ -7,10 +7,18 @@ from os import environ
 from pathlib import Path
 from uuid import UUID
 
+from eureka.agenda import AgendaRequest, Replay
+from eureka.agenda_host import AgendaHost
+from eureka.dare.bounded_contracts import Frozen
 from eureka.dare.domain.authority import Rejected
 from eureka.discovery_host import DiscoveryHost, DiscoveryRequest
 from eureka.hypothesis_engine import Condition
 from eureka.private_runtime import Deployment, PreviewBuild
+
+
+class AgendaCommand(Frozen):
+    request: AgendaRequest
+    replay: Replay | None = None
 
 
 def main() -> None:
@@ -20,11 +28,36 @@ def main() -> None:
     parser.add_argument(
         "--run-id", type=UUID, help="Private synthetic host run; read a DiscoveryRequest from stdin"
     )
+    parser.add_argument(
+        "--agenda", action="store_true", help="Freeze a local mission or import a bound replay"
+    )
     args = parser.parse_args()
     host = Deployment.load()
     config = host.config
     if args.project != config.ref("project"):
         raise Rejected("project_mismatch")
+    if args.agenda:
+        if not args.run_id or args.candidate or environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+            raise Rejected("private_development_only")
+        raw = sys.stdin.buffer.read(262145)
+        if len(raw) > 262144:
+            raise Rejected("discovery_request_limit")
+        command = AgendaCommand.model_validate_json(raw)
+        agenda = AgendaHost(host.connections.pg, host.store)
+        ctx = config.context("manager", "agenda/" + str(args.run_id))
+        if command.replay is None:
+            ref, visible = agenda.freeze(ctx, command.request)
+            print(
+                json.dumps(
+                    dict(
+                        context_version_ref=str(ref), mode="offline_replay", prompt=visible.prompt()
+                    )
+                )
+            )
+        else:
+            ref = agenda.replay(ctx, command.request, command.replay)
+            print(json.dumps(dict(selection_version_ref=str(ref), mode="offline_replay")))
+        return
     engine = DiscoveryHost(host.connections.pg, host.store)
     if args.run_id:
         if args.candidate or environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
