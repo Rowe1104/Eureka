@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   agentStates,
   catalog,
@@ -17,6 +17,7 @@ import {
 } from "./display-data";
 import { useEssence } from "./essence";
 import { KnowledgeSearch } from "./knowledge";
+import { ResearchProcessGraph } from "./research-process";
 import "./research-display.css";
 
 type Copy = Record<string, [string, string]>;
@@ -45,6 +46,8 @@ const kinds: Copy = {
   research_unit: ["Research question", "研究问题"],
   context_manifest: ["Research context", "研究上下文"],
   mechanism_hypothesis: ["Mechanism hypothesis", "机制假设"],
+  competing_hypothesis: ["Competing hypothesis", "竞争假设"],
+  observation: ["Observation", "观测"],
   hypothesis_review: ["Hypothesis review", "假设审查"],
   experiment_plan: ["Experiment plan", "实验方案"],
   research_manifest: ["Frozen research manifest", "冻结研究清单"],
@@ -338,9 +341,12 @@ function EntryList({
 
 export function LiveResearch() {
   const { t } = useEssence();
-  const { time } = useLabels();
+  const { kind, state, time } = useLabels();
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [offline, setOffline] = useState(false);
+  const [goal, setGoal] = useState<string>();
+  const activeGoal = useRef<string | undefined>(undefined);
+  const pinnedNode = useRef<string | undefined>(undefined);
   useEffect(() => {
     const session = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -350,8 +356,12 @@ export function LiveResearch() {
       clearTimeout(timer);
       active = true;
       try {
-        const data = await readDisplay("live", session.signal);
+        const data = await readDisplay("live", session.signal, {
+          goal: goal ?? activeGoal.current,
+          pin: pinnedNode.current,
+        });
         if (session.signal.aborted || !navigator.onLine) return;
+        if (data.process?.goal_ref) activeGoal.current = data.process.goal_ref;
         setSnapshot(data);
         setOffline(false);
       } catch {
@@ -376,7 +386,7 @@ export function LiveResearch() {
       window.removeEventListener("online", poll);
       window.removeEventListener("offline", disconnected);
     };
-  }, []);
+  }, [goal]);
   return (
     <section className="wrap live-research" aria-labelledby="live-title">
       <AgentBar counts={snapshot?.agents} />
@@ -398,10 +408,36 @@ export function LiveResearch() {
           )}
         </div>
         <Link href="/research/timeline">
-          {t("Research timeline", "研究时间线")} →
+          {t("Activity history", "研究历史")} →
         </Link>
       </div>
-      {snapshot && <EntryList rows={snapshot.items.slice(0, 4)} view="live" />}
+      {snapshot?.process && (
+        <ResearchProcessGraph
+          graph={snapshot.process}
+          chooseGoal={(ref) => {
+            pinnedNode.current = undefined;
+            setGoal(ref);
+          }}
+          pinNode={(ref) => {
+            pinnedNode.current = ref;
+          }}
+          nodeTitle={(node) => {
+            if (node.details.cohort === "primary")
+              return t("Primary result", "主试结果");
+            if (node.details.cohort === "replication")
+              return t("Replication result", "复验结果");
+            if (node.kind === "decision_round" && node.revision)
+              return `${t("Decision round", "决策轮次")} ${node.revision}`;
+            return String(
+              titleFor(node) ?? node.details.explanation ?? kind(node.kind),
+            );
+          }}
+          kind={kind}
+          state={state}
+          time={time}
+          renderDetails={(node) => <EntryDetail row={node} />}
+        />
+      )}
     </section>
   );
 }

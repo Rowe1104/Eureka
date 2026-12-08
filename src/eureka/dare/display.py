@@ -12,6 +12,7 @@ from psycopg.rows import dict_row
 
 from eureka.dare.arp_access import Fields
 from eureka.dare.display_content import present
+from eureka.dare.display_process import process_graph
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.postgres import PostgresAuthority
 
@@ -392,6 +393,7 @@ class Observatory(PostgresAuthority):
         *,
         claim: UUID | None = None,
         source: UUID | None = None,
+        pin: UUID | None = None,
     ) -> Fields:
         # This endpoint cannot select another project, take locks or mutate authority.
         with self._database_transaction(
@@ -420,6 +422,8 @@ class Observatory(PostgresAuthority):
             }
             if view in ("agents", "live", "executors"):
                 result["agents"] = self._row(db, _GLOBALS + _PRESENCE, args)
+            if view == "live" and ref is None and not offset:
+                result["process"] = process_graph(db, project, goal, _GLOBALS, _QUERIES, pin=pin)
             if view == "operations":
                 result["counts"] = self._row(
                     db,

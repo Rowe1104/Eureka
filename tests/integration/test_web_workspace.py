@@ -142,6 +142,24 @@ async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activ
     current = await case.display("live")
     assert current["agents"]["working"] == 1
     assert {"Task.Ready", "Task.Started"} <= {row["kind"] for row in current["items"]}
+    process = current["process"]
+    graph_task = next(node for node in process["nodes"] if node["ref"] == task["task_id"])
+    assert graph_task["agents"] == 1 and graph_task["state"] == "running"
+    keys = {node["key"] for node in process["nodes"]}
+    assert len(keys) == len(process["nodes"])
+    assert any(
+        edge["target"] == graph_task["key"] and edge["kind"] == "compiled_task"
+        for edge in process["edges"]
+    )
+    assert all(
+        edge["source"] in keys
+        and edge["target"] in keys
+        and edge["relation"] in ("reference", "causation")
+        for edge in process["edges"]
+    )
+    assert all(
+        value not in json.dumps(process) for value in (grant_ref, token, lease["lease_token"])
+    )
     allowed = {
         "ref",
         "kind",
@@ -200,6 +218,7 @@ async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activ
             (grant_ref,),
         )
     assert (await case.display("live"))["agents"]["expired"] == 1
+    assert not any(node["agents"] for node in (await case.display("live"))["process"]["nodes"])
     with psycopg.connect(database) as db:
         db.execute("UPDATE arp_consent SET last_activity_at=last_activity_at-interval '61 seconds'")
     assert (await case.display("live"))["agents"]["disconnected"] == 1

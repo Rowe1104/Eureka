@@ -84,8 +84,30 @@ export type Snapshot = {
   next_offset: number | null;
   agents?: AgentCounts;
   counts?: Record<string, number>;
+  process?: ResearchProcess;
 };
 
+export type ProcessNode = Entry & {
+  key: string;
+  view: CatalogView;
+  agents: number;
+  round: number | null;
+};
+export type ProcessEdge = {
+  source: string;
+  target: string;
+  kind: string;
+  relation: "reference" | "causation";
+  evidence_ref: string;
+};
+export type ResearchProcess = {
+  goal_ref: string | null;
+  goals: { ref: string; title: string | null; at: string }[];
+  nodes: ProcessNode[];
+  edges: ProcessEdge[];
+  latest_key: string | null;
+  truncated: boolean;
+};
 export class DisplayError extends Error {
   constructor(readonly status: number) {
     super("Display request failed");
@@ -98,12 +120,14 @@ export async function readDisplay(
   {
     ref,
     goal,
+    pin,
     offset,
     claim,
     source,
   }: {
     ref?: string;
     goal?: string;
+    pin?: string;
     offset?: number;
     claim?: string;
     source?: string;
@@ -112,6 +136,7 @@ export async function readDisplay(
   const query = new URLSearchParams({ view });
   if (ref) query.set("ref", ref);
   if (goal) query.set("goal", goal);
+  if (pin) query.set("pin", pin);
   if (claim) query.set("claim", claim);
   if (source) query.set("source", source);
   if (offset) query.set("offset", String(offset));

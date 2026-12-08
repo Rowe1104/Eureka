@@ -108,6 +108,7 @@ class DisplayQuery(BaseModel):
     view: DisplayView = "live"
     ref: UUID | None = None
     goal: UUID | None = None
+    pin: UUID | None = None
     claim: UUID | None = None
     source: UUID | None = None
     offset: int = Field(default=0, ge=0, le=100_000)
@@ -159,9 +160,16 @@ def create_workspace(
             ):
                 raise Rejected("bad_request")
             params = DisplayQuery.model_validate(query)
-            if (params.ref is not None and params.offset) or (
-                params.view != "knowledge"
-                and (params.claim is not None or params.source is not None)
+            if (
+                (params.ref is not None and params.offset)
+                or (
+                    params.view != "knowledge"
+                    and (params.claim is not None or params.source is not None)
+                )
+                or (
+                    params.pin is not None
+                    and (params.view != "live" or params.ref or params.offset)
+                )
             ):
                 raise Rejected("bad_request")
             result = observatory.read(
@@ -172,6 +180,7 @@ def create_workspace(
                 params.offset,
                 claim=params.claim,
                 source=params.source,
+                pin=params.pin,
             )
             return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
         except ValidationError:

@@ -109,6 +109,7 @@ try {
     () =>
       inspect(
         "document.querySelector('.live-connection')?.innerText.startsWith('Connected') && " +
+          "document.querySelector('.research-process') !== null && " +
           "/^[0-9]+$/.test(document.querySelector('[data-agent-state=registered] dd')?.innerText ?? '')",
       ),
     "credential-free homepage",
