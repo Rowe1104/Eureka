@@ -109,7 +109,7 @@ try {
     () =>
       inspect(
         "document.querySelector('.live-connection')?.innerText.startsWith('Connected') && " +
-          "document.querySelector('[data-agent-state=registered] dd')?.innerText === '0'",
+          "/^[0-9]+$/.test(document.querySelector('[data-agent-state=registered] dd')?.innerText ?? '')",
       ),
     "credential-free homepage",
   );

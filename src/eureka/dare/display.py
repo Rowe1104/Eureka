@@ -161,6 +161,29 @@ _TASK_EVENTS = """
         AND e.visibility IN ('project','governance')
 """
 
+_MILESTONES = """
+    SELECT e.id AS ref,e.event_type AS kind,'recorded' AS state,e.occurred_at AS at,
+        e.aggregate_version::text AS revision,v.id AS related_ref,m.related_view,
+        NULL::uuid AS goal_ref,NULL::text AS result
+    FROM (
+        SELECT c.project_id,c.event_id,c.version_ref,'evidence' AS related_view
+        FROM claim_revision c WHERE c.project_id=%(project)s
+        UNION ALL SELECT k.project_id,k.event_id,k.revision_id,'knowledge'
+        FROM knowledge_revision k WHERE k.project_id=%(project)s
+        UNION ALL SELECT o.project_id,o.event_id,o.source_id,'evidence'
+        FROM decision_observation o WHERE o.project_id=%(project)s
+        UNION ALL SELECT project_id,id,aggregate_id,'evidence'
+        FROM domain_event WHERE project_id=%(project)s
+          AND event_type IN ('Artifact.Validated','Analysis.Recorded')
+    ) m JOIN versions v ON (v.project_id,v.id)=(m.project_id,m.version_ref)
+    JOIN domain_event e ON (e.project_id,e.id)=(m.project_id,m.event_id)
+    WHERE e.visibility IN ('project','governance') AND e.event_type IN (
+        'Hypothesis.Proposed','Lead.Revised','Knowledge.Updated','Observation.Registered',
+        'Artifact.Validated','Analysis.Recorded'
+    ) AND NOT EXISTS (SELECT FROM publication_blocked b
+        WHERE (b.project_id,b.id)=(v.project_id,v.id))
+"""
+
 _FOUNDATION = """
     SELECT v.version_ref AS ref,v.kind,
         CASE WHEN EXISTS (SELECT FROM publication_blocked b
@@ -248,9 +271,9 @@ _QUERIES = {
     """,
     "foundation": _FOUNDATION,
     "receipts": _RECEIPTS,
-    "events": _TASK_EVENTS,
+    "events": _TASK_EVENTS + " UNION ALL " + _MILESTONES,
     "diagnostics": _TASK_EVENTS,
-    "live": " UNION ALL ".join((_FOUNDATION, _RECEIPTS, _TASK_EVENTS, _PUBLICATIONS)),
+    "live": " UNION ALL ".join((_FOUNDATION, _RECEIPTS, _TASK_EVENTS, _PUBLICATIONS, _MILESTONES)),
     "timeline": " UNION ALL ".join(
         (_FOUNDATION, _RECEIPTS, _VERSIONS, _PUBLICATIONS, _TASK_EVENTS)
     ),
@@ -402,9 +425,22 @@ class Observatory(PostgresAuthority):
                     db,
                     _GLOBALS
                     + """SELECT count(*) FILTER (WHERE state IN ('CREATED','READY')) AS waiting,
+                        count(*) FILTER (WHERE state='READY') AS ready,
                         count(*) FILTER (WHERE state IN ('SUBMITTED','VALIDATING')) AS validating,
                         count(*) FILTER (WHERE state IN ('FAILED','REJECTED')) AS failed
                        FROM tasks""",
+                    args,
+                )
+            if view == "executors":
+                result["counts"] = self._row(
+                    db,
+                    """SELECT count(*) AS configured_executors,
+                       count(*) FILTER (WHERE p.online) AS admitting_executors
+                       FROM (
+                         SELECT DISTINCT ON (grant_id) grant_id,online
+                         FROM executor_profile WHERE project_id=%(project)s
+                         ORDER BY grant_id,version DESC
+                       ) p""",
                     args,
                 )
             if view in ("projects", "agents", "executors", "operations"):

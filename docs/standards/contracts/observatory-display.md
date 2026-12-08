@@ -60,7 +60,7 @@ Item 138 定义主站的匿名可见范围。私有开发宿主绑定一个项�
 | research_foundation | `/research/foundation[/<ref>]` | 研究问题、机制、竞争解释与预测、上下文摘要、审查理由、冻结版本、成果摘要与撤回状态 |
 | 版本内运行回执 | `/research/receipts[/<ref>]` | 原回执标识、序号、时间、结果、实际用量、可见合成汇总及冻结版本/目标交叉链接 |
 | timeline | `/research/timeline[/<ref>]` | 研究版本、证据版本、回执及发布状态的顺序 |
-| events | `/research/events[/<ref>]` | 已提交任务事件、发生时间与任务链接 |
+| events | `/research/events[/<ref>]` | 已提交任务事件和可见的假设、知识、验证与分析里程碑，带发生时间与原记录链接 |
 | decisions | `/research/decisions[/<ref>]` | 研究问题、提案依据、编译/等待状态、决策原因、评分、预计费用、目标/任务/决策轮与策略 |
 | decision_rounds | `/research/rounds[/<ref>]` | 候选问题、选中/等待原因、排序依据与原策略版本 |
 | evidence | `/research/evidence[/<ref>]` | 可显示的证据记录类型、文本摘要、主张状态、预测与反驳条件 |
@@ -70,7 +70,7 @@ Item 138 定义主站的匿名可见范围。私有开发宿主绑定一个项�
 | operations | `/research/operations` | 可展示任务的等待、待验证、失败数 |
 | diagnostics | `/research/diagnostics[/<ref>]` | 等待、认领、执行、提交、验证、重试、失败历史 |
 | budget | `/research/budget[/<ref>]` | 可见预算账户、单位、时间窗、额度、可用余额、已花费、占用及其中 UNKNOWN |
-| executors | `/research/executors` | 已注册接入方的匿名状态汇总 |
+| executors | `/research/executors` | 已注册接入方的匿名状态汇总及配置概况，分别显示执行器配置和已启用配置的数量 |
 | governance | `/research/publications[/<ref>]` | 待审、审查、拒绝、发布、替换、撤回；有效已发布判断的结论枚举 |
 | methods | `/research/methods[/<ref>]` | 研究协议、盲评协议、配置方法、方法候选、策略及安全状态 |
 | 接入状态 | `/research/agents` | 与首页相同的 Agent 汇总 |

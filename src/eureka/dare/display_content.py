@@ -96,7 +96,13 @@ _RESEARCH_FIELDS: dict[str, tuple[str, ...]] = {
 
 _GENERIC = """
     SELECT v.id,v.summary,c.state AS claim_state,c.prediction,c.discriminator,c.disposition,
-        c.alternative,c.reason,c.reopen_conditions
+        c.alternative,c.reason,c.reopen_conditions,
+        ARRAY(SELECT DISTINCT e.to_version_id FROM provenance_edge e JOIN versions source
+            ON (source.project_id,source.id)=(e.project_id,e.to_version_id)
+            WHERE (e.project_id,e.from_version_id)=(v.project_id,v.id)
+                AND e.visibility<>'hidden'
+                AND NOT EXISTS (SELECT FROM publication_blocked b
+                    WHERE (b.project_id,b.id)=(source.project_id,source.id))) AS sources
     FROM versions v LEFT JOIN claim_revision c ON (c.project_id,c.version_ref)=(v.project_id,v.id)
     WHERE v.id=ANY(%(refs)s) AND NOT EXISTS (
         SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(v.project_id,v.id)
@@ -287,6 +293,8 @@ def present(
             ).fetchall()
         for record in content:
             item = select[record.pop("id")]
+            if item["kind"] == "observation_window" and record.get("observations", 0) > 0:
+                item["state"] = "observed"
             if "payload" in record:
                 payload = record.pop("payload")
                 value = _details(payload, _RESEARCH_FIELDS[record["kind"]])
@@ -331,6 +339,8 @@ def present(
     apply(_STRATEGIES, ("strategy",))
     apply(_COVERAGE, ("observation_window",))
     apply(_TASKS, ("task",))
+    for row in rows:
+        row["links"] = list({(link["view"], link["ref"]): link for link in row["links"]}.values())
 
 
 def _comparisons(raw: Any, fields: tuple[str, ...]) -> list[Fields]:

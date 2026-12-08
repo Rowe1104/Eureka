@@ -33,6 +33,12 @@ const kinds: Copy = {
   "Task.Failed": ["Run failed", "执行失败"],
   "Task.RetryScheduled": ["Retry scheduled", "已安排重试"],
   "Task.ValidationStarted": ["Validation started", "已开始验证"],
+  "Hypothesis.Proposed": ["Hypothesis proposed", "已提出假设"],
+  "Lead.Revised": ["Claim revised", "已修订主张"],
+  "Knowledge.Updated": ["Knowledge updated", "已更新知识"],
+  "Observation.Registered": ["Observation recorded", "已登记观测"],
+  "Artifact.Validated": ["Artifact validated", "已验证工件"],
+  "Analysis.Recorded": ["Analysis recorded", "已记录分析"],
   goal: ["Research goal", "研究目标"],
   claim: ["Claim", "主张"],
   program: ["Research program", "研究计划"],
@@ -159,6 +165,11 @@ function AgentBar({ counts }: { counts?: AgentCounts }) {
 function detailHref(view: CatalogView | "live", row: Entry) {
   if (view === "live" || view === "timeline") {
     if (row.kind.startsWith("Task.")) view = "events";
+    else if (
+      row.related_view === "evidence" ||
+      row.related_view === "knowledge"
+    )
+      view = "events";
     else if (row.kind === "judgment") view = "publications";
     else if (row.kind === "receipt") view = "receipts";
     else if (row.goal_ref) view = "foundation";
@@ -538,10 +549,12 @@ function EntryDetail({ row }: { row: Entry }) {
 }
 
 const countLabels: Copy = {
-  accounts: ["Configured accounts", "已配置账户"],
   waiting: ["Waiting tasks", "等待任务"],
+  ready: ["Ready tasks", "就绪任务"],
   validating: ["Awaiting validation", "等待验证"],
   failed: ["Failed or rejected tasks", "失败或被拒绝的任务"],
+  configured_executors: ["Configured executors", "已配置执行器"],
+  admitting_executors: ["Enabled profiles", "已启用配置"],
 };
 
 export function DisplayPage({
