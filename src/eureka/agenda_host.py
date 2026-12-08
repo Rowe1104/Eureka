@@ -1,6 +1,7 @@
 """Private DARE composition of frozen discovery inputs, replay and direction selection."""
 
 from dataclasses import dataclass, replace
+from typing import Literal
 from uuid import UUID, uuid5
 
 from psycopg import Connection
@@ -79,12 +80,24 @@ def _context(
     ).fetchall()
     if len(methods) > 64:
         raise Rejected("agenda_method_limit")
+    # Pack caps constrain one execution step. A direction can require several steps.
+    # The final selection also checks live unheld balances via the Decision Pool.
+    envelope: dict[str, int] = dict(
+        db.execute(
+            """SELECT unit_ref,min(limit_units) FROM budget_account
+        WHERE project_id=%s AND scope_ref=project_id AND kind='resource' AND unit_ref=ANY(%s)
+        AND starts_at<=statement_timestamp() AND statement_timestamp()<ends_at
+        GROUP BY unit_ref HAVING count(*)=1""",
+            (ctx.project, list(pack.caps)),
+        ).fetchall()
+    )
     return AgendaInput(
         request_ref=uuid5(ctx.actor, "agenda/" + str(ctx.command_id)),
         mission=title,
         sources=materials,
         approved_methods=dict(methods),
-        resource_caps=pack.caps,
+        resource_caps={unit: envelope.get(unit, 0) for unit in pack.caps},
+        per_step_resource_caps=pack.caps,
         max_seconds=pack.max_seconds,
     ), event
 
@@ -180,14 +193,14 @@ def _review(item: Direction, visible: AgendaInput, seen: set[str]) -> str | None
         m.source.id for m in visible.sources
     }:
         return "invalid_source"
-    if _normalize(item.question) in seen:
-        return "duplicate"
     if (
         _normalize(left.mechanism) == _normalize(right.mechanism)
         or left.prediction == right.prediction
         or _normalize(item.experiment.intervention) == _normalize(item.experiment.control)
     ):
         return "unidentifiable"
+    if _normalize(item.question) in seen:
+        return "duplicate"
     if item.required_method not in visible.approved_methods:
         return "missing_method"
     if (
@@ -384,117 +397,153 @@ class AgendaHost(DiscoveryHost):
     ) -> UUID:
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
             _authorize(db, ctx, grant, Scope.RESEARCH_READ)
-            current, event = _context(db, ctx, project.policy_id, spec, visible.sources)
-            if current != visible:
-                raise Rejected("agenda_input_changed")
-            withdrawn, inherited = ancestors(db, ctx.project, frozen)
-            checked_sources(db, ctx, inherited)
-            if withdrawn:
-                raise Rejected("withdrawn_reference")
-            run = visible.request_ref
-            previous = db.execute(
-                """SELECT version_ref,payload->'agenda' FROM research_version WHERE
-                (project_id,kind,record_id,revision)=(%s,'context_manifest',%s,2)""",
-                (ctx.project, uuid5(run, "manifest")),
-            ).fetchone()
-            if previous:
-                if AgendaAudit.model_validate(previous[1]).origin != origin:
-                    raise Rejected("command_conflict")
-                revoked, ids = ancestors(db, ctx.project, previous[0])
-                checked_sources(db, ctx, ids)
-                if revoked:
-                    raise Rejected("withdrawn_reference")
-                _authorize(db, ctx, grant, Scope.RESEARCH_READ)
-                return UUID(str(previous[0]))
-            records = _Records(db, ctx, spec, run)
-            mission, program = _one(
-                db.execute(
-                    """SELECT (m.links->0->>'version_ref')::uuid,
-                (u.links->0->>'version_ref')::uuid FROM research_version m JOIN research_version u
-                ON (u.project_id,u.version_ref)=(m.project_id,(m.links->0->>'version_ref')::uuid)
-                WHERE (m.project_id,m.version_ref)=(%s,%s)""",
-                    (ctx.project, frozen),
-                )
+            if db.execute(
+                """SELECT 1 FROM research_version WHERE (project_id,kind,record_id)=
+                (%s,'context_manifest',%s)""",
+                (ctx.project, uuid5(visible.request_ref, "submission")),
+            ).fetchone():
+                raise Rejected("agenda_reservation_owned")
+            ref = self._record_selection(
+                db,
+                ctx,
+                project.policy_id,
+                spec,
+                frozen,
+                visible,
+                origin,
+                answer,
+                mode="offline_replay",
             )
-            links = [
-                Link(role="research_unit", version_ref=mission),
-                Link(role="context_manifest", version_ref=frozen),
-            ]
+            _authorize(db, ctx, grant, Scope.RESEARCH_READ)
+            return ref
+
+    def _record_selection(
+        self,
+        db: Connection,
+        ctx: CommandContext,
+        policy: UUID,
+        spec: AgendaRequest,
+        frozen: UUID,
+        visible: AgendaInput,
+        origin: ReplayOrigin,
+        answer: AgendaAnswer | None,
+        *,
+        mode: Literal["offline_replay", "codex_native_loopback"],
+        reservation: UUID | None = None,
+    ) -> UUID:
+        current, event = _context(db, ctx, policy, spec, visible.sources)
+        if current != visible:
+            raise Rejected("agenda_input_changed")
+        withdrawn, inherited = ancestors(db, ctx.project, frozen)
+        checked_sources(db, ctx, inherited)
+        if withdrawn:
+            raise Rejected("withdrawn_reference")
+        run = visible.request_ref
+        previous = db.execute(
+            """SELECT version_ref,payload->'agenda' FROM research_version WHERE
+            (project_id,kind,record_id,revision)=(%s,'context_manifest',%s,2)""",
+            (ctx.project, uuid5(run, "manifest")),
+        ).fetchone()
+        if previous:
+            if AgendaAudit.model_validate(previous[1]).origin != origin:
+                raise Rejected("command_conflict")
+            revoked, ids = ancestors(db, ctx.project, previous[0])
+            checked_sources(db, ctx, ids)
+            if revoked:
+                raise Rejected("withdrawn_reference")
+            return UUID(str(previous[0]))
+        records = _Records(db, ctx, spec, run)
+        mission, program = _one(
+            db.execute(
+                """SELECT (m.links->0->>'version_ref')::uuid,
+            (u.links->0->>'version_ref')::uuid FROM research_version m JOIN research_version u
+            ON (u.project_id,u.version_ref)=(m.project_id,(m.links->0->>'version_ref')::uuid)
+            WHERE (m.project_id,m.version_ref)=(%s,%s)""",
+                (ctx.project, frozen),
+            )
+        )
+        links = [
+            Link(role="research_unit", version_ref=mission),
+            Link(role="context_manifest", version_ref=frozen),
+        ]
+        if reservation:
+            links.append(Link(role="context_manifest", version_ref=reservation))
+        audit = AgendaAudit(
+            mode=mode,
+            request_ref=run,
+            context_sha256=visible.digest,
+            origin=origin,
+            status="rejected",
+            reason="invalid_replay",
+        )
+        if answer:
+            pool = policy_pool(db, ctx, policy)
+            snapshot = pool.snapshot
+            candidates = answer.candidates
+            seen = _retained_questions(db, ctx, spec.goal, candidates)
+            for i, c in enumerate(candidates):
+                reason = _review(c, visible, seen)
+                label = f"direction/{i}"
+                unit = records.write(
+                    label,
+                    ResearchUnit(question=c.question, phenomenon=c.why_now),
+                    (Link(role="program", version_ref=program), links[1]),
+                )
+                hyp = None
+                if reason not in {"invalid_source", "unidentifiable"}:
+                    hyp = records.write(label + "/hypothesis", _hypothesis(c), (unit, links[1]))
+                caps = c.resource_estimate or {}
+                if reason is None and not _resources(db, ctx.project, spec.goal, caps)[1]:
+                    reason = "budget"
+                if reason is None:
+                    seen.add(_normalize(c.question))
+                review = None
+                if hyp:
+                    review = records.write(
+                        label + "/review",
+                        HypothesisReview(
+                            generator=ReplayProposer.version,
+                            reviewer="agenda-structural-review@1",
+                            structure="Closed proposal schema",
+                            sources="Frozen visible versions",
+                            discrimination="Different numeric predictions under one intervention",
+                            duplication="Checked against visible questions",
+                            feasibility=reason or "Method and account caps available",
+                            rebuttal="Falsifiers supplied for both alternatives",
+                            disposition="wait" if reason else "retain",
+                            reason=reason or "Eligible for direction selection",
+                        ),
+                        (hyp,),
+                    )
+                links.append(review or unit)
+                snapshot["candidates"].append(
+                    Candidate(
+                        intent=str(unit.version_ref),
+                        entered=f"{i:02}",
+                        lane="new_direction",
+                        actions=[] if reason else ["discriminate"],
+                        gap="coverage" if not reason else "unknown",
+                        urgency="unknown",
+                        cost=caps.get(snapshot["primary_unit"]),
+                        blocked=reason,
+                        facts={
+                            "candidate_index": i,
+                            "hypothesis": str(hyp.version_ref) if hyp else None,
+                            "review": str(review.version_ref) if review else None,
+                        },
+                    )
+                )
+            choice = choose(snapshot)
             audit = AgendaAudit(
+                mode=mode,
                 request_ref=run,
                 context_sha256=visible.digest,
                 origin=origin,
-                status="rejected",
-                reason="invalid_replay",
+                status="selected" if choice["winner"] else "waiting",
+                reason="selected_by_policy" if choice["winner"] else "no_eligible_direction",
+                candidates=candidates,
+                snapshot=snapshot,
+                choice=choice,
             )
-            if answer:
-                pool = policy_pool(db, ctx, project.policy_id)
-                snapshot = pool.snapshot
-                candidates = answer.candidates
-                seen = _retained_questions(db, ctx, spec.goal, candidates)
-                for i, c in enumerate(candidates):
-                    reason = _review(c, visible, seen)
-                    label = f"direction/{i}"
-                    unit = records.write(
-                        label,
-                        ResearchUnit(question=c.question, phenomenon=c.why_now),
-                        (Link(role="program", version_ref=program), links[1]),
-                    )
-                    hyp = None
-                    if reason not in {"invalid_source", "unidentifiable"}:
-                        hyp = records.write(label + "/hypothesis", _hypothesis(c), (unit, links[1]))
-                    caps = c.resource_estimate or {}
-                    if reason is None and not _resources(db, ctx.project, spec.goal, caps)[1]:
-                        reason = "budget"
-                    if reason is None:
-                        seen.add(_normalize(c.question))
-                    review = None
-                    if hyp:
-                        review = records.write(
-                            label + "/review",
-                            HypothesisReview(
-                                generator=ReplayProposer.version,
-                                reviewer="agenda-structural-review@1",
-                                structure="Closed proposal schema",
-                                sources="Frozen visible versions",
-                                discrimination="Different numeric predictions under one intervention",
-                                duplication="Checked against visible questions",
-                                feasibility=reason or "Method and account caps available",
-                                rebuttal="Falsifiers supplied for both alternatives",
-                                disposition="wait" if reason else "retain",
-                                reason=reason or "Eligible for direction selection",
-                            ),
-                            (hyp,),
-                        )
-                    links.append(review or unit)
-                    snapshot["candidates"].append(
-                        Candidate(
-                            intent=str(unit.version_ref),
-                            entered=f"{i:02}",
-                            lane="new_direction",
-                            actions=[] if reason else ["discriminate"],
-                            gap="coverage" if not reason else "unknown",
-                            urgency="unknown",
-                            cost=caps.get(snapshot["primary_unit"]),
-                            blocked=reason,
-                            facts={
-                                "candidate_index": i,
-                                "hypothesis": str(hyp.version_ref) if hyp else None,
-                                "review": str(review.version_ref) if review else None,
-                            },
-                        )
-                    )
-                choice = choose(snapshot)
-                audit = AgendaAudit(
-                    request_ref=run,
-                    context_sha256=visible.digest,
-                    origin=origin,
-                    status="selected" if choice["winner"] else "waiting",
-                    reason="selected_by_policy" if choice["winner"] else "no_eligible_direction",
-                    candidates=candidates,
-                    snapshot=snapshot,
-                    choice=choice,
-                )
-            result = records.manifest(audit, event, visible.mission, tuple(links), 2)
-            _authorize(db, ctx, grant, Scope.RESEARCH_READ)
-            return result.version_ref
+        result = records.manifest(audit, event, visible.mission, tuple(links), 2)
+        return result.version_ref

@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
@@ -10,7 +11,9 @@ import pytest
 from mypy_boto3_s3 import S3Client
 
 from eureka.agenda import AgendaInput, AgendaRequest, Replay, ReplayProposer
+from eureka.agenda_dispatch import AgendaDispatchHost, release_record
 from eureka.agenda_host import AgendaHost
+from eureka.dare.agenda_admission import AgendaRelease, NativeMeter
 from eureka.dare.agenda_contracts import (
     AgendaAnswer,
     AgendaAudit,
@@ -19,7 +22,7 @@ from eureka.dare.agenda_contracts import (
     Explanation,
     ReplayOrigin,
 )
-from eureka.dare.domain.authority import Rejected
+from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.decision import choose
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres_research import PostgresResearch
@@ -223,6 +226,8 @@ def test_agenda_replay(
         and recovered.provider_receipt is None
     )
     assert recovered.snapshot and recovered.snapshot["candidates"][0]["blocked"] == "budget"
+    native_ctx = next_command(ctx, 0)
+    _exercise_dispatch(AgendaDispatchHost(database, store), native_ctx, spec, item)
     denied = next_command(ctx, 0)
     _, last = host.freeze(denied, spec)
     last_replay = Replay(
@@ -246,3 +251,123 @@ def test_agenda_replay(
         host.replay(denied, spec, last_replay)
     with pytest.raises(Rejected):
         host.replay(ctx, spec, replay)
+
+
+def _exercise_dispatch(
+    host: AgendaDispatchHost, ctx: CommandContext, spec: AgendaRequest, item: Direction
+) -> None:
+    _, visible = host.freeze(ctx, spec)
+    now = datetime.now(UTC)
+    release = AgendaRelease(
+        owner_event="isolated engineering fixture",
+        project=ctx.project,
+        goal=spec.goal,
+        grant=ctx.grant,
+        candidate="a" * 40,
+        runtime_image="sha256:" + "c" * 64,
+        request_ref=visible.request_ref,
+        context_sha256=visible.digest,
+        client_sha256="b" * 64,
+        client="codex-cli-0.174.0",
+        model="gpt-6.2-astra",
+        account="no_credentials",
+        destination="credential_free_loopback",
+        max_submissions=1,
+        max_requests=1,
+        max_tokens=5,
+        incremental_cost=0,
+        valid_from=now - timedelta(seconds=1),
+        deadline=now + timedelta(minutes=5),
+    )
+    raw = release.model_dump_json().encode()
+    pin = hashlib.sha256(raw).hexdigest()
+
+    def approval() -> tuple[str, AgendaRelease]:
+        return pin, release_record(raw, pin, release.candidate)
+
+    with pytest.raises(Rejected, match="pin_mismatch"):
+        release_record(raw, "f" * 64, release.candidate)
+    with pytest.raises(Rejected, match="candidate_changed"):
+        release_record(raw, pin, "d" * 40)
+    with pytest.raises(Rejected, match="hard_meter_unavailable"):
+        host.native(
+            ctx,
+            spec,
+            "reserve",
+            lambda: (
+                pin,
+                release.model_copy(update={"destination": "existing_chatgpt_subscription"}),
+            ),
+        )
+    with pytest.raises(Rejected, match="binding_mismatch"):
+        host.native(
+            ctx,
+            spec,
+            "reserve",
+            lambda: (pin, release.model_copy(update={"account": "unexpected"})),
+        )
+    sent = host.native(ctx, spec, "reserve", approval)
+    assert sent.prompt == visible.prompt() and sent.submission.state == "reserved_unknown"
+    again = host.native(ctx, spec, "reserve", approval)
+    assert again.reservation == sent.reservation and again.prompt is None
+    with pytest.raises(Rejected, match="reservation_mismatch"):
+        host.native(ctx, spec, "check", approval, reservation=uuid4())
+    checked = host.native(ctx, spec, "check", approval, reservation=sent.reservation)
+    assert checked.prompt is None
+    first = item.model_copy(update={"question": "Does a second cold start take longer?"})
+    # An additional ambiguous candidate with the same question must not invalidate this batch.
+    left, right = first.hypotheses
+    ambiguous = first.model_copy(
+        update={"hypotheses": (left, right.model_copy(update={"prediction": left.prediction}))}
+    )
+    answer = AgendaAnswer(
+        request_ref=visible.request_ref,
+        context_sha256=visible.digest,
+        candidates=(first, ambiguous),
+    )
+    thread, turn = uuid4(), uuid4()
+    data = dict(
+        thread_ref=thread,
+        turn_ref=turn,
+        model="gpt-6.2-astra",
+        prompt_sha256=hashlib.sha256(visible.prompt().encode()).hexdigest(),
+    )
+    replay = Replay(
+        format="codex_thread_read",
+        content=json.dumps({**data, "answer": answer.model_dump_json()}, default=str),
+    )
+    meter = NativeMeter.model_validate(
+        {
+            **data,
+            "release_sha256": pin,
+            "request_ref": visible.request_ref,
+            "local_requests": 1,
+            "input_tokens": 4,
+            "output_tokens": 1,
+        }
+    )
+    with pytest.raises(Rejected, match="reservation_owned"):
+        host.replay(ctx, spec, replay)
+    with pytest.raises(Rejected, match="meter_mismatch"):
+        host.native(
+            ctx,
+            spec,
+            "finish",
+            approval,
+            reservation=sent.reservation,
+            replay=replay,
+            meter=meter.model_copy(update={"input_tokens": 6}),
+        )
+    final = host.native(
+        ctx, spec, "finish", approval, reservation=sent.reservation, replay=replay, meter=meter
+    )
+    assert final.submission.selection_version and final.submission.state == "settled_loopback"
+    assert host.selected(ctx, spec.goal, final.submission.selection_version).proposal == first
+    assert (
+        host.native(
+            ctx, spec, "finish", approval, reservation=sent.reservation, replay=replay, meter=meter
+        )
+        == final
+    )
+    with pytest.raises(Rejected, match="reservation_mismatch"):
+        host.native(ctx, spec, "finish", approval, reservation=uuid4(), replay=replay, meter=meter)

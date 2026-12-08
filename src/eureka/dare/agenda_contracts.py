@@ -56,7 +56,7 @@ class ReplayOrigin(Frozen):
 
 class AgendaAudit(Frozen):
     schema_version: Literal["agenda@1"] = "agenda@1"
-    mode: Literal["offline_replay"] = "offline_replay"
+    mode: Literal["offline_replay", "codex_native_loopback"] = "offline_replay"
     request_ref: UUID
     context_sha256: Digest
     status: Literal["awaiting_replay", "selected", "waiting", "rejected"]

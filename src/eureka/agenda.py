@@ -31,6 +31,7 @@ class AgendaInput(Frozen):
     sources: tuple[VisibleMaterial, ...]
     approved_methods: dict[UUID, str]
     resource_caps: dict[str, int]
+    per_step_resource_caps: dict[str, int] = Field(default_factory=dict)
     max_seconds: int
     research_calls: Literal[0] = 0
 
@@ -98,6 +99,18 @@ class ReplayProposer:
             text = captured.answer
         if self.replay.format == "codex_exec_jsonl":
             events = [json.loads(line, object_pairs_hook=_unique) for line in text.splitlines()]
+            # This pinned native client emits a local disabled-feature notice before turn.started.
+            if len(events) >= 2 and isinstance(events[1], dict):
+                notice = events[1].get("item")
+                if (
+                    events[1].get("type") == "item.completed"
+                    and isinstance(notice, dict)
+                    and notice.get("type") == "error"
+                    and str(notice.get("message", "")).startswith(
+                        "Code Mode is unavailable because code-mode host is disabled."
+                    )
+                ):
+                    del events[1]
             if not any(isinstance(e, dict) and e.get("type") == "turn.completed" for e in events):
                 raise Rejected("agenda_receipt_pending")
             # Only a single clean, tool-free turn is valid. Keep the exact transcript digest.

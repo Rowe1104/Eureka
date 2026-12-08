@@ -89,7 +89,9 @@ class PostgresResearchFoundation(PostgresAuthority):
             raise Rejected("practice_host_required")
         if isinstance(draft.payload, ContextManifest) and draft.payload.bounded_study is not None:
             raise Rejected("bounded_host_required")
-        if isinstance(draft.payload, ContextManifest) and draft.payload.agenda is not None:
+        if isinstance(draft.payload, ContextManifest) and (
+            draft.payload.agenda is not None or draft.payload.agenda_submission is not None
+        ):
             raise Rejected("agenda_host_required")
         if isinstance(draft.payload, ResearchManifest):
             raise Rejected("host_freeze_required")

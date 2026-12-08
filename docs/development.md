@@ -343,3 +343,17 @@ python tools/read_agenda_turn.py "$DEDICATED_WORKSPACE" "$THREAD_ID" "$TURN_ID" 
 `AgendaHost.selected(ctx, goal, selection_version)` 返回 B 所用的选题、冻结上下文、研究单元、假设、审查及确切来源版本。再次提交须使用原请求及同一内容摘要。缺少完整答复时保留等待记录，可在原键继续。结构无效的完整提交会留下拒绝记录。选择记录保存所有候选、政策版本、分数和未选原因。授权、计划冻结和执行许可仍在相应命令中裁决。
 
 这些入口的模式为 `offline_replay`，研究调用和本次增量费用均为 0，原始供应商结算回执缺失。将来真实派发须先绑定候选、获准 Codex 账号与客户端、材料、执行与网络边界、调用/token/费用/时限和原键计量；既有 WP-04 专项授权只适用于其原范围。
+
+### 原生 Codex 派发的零研究调用验收
+
+在独立 Development 部署中，`tools/run_agenda_turn.py` 使用 `--agenda-native` 的 DARE 入口预留一次原键提交，在事务外启动实际 Codex CLI。它使用空凭证目录、只读沙箱、禁用工具和回环推理地址。合成接收器在响应前复核同一许可、精确 prompt 和请求上限。宿主按原键核对 thread、turn、模型、响应和计量，然后原子写入选择和工程结算。模式为 `codex_native_loopback`，token 由合成服务端提供。
+
+宿主从可信部署环境取得 `EUREKA_AGENDA_DOMAIN=development`、候选 `EUREKA_AGENDA_CANDIDATE`、独立审批摘要 `EUREKA_AGENDA_OWNER_PIN` 和只读挂载的 `/run/eureka-agenda-release/approval.json`。批准字段见 `eureka.dare.agenda_admission.AgendaRelease`。其中绑定精确冻结输入、候选与镜像、客户端摘要、账号、目的地、期限及资源上限。本地替身账号为 `no_credentials`。同目录出现 `withdrawn` 即阻断后续活动。没有批准时禁止派发。Windows 工程验收入口如下。
+
+```sh
+python tools/run_agenda_turn.py CONTAINER_ID PROJECT_UUID RUN_UUID request.json fixture-answer.json ORIGINAL_JOURNAL_DIR
+```
+
+`request.json` 是 goal/sources 对象，`fixture-answer.json` 是绑定原请求的合成答案。每个 run 使用专属日志目录。中断后用原参数重入，只恢复原键已有的交付记录；无法确定发送结果时保持 UNKNOWN。
+
+Codex CLI 0.174.0 在禁用工具和显式重试后，一次 exec 仍可能产生多个推理 POST。其 turn/start 接口缺少能在派发前强制实施的总 token 和推理请求上限。订阅目的地因此返回 `codex_hard_meter_unavailable`。真实实跑依赖可验证的硬计量能力和新授权。旧 WP-04 发布文件只适用于原研究。
