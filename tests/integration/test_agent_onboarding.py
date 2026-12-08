@@ -406,6 +406,22 @@ async def test_direct_https(network: Network, submit: bool) -> None:
         assert api.get(path, headers=headers).status_code == 403
 
 
+def _wait_lock_held(lock_path: Path, timeout: float = 10.0) -> None:
+    import fcntl
+
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if lock_path.exists():
+            with lock_path.open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        sleep(0.02)
+    raise AssertionError(f"Expected subprocess to acquire {lock_path} before timeout")
+
+
 def _wait_submitted(database: str, expected: int, timeout: float = 15.0) -> None:
     deadline = monotonic() + timeout
     while monotonic() < deadline:
@@ -484,7 +500,8 @@ async def test_timed_continuous_work_two_tasks_and_empty_queue_arrival(
         text=True,
     )
     try:
-        # Let worker observe empty queue before first task arrives.
+        # Wait until the worker process holds its lock, then observe empty queue before Task 1.
+        _wait_lock_held(directory / "lock")
         sleep(0.35)
         net.decide()
         _wait_submitted(net.database, 1)
@@ -748,7 +765,8 @@ async def test_timed_work_interrupt_timeout_renew_revocation_and_once_mode(
         text=True,
     )
     try:
-        sleep(0.3)
+        _wait_lock_held(dir_idle / "lock")
+        sleep(0.2)
         proc.send_signal(signal.SIGTERM)
         out_sig, err_sig = proc.communicate(timeout=10)
     finally:

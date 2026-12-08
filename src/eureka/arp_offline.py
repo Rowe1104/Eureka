@@ -227,7 +227,7 @@ def create_offline_apps(
         "LIMITS": json.dumps(member.limits, ensure_ascii=False),
     }.items():
         guide = guide.replace("@" + name + "@", value)
-    max_timed_tasks = int(member.limits["max_tasks"])
+    max_timed_tasks = max(1, int(member.limits.get("max_tasks", 1)))
     scope = dict(
         project_id=str(member.owner.project),
         policy_version=str(member.policy),

@@ -1315,17 +1315,17 @@ def main() -> int:
             (root / "stopped").touch(mode=0o600)
             print('{"stopped": true}')
             return 0
+        stop_event = threading.Event()
+        if args.action == "work":
+
+            def handle_signal(_signum: int, _frame: FrameType | None) -> None:
+                stop_event.set()
+
+            signal.signal(signal.SIGINT, handle_signal)
+            signal.signal(signal.SIGTERM, handle_signal)
+
         with (root / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            stop_event = threading.Event()
-            if args.action == "work":
-
-                def handle_signal(_signum: int, _frame: FrameType | None) -> None:
-                    stop_event.set()
-
-                signal.signal(signal.SIGINT, handle_signal)
-                signal.signal(signal.SIGTERM, handle_signal)
-
             client = Pilot(
                 root / "session.json",
                 os.environ["ARP_ORIGIN"],
