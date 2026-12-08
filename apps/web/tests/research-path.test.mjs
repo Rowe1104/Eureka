@@ -61,6 +61,11 @@ test("the frozen path includes both verifiable receipts and its actual next-roun
     ["g", "h", "plan", "main", "rep", "next"],
   );
   assert.equal(path.currentFrom, "primary");
+  assert.deepEqual(
+    path.explanation.evidence.map((edge) => edge.kind),
+    ["goal_record", "version_link", "version_link"],
+  );
+  assert.equal(path.experiment.evidence[0].source, "h");
   assert.equal(path.decision.evidence[0].relation, "causation");
 });
 
@@ -74,6 +79,15 @@ test("a nearby record cannot replace a missing source or establish a trigger", (
   assert.equal(path.decision.node, undefined);
   assert.equal(path.current.key, "next");
   assert.equal(path.currentFrom, undefined);
+});
+
+test("a frozen plan does not prove a missing link from the question", () => {
+  const graph = example();
+  graph.edges = graph.edges.filter((entry) => entry.target !== "q");
+  const path = chooseResearchPath(graph);
+  assert.equal(path.explanation.node.key, "h");
+  assert.deepEqual(path.explanation.evidence, []);
+  assert.equal(path.experiment.evidence[0].source, "h");
 });
 
 test("the actual leased task takes priority over a historical waiting round", () => {

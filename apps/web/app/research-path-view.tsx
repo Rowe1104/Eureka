@@ -199,6 +199,9 @@ export function ResearchPathView({
               ? path.explanation.node.details.mechanism
               : undefined,
             path.explanation.evidence[0],
+            path.explanation.node && !path.explanation.evidence.length
+              ? t("Question link not recorded", "问题关联未知")
+              : undefined,
           )}
           {stage(
             "experiment",
@@ -213,7 +216,12 @@ export function ResearchPathView({
             taskAsExperiment
               ? state(taskAsExperiment.result ?? taskAsExperiment.state)
               : path.manifest.node
-                ? t("Frozen", "已冻结")
+                ? path.experiment.evidence.length
+                  ? t("Frozen", "已冻结")
+                  : t(
+                      "Frozen · explanation link unknown",
+                      "已冻结 · 解释关联未知",
+                    )
                 : t("Freeze link not recorded", "冻结关联未知"),
           )}
           <div

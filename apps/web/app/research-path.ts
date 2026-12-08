@@ -116,6 +116,32 @@ export function chooseResearchPath(graph: ResearchProcess): ResearchPath {
       (node) => node.kind === "research_manifest",
     );
   }
+  const unitOfExplanation = back(
+    explanation.node,
+    "version_link",
+    "research_unit",
+  );
+  const programOfUnit = back(unitOfExplanation.node, "version_link", "program");
+  const goalOfProgram = back(programOfUnit.node, "goal_record", "goal");
+  const testedBy = graph.edges.find(
+    (edge) =>
+      edge.kind === "version_link" &&
+      edge.source === explanation.node?.key &&
+      edge.target === experiment.node?.key,
+  );
+  // The connector for each visible stage must witness the relationship to
+  // the preceding stage, including intermediate records omitted from the cards.
+  explanation = attach(
+    explanation.node,
+    goal && goalOfProgram.node?.key === goal.key
+      ? [
+          ...goalOfProgram.evidence,
+          ...programOfUnit.evidence,
+          ...unitOfExplanation.evidence,
+        ]
+      : [],
+  );
+  experiment = attach(experiment.node, testedBy ? [testedBy] : []);
   const primary = forward(
     manifest.node,
     "manifest_receipt",
