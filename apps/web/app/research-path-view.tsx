@@ -132,6 +132,8 @@ export function ResearchPathView({
           ? t("Linked through primary intent", "经主试意图关联")
           : t("Linked through replication intent", "经复验意图关联")
       : undefined;
+  const taskAsExperiment =
+    path.experiment.node?.kind === "task" ? path.experiment.node : undefined;
 
   return (
     <section
@@ -200,15 +202,19 @@ export function ResearchPathView({
           )}
           {stage(
             "experiment",
-            t("Selected experiment", "选定实验"),
+            taskAsExperiment
+              ? t("Experiment task", "实验任务")
+              : t("Selected experiment", "选定实验"),
             path.experiment.node,
             typeof path.experiment.node?.details.method_version === "string"
               ? path.experiment.node.details.method_version
               : undefined,
             path.experiment.evidence[0],
-            path.manifest.node
-              ? t("Frozen", "已冻结")
-              : t("Freeze link not recorded", "冻结关联未知"),
+            taskAsExperiment
+              ? state(taskAsExperiment.result ?? taskAsExperiment.state)
+              : path.manifest.node
+                ? t("Frozen", "已冻结")
+                : t("Freeze link not recorded", "冻结关联未知"),
           )}
           <div
             className="path-results"

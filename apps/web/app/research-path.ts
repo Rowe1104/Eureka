@@ -155,6 +155,17 @@ export function chooseResearchPath(graph: ResearchProcess): ResearchPath {
       ["ready", "created", "retry"].includes(node.state),
   );
   const current = task ?? waitingTask ?? latestNode ?? next?.step.node;
+  if (!experiment.node) {
+    const standaloneTask =
+      task ?? waitingTask ?? latest((node) => node.kind === "task");
+    const intent = back(standaloneTask, "compiled_task", "decision");
+    const owner = back(intent.node, "goal_intent", "goal");
+    if (goal && owner.node?.key === goal.key)
+      experiment = attach(standaloneTask, [
+        ...owner.evidence,
+        ...intent.evidence,
+      ]);
+  }
   const question = attach(goal, program.evidence);
 
   return {

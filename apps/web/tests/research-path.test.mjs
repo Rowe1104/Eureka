@@ -81,3 +81,25 @@ test("the actual leased task takes priority over a historical waiting round", ()
   graph.nodes.push(node("running", "task", 4, "leased"));
   assert.equal(chooseResearchPath(graph).current.key, "running");
 });
+
+test("a goal-linked task remains visible when the following waiting round is newer", () => {
+  const graph = example();
+  graph.nodes = [
+    node("g", "goal", 0),
+    node("intent", "decision", 1),
+    { ...node("failed", "task", 2, "submitted"), result: "execution_failed" },
+    node("next", "decision_round", 3, "waiting"),
+  ];
+  graph.edges = [
+    edge("g", "intent", "goal_intent"),
+    edge("intent", "failed", "compiled_task"),
+  ];
+  const path = chooseResearchPath(graph);
+  assert.equal(path.current.key, "next");
+  assert.equal(path.experiment.node.result, "execution_failed");
+  assert.deepEqual(
+    path.experiment.evidence.map((edge) => edge.kind),
+    ["goal_intent", "compiled_task"],
+  );
+  assert.equal(path.primary.node, undefined);
+});
