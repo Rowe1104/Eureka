@@ -29,6 +29,31 @@ from eureka.hypothesis_engine import SourceRef
 from eureka.proposer import ResearchProposer
 
 
+def _public_sources(db: Connection, ctx: CommandContext, ids: tuple[UUID, ...]) -> None:
+    # A readable public object can itself descend from restricted or withdrawn material.
+    # Follow both material and research ancestry before exposing any content.
+    unsafe = db.execute(
+        """WITH RECURSIVE lineage(id) AS (
+        SELECT unnest(%(sources)s::uuid[]) UNION SELECT edges.id FROM lineage l
+        CROSS JOIN LATERAL (SELECT to_version_id AS id FROM provenance_edge
+          WHERE (project_id,from_version_id)=(%(project)s,l.id)
+          UNION SELECT input_id FROM source_edge WHERE (project_id,output_id)=(%(project)s,l.id)
+          UNION SELECT source FROM research_dependency WHERE
+          (project_id,consumer)=(%(project)s,l.id)) edges)
+        SELECT 1 FROM lineage l WHERE EXISTS (SELECT FROM entity_version e
+          WHERE (e.project_id,e.id)=(%(project)s,l.id) AND visibility<>'public')
+        OR EXISTS (SELECT FROM artifact_version a WHERE (a.project_id,a.id)=(%(project)s,l.id)
+          AND visibility<>'public')
+        OR EXISTS (SELECT FROM confirmation_sample sample WHERE
+          sample.project_id=%(project)s AND sample.source_id=l.id)
+        OR EXISTS (SELECT FROM publication_blocked b WHERE
+          (b.project_id,b.id)=(%(project)s,l.id)) LIMIT 1""",
+        dict(sources=list(ids), project=ctx.project),
+    ).fetchone()
+    if unsafe:
+        raise Rejected("material_scope")
+
+
 def _context(
     db: Connection,
     ctx: CommandContext,
@@ -43,25 +68,7 @@ def _context(
     versions = checked_sources(db, ctx, spec.sources)
     if versions != [m.source.model_dump(mode="json") for m in materials]:
         raise Rejected("source_version_mismatch")
-    # A readable public object can itself descend from restricted or withdrawn material.
-    # Follow both material and research ancestry before exposing any content.
-    unsafe = db.execute(
-        """WITH RECURSIVE lineage(id) AS (
-        SELECT unnest(%(sources)s::uuid[]) UNION SELECT edges.id FROM lineage l
-        CROSS JOIN LATERAL (SELECT to_version_id AS id FROM provenance_edge
-          WHERE (project_id,from_version_id)=(%(project)s,l.id)
-          UNION SELECT source FROM research_dependency WHERE
-          (project_id,consumer)=(%(project)s,l.id)) edges)
-        SELECT 1 FROM lineage l WHERE EXISTS (SELECT FROM entity_version e
-          WHERE (e.project_id,e.id)=(%(project)s,l.id) AND visibility<>'public')
-        OR EXISTS (SELECT FROM artifact_version a WHERE (a.project_id,a.id)=(%(project)s,l.id)
-          AND visibility<>'public')
-        OR EXISTS (SELECT FROM publication_blocked b WHERE
-          (b.project_id,b.id)=(%(project)s,l.id)) LIMIT 1""",
-        dict(sources=list(spec.sources), project=ctx.project),
-    ).fetchone()
-    if unsafe:
-        raise Rejected("material_scope")
+    _public_sources(db, ctx, spec.sources)
     methods = db.execute(
         """SELECT a.id,t.task_type FROM research_template t JOIN approved_method a
         ON (a.project_id,a.id,a.policy_id,a.protocol,a.phase,a.output_schema)=
@@ -137,6 +144,36 @@ def _normalize(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
+def _retained_questions(
+    db: Connection, ctx: CommandContext, goal: UUID, candidates: tuple[Direction, ...]
+) -> set[str]:
+    rows = db.execute(
+        """SELECT r.version_ref,u.payload->>'question' FROM research_version u
+        JOIN research_version h ON (h.project_id,h.goal_ref,h.kind)=
+          (u.project_id,u.goal_ref,'mechanism_hypothesis')
+          AND h.links @> jsonb_build_array(jsonb_build_object('version_ref',u.version_ref))
+        JOIN research_version r ON (r.project_id,r.goal_ref,r.kind)=
+          (h.project_id,h.goal_ref,'hypothesis_review')
+          AND r.links @> jsonb_build_array(jsonb_build_object('version_ref',h.version_ref))
+        WHERE (u.project_id,u.goal_ref,u.kind)=(%s,%s,'research_unit')
+          AND r.payload->>'disposition'='retain'
+          AND lower(regexp_replace(trim(u.payload->>'question'),'[[:space:]]+',' ','g'))=ANY(
+            SELECT lower(regexp_replace(trim(q),'[[:space:]]+',' ','g')) FROM unnest(%s::text[]) q)
+          AND NOT EXISTS (SELECT FROM publication_blocked b
+                          WHERE (b.project_id,b.id)=(r.project_id,r.version_ref))
+        LIMIT 101""",
+        (ctx.project, goal, [c.question for c in candidates]),
+    ).fetchall()
+    if len(rows) > 100:
+        raise Rejected("agenda_history_limit")
+    questions = set()
+    for review, question in rows:
+        removed, ids = ancestors(db, ctx.project, review)
+        if not removed and readable(db, ctx, ids):
+            questions.add(_normalize(question))
+    return questions
+
+
 def _review(item: Direction, visible: AgendaInput, seen: set[str]) -> str | None:
     left, right = item.hypotheses
     if len(set(item.source_refs)) != len(item.source_refs) or not set(item.source_refs) <= {
@@ -180,7 +217,10 @@ def _hypothesis(item: Direction) -> MechanismHypothesis:
         held_conditions=(test.control,),
         independence=first.uncertainty,
         prior_difference=item.novelty_or_gap,
-        resources=(str(item.resource_estimate),),
+        resources=tuple(
+            f"{unit}: {quantity}" for unit, quantity in (item.resource_estimate or {}).items()
+        )
+        or ("unknown",),
         methods=(str(item.required_method),),
     )
 
@@ -210,6 +250,7 @@ def selected_direction(
     )
     withdrawn, ids = ancestors(db, ctx.project, selection)
     checked_sources(db, ctx, ids)
+    _public_sources(db, ctx, tuple(ids))
     if withdrawn:
         raise Rejected("withdrawn_reference")
     audit = AgendaAudit.model_validate(raw)
@@ -251,6 +292,9 @@ class AgendaHost(DiscoveryHost):
         )
         if any(s.visibility != "public" for s in source_refs):
             raise Rejected("material_scope")
+        with self._authorized(ctx, Scope.ADMIN) as (db, _, grant):
+            _authorize(db, ctx, grant, Scope.RESEARCH_READ)
+            _public_sources(db, ctx, spec.sources)
         materials = tuple(
             VisibleMaterial(source=s, observations=_parse(self.store.read(ctx.project, o)))
             for s, o in zip(source_refs, objects, strict=True)
@@ -386,32 +430,10 @@ class AgendaHost(DiscoveryHost):
             if answer:
                 pool = policy_pool(db, ctx, project.policy_id)
                 snapshot = pool.snapshot
-                seen = set()
                 candidates = answer.candidates
-                questions = [_normalize(c.question) for c in candidates]
-                prior = db.execute(
-                    """SELECT u.version_ref,u.payload->>'question' FROM research_version u
-                    WHERE (u.project_id,u.goal_ref,u.kind)=(%s,%s,'research_unit') AND
-                    lower(regexp_replace(trim(u.payload->>'question'),'[[:space:]]+',' ','g'))=ANY(%s)
-                    AND EXISTS (SELECT FROM research_version h JOIN research_version r
-                      ON (r.project_id,r.goal_ref,r.kind)=(h.project_id,h.goal_ref,'hypothesis_review')
-                      AND r.links @> jsonb_build_array(jsonb_build_object('version_ref',h.version_ref))
-                      WHERE (h.project_id,h.goal_ref,h.kind)=(u.project_id,u.goal_ref,'mechanism_hypothesis')
-                      AND h.links @> jsonb_build_array(jsonb_build_object('version_ref',u.version_ref))
-                      AND r.payload->>'disposition'='retain')
-                    LIMIT 101""",
-                    (ctx.project, spec.goal, questions),
-                ).fetchall()
-                if len(prior) > 100:
-                    raise Rejected("agenda_history_limit")
-                for ref, question in prior:
-                    removed, ids = ancestors(db, ctx.project, ref)
-                    if not removed and readable(db, ctx, ids):
-                        seen.add(_normalize(question))
+                seen = _retained_questions(db, ctx, spec.goal, candidates)
                 for i, c in enumerate(candidates):
                     reason = _review(c, visible, seen)
-                    if reason is None:
-                        seen.add(_normalize(c.question))
                     label = f"direction/{i}"
                     unit = records.write(
                         label,
@@ -424,6 +446,8 @@ class AgendaHost(DiscoveryHost):
                     caps = c.resource_estimate or {}
                     if reason is None and not _resources(db, ctx.project, spec.goal, caps)[1]:
                         reason = "budget"
+                    if reason is None:
+                        seen.add(_normalize(c.question))
                     review = None
                     if hyp:
                         review = records.write(

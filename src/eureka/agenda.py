@@ -7,7 +7,8 @@ from uuid import UUID
 
 from pydantic import Field
 
-from eureka.dare.agenda_contracts import AgendaAnswer, ReplayOrigin
+from eureka.agenda_counter import method_description
+from eureka.dare.agenda_contracts import AgendaAnswer, Digest, ReplayOrigin
 from eureka.dare.bounded_contracts import Frozen
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.research_foundation import Text
@@ -35,10 +36,12 @@ class AgendaInput(Frozen):
 
     @property
     def digest(self) -> str:
-        data = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(data.encode()).hexdigest()
+        return hashlib.sha256(self._instructions().encode()).hexdigest()
 
-    def prompt(self) -> str:
+    def _instructions(self) -> str:
+        method = (
+            "\n" + method_description() if "counter_panel" in self.approved_methods.values() else ""
+        )
         return (
             "Using only these authorized observations, propose multiple distinct research questions. "
             "For each, give competing mechanisms with different numerical predictions for the same "
@@ -47,14 +50,24 @@ class AgendaInput(Frozen):
             + "\n"
             + json.dumps(AgendaAnswer.model_json_schema(), sort_keys=True)
             + "\n"
-            + self.model_dump_json()
-            + "\ncontext_sha256="
-            + self.digest
+            + json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+            + method
         )
+
+    def prompt(self) -> str:
+        return self._instructions() + "\ncontext_sha256=" + self.digest
+
+
+class CapturedTurn(Frozen):
+    thread_ref: UUID
+    turn_ref: UUID
+    model: Text
+    prompt_sha256: Digest
+    answer: Annotated[str, Field(min_length=1, max_length=65536)]
 
 
 class Replay(Frozen):
-    format: Literal["synthetic_json", "codex_exec_jsonl"]
+    format: Literal["synthetic_json", "codex_exec_jsonl", "codex_thread_read"]
     content: Annotated[str, Field(min_length=1, max_length=131072)]
 
     @property
@@ -76,7 +89,13 @@ class ReplayProposer:
 
     def propose(self, context: AgendaInput) -> tuple[ReplayOrigin, AgendaAnswer]:
         text = self.replay.content
-        thread = None
+        thread = turn = model = None
+        if self.replay.format == "codex_thread_read":
+            captured = CapturedTurn.model_validate(json.loads(text, object_pairs_hook=_unique))
+            if captured.prompt_sha256 != hashlib.sha256(context.prompt().encode()).hexdigest():
+                raise Rejected("agenda_replay_binding_mismatch")
+            thread, turn, model = captured.thread_ref, captured.turn_ref, captured.model
+            text = captured.answer
         if self.replay.format == "codex_exec_jsonl":
             events = [json.loads(line, object_pairs_hook=_unique) for line in text.splitlines()]
             if not any(isinstance(e, dict) and e.get("type") == "turn.completed" for e in events):
@@ -101,5 +120,9 @@ class ReplayProposer:
         if (answer.request_ref, answer.context_sha256) != (context.request_ref, context.digest):
             raise Rejected("agenda_replay_binding_mismatch")
         return ReplayOrigin(
-            format=self.replay.format, content_sha256=self.replay.digest, thread_ref=thread
+            format=self.replay.format,
+            content_sha256=self.replay.digest,
+            thread_ref=thread,
+            turn_ref=turn,
+            reported_model=model,
         ), answer

@@ -47,9 +47,11 @@ class AgendaAnswer(Frozen):
 
 
 class ReplayOrigin(Frozen):
-    format: Literal["synthetic_json", "codex_exec_jsonl"]
+    format: Literal["synthetic_json", "codex_exec_jsonl", "codex_thread_read"]
     content_sha256: Digest
     thread_ref: UUID | None = None
+    turn_ref: UUID | None = None
+    reported_model: Text | None = None
 
 
 class AgendaAudit(Frozen):

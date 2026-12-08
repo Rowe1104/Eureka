@@ -326,3 +326,20 @@ python tools/run_orca_c1.py --container $containerId --project $projectId --acco
 宿主只导出已批准的目标、实际数字观测及固定响应结构。在空 Orca 文件夹中新建科研终端，Codex 创建新线程，标准输入只写一次。工具、记忆、技能发现、API key 环境、用户配置与仓库指令均隔离。Windows Job 绑定子进程寿命，宿主持续核查当前授权及截止时间。机上 SQLite 预留与发送意图跨进程和部署保留，恢复沿原编号登记回执。保持该目录及科研卷以备审计，不得删除账本以重新发送。整轮用量及回复来自新科研线程，后台请求数缺失时显示未知。结构无效、计费未知或到期会留下等待记录。
 
 若已有成功退出的执行回执但线程投影滞后，可运行 `python tools/run_orca_c1.py --reconcile`。该入口只查询原线程和订阅用量，以原研究目录、线程 ID、单轮 ID、模型及回复摘要为界登记新版本。产品分页尚未返回数据时，只检查该线程元数据指出的精确科研记录。核账时间晚于截止仍可登记原轮用量，已过期的研究不会据此启动新干预。
+## 阶段 A 私有离线发现入口
+
+在已初始化的私有开发环境中，用同一项目、同一操作者和同一 run UUID 运行两次下列入口。首次标准输入包含 `request.goal` 和 `request.sources`，分别为已登记的高层使命及其获准公开观测的精确版本 ID。宿主读取项目的批准方法和资源上限，返回冻结的 `context_version_ref` 与 `prompt`。只有批准映射包含 `counter_panel` 时，prompt 才包含该有限方法的公开用法。
+
+```sh
+python -m eureka.private_discovery "$PROJECT" --agenda --run-id "$RUN_ID" < command.json
+```
+
+第二次输入携带同一个 `request` 和 `replay`。合成工程案例用 `{"format":"synthetic_json","content":"…"}`，content 是符合冻结 prompt 中 schema 的 JSON 文本。Codex 原生单轮、无工具的 exec JSONL 可直接作为 `codex_exec_jsonl` 输入。受权的专用 Codex 工作区也可通过下列只读适配器，从绑定的单轮会话取得 `codex_thread_read` 回放对象。该命令用本机 Codex app-server 检查工作区、thread、turn、实际用户输入和最终答复。在没有单独授权的研究线程时，用合成材料验证协议。
+
+```sh
+python tools/read_agenda_turn.py "$DEDICATED_WORKSPACE" "$THREAD_ID" "$TURN_ID" < frozen-prompt.json
+```
+
+`AgendaHost.selected(ctx, goal, selection_version)` 返回 B 所用的选题、冻结上下文、研究单元、假设、审查及确切来源版本。再次提交须使用原请求及同一内容摘要。缺少完整答复时保留等待记录，可在原键继续。结构无效的完整提交会留下拒绝记录。选择记录保存所有候选、政策版本、分数和未选原因。授权、计划冻结和执行许可仍在相应命令中裁决。
+
+这些入口的模式为 `offline_replay`，研究调用和本次增量费用均为 0，原始供应商结算回执缺失。将来真实派发须先绑定候选、获准 Codex 账号与客户端、材料、执行与网络边界、调用/token/费用/时限和原键计量；既有 WP-04 专项授权只适用于其原范围。

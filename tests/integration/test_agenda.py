@@ -183,6 +183,46 @@ def test_agenda_replay(
     assert again.choice and set(o["reason_code"] for o in again.choice["intents"].values()) >= {
         "duplicate"
     }
+    host.retract_research_version(
+        next_command(ctx, 0), selected.review_version, "Synthetic audit withdrawn"
+    )
+    with pytest.raises(Rejected, match="withdrawn_reference"):
+        host.selected(ctx, goal.id, ref)
+    retry = next_command(ctx, 0)
+    _, reopened = host.freeze(retry, spec)
+    over = item.model_copy(
+        update={
+            "question": "Unfunded candidate",
+            "resource_estimate": {str(i) + "z" * 500: 1 for i in range(12)},
+        }
+    )
+    rebound = response.model_copy(
+        update={
+            "request_ref": reopened.request_ref,
+            "context_sha256": reopened.digest,
+            "candidates": (over, item),
+        }
+    )
+    thread, turn = uuid4(), uuid4()
+    capture = Replay(
+        format="codex_thread_read",
+        content=json.dumps(
+            dict(
+                thread_ref=str(thread),
+                turn_ref=str(turn),
+                model="synthetic-model-id",
+                prompt_sha256=hashlib.sha256(reopened.prompt().encode()).hexdigest(),
+                answer=rebound.model_dump_json(),
+            )
+        ),
+    )
+    recovered = audit(host.replay(retry, spec, capture))
+    assert recovered.status == "selected" and recovered.origin and recovered.origin.turn_ref == turn
+    assert (
+        recovered.origin.reported_model == "synthetic-model-id"
+        and recovered.provider_receipt is None
+    )
+    assert recovered.snapshot and recovered.snapshot["candidates"][0]["blocked"] == "budget"
     denied = next_command(ctx, 0)
     _, last = host.freeze(denied, spec)
     last_replay = Replay(
