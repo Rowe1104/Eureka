@@ -71,6 +71,7 @@ def main() -> None:
                 )
 
         pin, release = approved()
+        host.check()
         raw = sys.stdin.buffer.read(262145)
         if len(raw) > 262144:
             raise Rejected("discovery_request_limit")
@@ -103,6 +104,7 @@ def main() -> None:
         if len(raw) > 262144:
             raise Rejected("discovery_request_limit")
         command = AgendaCommand.model_validate_json(raw)
+        host.check()
         agenda = AgendaHost(host.connections.pg, host.store)
         ctx = config.context("manager", "agenda/" + str(args.run_id))
         if command.replay is None:
