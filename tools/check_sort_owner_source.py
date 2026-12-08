@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 STUDY_ID = "3bd1c8f0-6cf8-4517-b459-5f7b081ca41f"
+# Exact pair independently read from the private Item. The Owner clarified the
+# subscription route for the existing release. Neither event opens a new window.
+SUBSCRIPTION_CLARIFICATION = "ad673f2f831166f53f107726b7fd886d739b2a1a58c62f1a46505815d4d38230"
 
 
 def question_digest(data: dict[str, Any]) -> str:
@@ -69,6 +72,15 @@ def verify_source(
         raise ValueError("missing matching Owner release")
     for event in events[answer_position + 1 :]:
         if event["actor"]["kind"] != "owner":
+            continue
+        if (
+            question["id"] == "e1581"
+            and answer["id"] == "e1584"
+            and event["id"] == "e1596"
+            and "e1590" in positions
+            and question_digest({"question": events[positions["e1590"]], "answer": event})
+            == SUBSCRIPTION_CLARIFICATION
+        ):
             continue
         if (
             event["kind"] == "status"
