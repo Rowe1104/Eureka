@@ -15,7 +15,13 @@ import "./research-process.css";
 const phases = [
   {
     label: ["Questions", "研究问题"],
-    kinds: ["goal", "program", "research_unit", "context_manifest"],
+    kinds: [
+      "goal",
+      "program",
+      "research_unit",
+      "context_manifest",
+      "observation_window",
+    ],
   },
   {
     label: ["Competing hypotheses", "竞争假设"],

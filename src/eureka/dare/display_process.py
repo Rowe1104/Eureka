@@ -43,6 +43,8 @@ _EDGES = """
     event_nodes AS (
         SELECT g.created_event AS event_ref,g.id AS node_ref
         FROM research_goal g WHERE (g.project_id,g.id)=(%(project)s,%(goal)s)
+        UNION ALL SELECT d.event_id,d.event_id FROM due_window d
+          WHERE (d.project_id,d.goal_id)=(%(project)s,%(goal)s)
         UNION ALL SELECT e.id,t.id FROM process_tasks t JOIN domain_event e
           ON (e.project_id,e.aggregate_type,e.aggregate_id)=(t.project_id,'task',t.id)
           WHERE t.goal_id=%(goal)s AND e.visibility IN ('project','governance')
@@ -52,6 +54,9 @@ _EDGES = """
           ON (e.project_id,e.aggregate_id)=(v.project_id,v.id)
           WHERE e.event_type='Artifact.Validated' AND e.visibility IN ('project','governance')
         UNION ALL SELECT p.decided,i.id FROM research_intent i JOIN research_proposal p
+          ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+          WHERE (i.project_id,i.goal_id)=(%(project)s,%(goal)s)
+        UNION ALL SELECT p.received,i.id FROM research_intent i JOIN research_proposal p
           ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
           WHERE (i.project_id,i.goal_id)=(%(project)s,%(goal)s)
     ), edges AS (
@@ -182,16 +187,26 @@ def process_graph(
         + ", nodes AS ("
         + " UNION ALL ".join(
             f"SELECT picked.*, '{view}' AS view FROM ({views[view]}) picked"
-            for view in ("goals", "foundation", "receipts", "decisions", "rounds", "tasks")
+            for view in (
+                "goals",
+                "foundation",
+                "receipts",
+                "decisions",
+                "rounds",
+                "tasks",
+                "coverage",
+            )
         )
         + " UNION ALL "
         + _OBSERVATIONS
         + """), task_outcome AS ("""
         + views["diagnostics"]
-        + """)
+        + """), ranked AS (
           SELECT n.ref,n.kind,n.state,n.at,n.revision,n.related_ref,n.related_view,
                  coalesce(n.goal_ref,t.goal_id,r.goal_id) AS goal_ref,
-                 coalesce(submission.result,n.result) AS result,n.view
+                 coalesce(submission.result,n.result) AS result,n.view,
+                 row_number() OVER (PARTITION BY n.kind ORDER BY n.at DESC NULLS LAST,n.ref) AS kind_rank,
+                 count(*) OVER () AS total_nodes
           FROM nodes n
           LEFT JOIN process_tasks t ON n.view='tasks' AND t.id=n.ref
           LEFT JOIN process_rounds r ON n.view='rounds' AND r.id=n.ref AND r.goal_id=%(goal)s
@@ -201,14 +216,19 @@ def process_graph(
               ORDER BY outcome.at DESC,outcome.ref LIMIT 1
           ) submission ON t.state IN ('SUBMITTED','VALIDATING','ACCEPTED','REJECTED','FAILED')
           WHERE coalesce(n.goal_ref,t.goal_id,r.goal_id)=%(goal)s AND n.state IS NOT NULL
-          ORDER BY CASE WHEN n.kind='goal' THEN 0 WHEN n.ref=%(pin)s::uuid THEN 1 ELSE 2 END,
-            n.at DESC NULLS LAST,n.ref
+        )
+          SELECT * FROM ranked
+          WHERE kind<>'decision_round' OR kind_rank<=8 OR ref=%(pin)s::uuid
+          ORDER BY CASE WHEN kind='goal' THEN 0 WHEN ref=%(pin)s::uuid THEN 1 ELSE 2 END,
+            kind_rank,at DESC NULLS LAST,ref
           LIMIT %(limit)s
         """,
         args,
     )
-    truncated = len(nodes) > _LIMIT
+    truncated = bool(nodes and nodes[0]["total_nodes"] > min(len(nodes), _LIMIT))
     nodes = nodes[:_LIMIT]
+    for node in nodes:
+        del node["kind_rank"], node["total_nodes"]
     present(db, prefix, project, nodes, detail=True)
     args["refs"] = [row["ref"] for row in nodes]
     links = _rows(db, base + _EDGES, args)
