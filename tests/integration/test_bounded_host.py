@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
@@ -34,6 +36,327 @@ from eureka.research_reads import ResearchReads
 
 from .test_events import drain
 from .test_research_reads import credential
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "measured",
+        "counterfactual",
+        "revoked",
+        "expired",
+        "crash",
+        "automatic",
+        "automatic_counterfactual",
+    ],
+)
+def test_two_round_committed_feedback(
+    database: str,
+    objects: tuple[S3Client, S3Client],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """Two independent engineering runs; only the first reading is perturbed in the second."""
+    import importlib
+    import json
+    from argparse import Namespace
+
+    from eureka.bounded_host import read_trial
+    from eureka.dare.bounded_contracts import Proposed
+    from eureka.dare.sort_approval import SortApproval
+    from eureka.sort_study import Command, Operation, SortStudyHost
+
+    title = "Study finite changes in local ordering work."
+    config = enroll(database, title)
+    goal, ctx = config.ref("goal"), config.context("manager")
+    store = MaterialStore(objects[1], QUARANTINE, MATERIALS)
+    host = SortStudyHost(database, store)
+    counterfactual = scenario == "counterfactual"
+    now = datetime.now(UTC)
+    release = json.loads(Path("tools/examples/item132-c2-approval.example.json").read_bytes())
+    release.update(
+        decision="owner_c2_released",
+        owner_event="engineering-owner-event",
+        issued_at=now.isoformat(),
+        start_by=(now + timedelta(minutes=2)).isoformat(),
+        candidate="a" * 40,
+        runtime_image="sha256:" + "c" * 64,
+        client_sha256="d" * 64,
+        goal_sha256=sha256_text(title),
+        project=str(ctx.project),
+        goal=str(goal),
+        account_ref="offline",
+    )
+    raw = json.dumps(release)
+    pin = sha256_text(raw)
+    approval = SortApproval.verify(raw.encode(), pin, ctx.project, goal, "a" * 40)
+    drain(EventWorker(database))
+    if scenario.startswith("automatic"):
+        monkeypatch.syspath_prepend(str(Path("tools").resolve()))
+        bridge = importlib.import_module("run_sort_study")
+        runner = bridge.Transport(
+            tmp_path,
+            Namespace(
+                container="0" * 64,
+                project=str(ctx.project),
+                account="offline",
+                approval_sha256=pin,
+                coverage_sha256="b" * 64,
+            ),
+        )
+
+        def local_command(
+            op: Operation, version: str | None = None, evidence: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            cmd = Command.model_validate({"expected_version": version, "evidence": evidence})
+            return host.command(ctx, goal, approval, pin, op, cmd).model_dump(mode="json")
+
+        emitted: list[int] = []
+
+        def offline_submit(view: dict[str, Any], journal: Any) -> None:
+            study = view["study"]
+            key = study["turn"]["request_sha256"]
+            journal.send_once(key)
+            n = study["round_number"]
+            answer: dict[str, Any] = dict(
+                question="How does measured work change?",
+                explanation="Linear",
+                rival="Quadratic",
+                predicted=4,
+                rival_predicted=10,
+                falsifier="A nonlinear reading.",
+            )
+            length = 5
+            if n == 2:
+                facts = json.loads(view["prompt"].split("Research data:\n")[1])
+                prior = facts["actual"]["comparisons"]
+                length = 6 if prior == 10 else 7
+                answer.update(
+                    rationale=f"Previous measurement {prior} motivates this length.",
+                    observed_comparisons=prior,
+                    measured_version=facts["measured_version"],
+                )
+            emitted.append(length)
+            answer["trial"] = {"length": length, "order": "descending"}
+            raw_answer = json.dumps(answer)
+            receipt = {
+                **study["turn"],
+                "state": "answered",
+                "actual_model": approval.model,
+                "ended_at": datetime.now(UTC).isoformat(),
+                "confirmed_submissions": 1,
+                "response_sha256": sha256_text(raw_answer),
+                "thread_ref": f"offline-thread-{n}",
+                "turn_ref": f"offline-turn-{n}",
+                "orca_terminal_ref": "offline-only",
+                "stop_outcome": "not_needed",
+                "usage": {
+                    **study["turn"]["usage"],
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "incremental_cost": 0,
+                },
+            }
+            journal.fact(
+                "delivery", {**runner.proof(view), "receipt": receipt, "answer": raw_answer}
+            )
+
+        if scenario == "automatic_counterfactual":
+
+            def alternate(trial: Trial) -> Any:
+                reading = read_trial(trial)
+                return (
+                    reading.model_copy(update={"comparisons": 11}) if trial.length == 5 else reading
+                )
+
+            monkeypatch.setattr("eureka.sort_study.read_trial", alternate)
+        monkeypatch.setattr(runner, "host", local_command)
+        monkeypatch.setattr(runner, "coverage", lambda: {"source": "engineering"})
+        monkeypatch.setattr(runner, "submit", offline_submit)
+        final = runner._drive()
+        assert (
+            final["detail"]["reason"] == "two_round_budget_exhausted" and runner._drive() == final
+        )
+        assert emitted == [5, 7 if scenario == "automatic_counterfactual" else 6]
+        return
+    view = host.command(ctx, goal, approval, pin, "open", Command())
+    with pytest.raises(Rejected, match="binding_mismatch"):
+        host.command(ctx, uuid4(), approval, pin, "open", Command())
+    start = view.study.permission
+    initial = view.version_ref
+    measured: UUID | None = None
+    frozen: UUID | None = None
+    for n in (1, 2):
+        proof = BridgeEvidence(
+            request_sha256=sha256_text(view.prompt), account_ref="offline", coverage_ref="b" * 64
+        )
+        spec = Command(expected_version=view.version_ref, evidence=proof)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(host.command, ctx, goal, approval, pin, "reserve", spec)
+                for _ in range(2)
+            ]
+        winners = [future.result() for future in futures if not future.exception()]
+        assert len(winners) == 1 and sum(isinstance(f.exception(), Rejected) for f in futures) == 1
+        reserved = winners[0]
+        with pytest.raises(Rejected, match="version_changed"):
+            host.command(ctx, goal, approval, pin, "reserve", spec)
+        proposal = Proposal(
+            question="How do counts change?",
+            explanation="Linear",
+            rival="Quadratic",
+            trial=Trial(length=5, order="descending"),
+            predicted=4,
+            rival_predicted=10,
+            falsifier="A nonlinear observation.",
+        )
+        answer = proposal.model_dump(mode="json")
+        if n == 2:
+            facts = json.loads(view.prompt.split("Research data:\n")[1])
+            prior = facts["actual"]["comparisons"]
+            assert prior == (11 if counterfactual else 10)
+            assert facts["measured_version"] == str(measured) and view.study.prior_result
+            assert view.study.prior_result.frozen_version == frozen
+            assert facts["program_sha256"] == view.study.prior_result.source_sha256
+            answer.update(
+                trial={"length": 6 if prior == 10 else 7, "order": "ascending"},
+                measured_version=facts["measured_version"],
+                observed_comparisons=prior,
+                rationale=f"The observed {prior} comparisons motivates testing another length.",
+            )
+        original = json.dumps(answer)
+        turn = reserved.study.turn.model_dump(mode="json")
+        turn.update(
+            state="answered",
+            actual_model=approval.model,
+            ended_at=datetime.now(UTC).isoformat(),
+            confirmed_submissions=1,
+            response_sha256=sha256_text(original),
+            thread_ref=f"double-thread-{n}",
+            turn_ref=f"double-turn-{n}",
+            orca_terminal_ref="engineering-only",
+            stop_outcome="not_needed",
+        )
+        turn["usage"].update(input_tokens=0, output_tokens=0, incremental_cost=0)
+        done = BridgeEvidence.model_validate(
+            {**proof.model_dump(), "receipt": turn, "answer": original}
+        )
+        if n == 1:
+            suspect = reserved.study.turn.model_copy(
+                update={
+                    "state": "send_unknown",
+                    "ended_at": datetime.now(UTC),
+                    "confirmed_submissions": None,
+                    "stop_outcome": "unknown",
+                    "orca_terminal_ref": "engineering-only",
+                }
+            )
+            unknown = proof.model_copy(update={"receipt": suspect})
+            reserved = host.command(
+                ctx,
+                goal,
+                approval,
+                pin,
+                "finish",
+                Command(expected_version=reserved.version_ref, evidence=unknown),
+            )
+            assert isinstance(reserved.study.detail, Waiting)
+            with pytest.raises(Rejected, match="reservation_denied"):
+                host.command(
+                    ctx,
+                    goal,
+                    approval,
+                    pin,
+                    "reserve",
+                    Command(expected_version=reserved.version_ref, evidence=proof),
+                )
+        view = host.command(
+            ctx,
+            goal,
+            approval,
+            pin,
+            "finish",
+            Command(expected_version=reserved.version_ref, evidence=done),
+        )
+        assert isinstance(view.study.detail, Proposed)
+        # A different host connection can see the exact frozen plan before the measuring process starts.
+        frozen = view.version_ref
+        assert (
+            SortStudyHost(database, store)
+            .command(ctx, goal, approval, pin, "open", Command())
+            .version_ref
+            == frozen
+        )
+        if scenario == "revoked":
+            with psycopg.connect(database) as db:
+                db.execute(
+                    "UPDATE grant_record SET revoked_at=clock_timestamp() WHERE (project_id,id)=(%s,%s)",
+                    (ctx.project, ctx.grant),
+                )
+            with pytest.raises(Rejected):
+                host.command(ctx, goal, approval, pin, "advance", Command(expected_version=frozen))
+            return
+        if scenario == "expired":
+            monkeypatch.setattr("eureka.sort_study._clock", lambda _: start.deadline)
+            stopped = host.command(
+                ctx, goal, approval, pin, "advance", Command(expected_version=frozen)
+            )
+            assert (
+                isinstance(stopped.study.detail, Waiting)
+                and stopped.study.detail.reason == "sort_window_expired"
+            )
+            assert stopped.study.permission.deadline == start.deadline
+            return
+        if scenario == "crash":
+
+            def crash(_: Trial) -> None:
+                raise RuntimeError("simulated_measurement_exit")
+
+            monkeypatch.setattr("eureka.sort_study.read_trial", crash)
+            with pytest.raises(RuntimeError, match="simulated_measurement_exit"):
+                host.command(ctx, goal, approval, pin, "advance", Command(expected_version=frozen))
+            recovered = host.command(ctx, goal, approval, pin, "open", Command())
+            assert recovered.study.detail.event == "measurement_reserved"
+            stopped = host.command(
+                ctx, goal, approval, pin, "advance", Command(expected_version=recovered.version_ref)
+            )
+            assert (
+                isinstance(stopped.study.detail, Waiting)
+                and stopped.study.detail.reason == "sort_measurement_outcome_unresolved"
+            )
+            return
+        if n == 1 and counterfactual:
+            monkeypatch.setattr(
+                "eureka.sort_study.read_trial",
+                lambda trial: read_trial(trial).model_copy(update={"comparisons": 11}),
+            )
+        view = host.command(ctx, goal, approval, pin, "advance", Command(expected_version=frozen))
+        monkeypatch.setattr("eureka.sort_study.read_trial", read_trial)
+        measured = view.version_ref
+        view = host.command(ctx, goal, approval, pin, "advance", Command(expected_version=measured))
+        assert isinstance(view.study.detail, Judged)
+        if n == 2:
+            assert view.study.detail.judgment.actual.trial.length == (7 if counterfactual else 6)
+        view = host.command(
+            ctx, goal, approval, pin, "advance", Command(expected_version=view.version_ref)
+        )
+    assert (
+        isinstance(view.study.detail, Waiting)
+        and view.study.detail.reason == "two_round_budget_exhausted"
+    )
+    assert view.study.permission == start and view.version_ref != initial
+    with host.authorized(ctx) as db:
+        assert db.execute(
+            """SELECT count(*) FROM research_version WHERE record_id=%s
+            AND payload#>>'{bounded_study,turn,state}'='reserved'""",
+            (view.study.run_ref,),
+        ).fetchone() == (2,)
+        assert db.execute(
+            """SELECT count(*) FROM research_version WHERE record_id=%s
+            AND payload#>>'{bounded_study,detail,event}'='proposed'""",
+            (view.study.run_ref,),
+        ).fetchone() == (2,)
 
 
 @pytest.mark.parametrize("late", [False, True])

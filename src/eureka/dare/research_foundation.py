@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from eureka.dare.bounded_contracts import BoundedStudy, OrcaStudy
 from eureka.dare.counter_contracts import CounterPanel, CounterResult
 from eureka.dare.practice_contracts import PracticeEvent
+from eureka.dare.sort_study_contracts import SortStudy
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -136,7 +137,8 @@ class ContextManifest(Contract):
     limit: int = Field(strict=True, ge=1)
     discovery: Discovery | None = Field(default=None, exclude_if=lambda value: value is None)
     bounded_study: (
-        Annotated[BoundedStudy | OrcaStudy, Field(discriminator="schema_version")] | None
+        Annotated[BoundedStudy | OrcaStudy | SortStudy, Field(discriminator="schema_version")]
+        | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
     bounded_practice: PracticeEvent | None = Field(
         default=None, exclude_if=lambda value: value is None
