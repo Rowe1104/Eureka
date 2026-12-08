@@ -31,7 +31,7 @@ export default async function ResearchRoute({
     <DisplayPage
       key={[view, ref, goal, claim, source].join(":")}
       view={view}
-      ref={ref}
+      recordRef={ref}
       goal={goal}
       claim={claim || undefined}
       source={source || undefined}

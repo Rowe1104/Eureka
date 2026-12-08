@@ -42,6 +42,7 @@ async function checkWebEntry(t, mode) {
   const home = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<h1>Eureka<\/h1>/);
+  const ref = "4b7a9e9e-e244-4f8b-a357-735298e9a74a";
   for (const route of [
     "explore",
     "discoveries",
@@ -54,6 +55,8 @@ async function checkWebEntry(t, mode) {
     "research/knowledge",
     "research/foundation",
     "research/methods",
+    `research/receipts/${ref}`,
+    `research/budget/${ref}`,
   ]) {
     const page = await fetch(`${origin}/${route}`);
     assert.equal(page.status, 200, route);
@@ -66,6 +69,7 @@ async function checkWebEntry(t, mode) {
     ["studio/knowledge", "research/knowledge"],
     ["studio/methods", "research/methods"],
     ["studio/research_foundation", "research/foundation"],
+    [`studio/knowledge/${ref}`, `research/knowledge/${ref}`],
   ]) {
     const response = await fetch(`${origin}/${old}`, { redirect: "manual" });
     assert.equal(response.status, 308, old);

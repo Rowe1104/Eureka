@@ -210,6 +210,7 @@ const fieldLabels: Copy = {
 };
 
 function titleFor(row: Entry) {
+  if (row.kind === "receipt") return undefined;
   return (
     row.details.question ??
     row.details.visible_summary ??
@@ -313,7 +314,7 @@ function EntryList({
             {view !== "live" && listFields[row.kind] && (
               <FactList fields={row.details} keys={listFields[row.kind]} />
             )}
-            {row.result && <p>{state(row.result)}</p>}
+            {row.result && <p data-result={row.result}>{state(row.result)}</p>}
           </div>
           <span className="display-state" data-state={row.state}>
             {state(row.state)}
@@ -389,7 +390,7 @@ export function LiveResearch() {
           {t("Research timeline", "研究时间线")} →
         </Link>
       </div>
-      {snapshot && <EntryList rows={snapshot.items.slice(0, 6)} view="live" />}
+      {snapshot && <EntryList rows={snapshot.items.slice(0, 4)} view="live" />}
     </section>
   );
 }
@@ -545,13 +546,13 @@ const countLabels: Copy = {
 
 export function DisplayPage({
   view,
-  ref,
+  recordRef: ref,
   goal,
   claim,
   source,
 }: {
   view: CatalogView;
-  ref?: string;
+  recordRef?: string;
   goal?: string;
   claim?: string;
   source?: string;

@@ -114,7 +114,8 @@
 }
 .display-state[data-state="failed"],
 .display-state[data-state="rejected"],
-.display-state[data-state="review_rejected"] {
+.display-state[data-state="review_rejected"],
+.display-entries [data-result="execution_failed"] {
   color: var(--danger);
 }
 .display-state[data-state="waiting"],
