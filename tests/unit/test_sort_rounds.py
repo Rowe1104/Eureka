@@ -1,6 +1,8 @@
 """Engineering records only. Never consumed by the real study."""
 
 import json
+import sqlite3
+from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,7 +15,7 @@ with pytest.MonkeyPatch.context() as workspace:
     workspace.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from tools.check_sort_native_turn import NativeTurn, sha256
     from tools.check_sort_owner_source import STUDY_ID
-    from tools.check_sort_rounds import reconcile
+    from tools.check_sort_rounds import check_journal, reconcile
 
 
 def synthetic_history() -> tuple[dict[str, Any], list[NativeTurn], list[dict[str, Any]]]:
@@ -214,3 +216,60 @@ def test_completed_chain_or_specific_failure(case: str) -> None:
     else:
         with pytest.raises((ValueError, KeyError)):
             reconcile(pg, studio, turns, launches, blob)
+
+
+@pytest.mark.parametrize("case", ["normal", "duplicate_launch", "old_receipt", "wrong_thread"])
+def test_v3_bridge_journal_layout(tmp_path: Path, case: str) -> None:
+    pg, turns, _ = synthetic_history()
+    native = turns[0]
+    slot = tmp_path / "journal.sqlite3"
+    authority = f"WP04-132-{STUDY_ID}/1"
+    request_ref = str(uuid5(UUID(STUDY_ID), "submission-1"))
+    records = [
+        {"type": "thread.started", "thread_id": native.evidence["thread"]},
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": native.evidence["native_turn_token_usage"]},
+    ]
+    if case == "wrong_thread":
+        records[0]["thread_id"] = "another-thread"
+    launch = {"terminal": "fixture", "at": pg["records"][1]["at"]}
+    facts = [
+        (
+            "reservation",
+            {
+                "view": {
+                    "version_ref": "v2",
+                    "prompt": native.request,
+                    "study": {"turn": {"request_ref": request_ref}},
+                }
+            },
+        ),
+        ("launch_intent", launch),
+        ("native_exit", {"code": 0, "stdout": "\n".join(json.dumps(r) for r in records)}),
+    ]
+    if case == "duplicate_launch":
+        facts.append(("launch_intent", launch))
+    if case == "old_receipt":
+        facts[-1] = ("exec_receipt", {"exit_code": 0, "threads": [native.evidence["thread"]]})
+    with closing(sqlite3.connect(slot)) as conn:
+        conn.executescript("""
+            CREATE TABLE trial(authority TEXT PRIMARY KEY, request TEXT NOT NULL);
+            CREATE TABLE dispatched(authority TEXT PRIMARY KEY);
+            CREATE TABLE facts(sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL);
+        """)
+        conn.execute(
+            "INSERT INTO trial VALUES (?,?)", (authority, native.evidence["request_sha256"])
+        )
+        conn.execute("INSERT INTO dispatched VALUES (?)", (authority,))
+        conn.executemany(
+            "INSERT INTO facts(kind,data) VALUES (?,?)", [(k, json.dumps(v)) for k, v in facts]
+        )
+        conn.commit()
+    if case == "normal":
+        assert check_journal(slot, 1, native, request_ref) == {
+            "launch": launch,
+            "reserved_version": "v2",
+        }
+    else:
+        with pytest.raises(ValueError):
+            check_journal(slot, 1, native, request_ref)

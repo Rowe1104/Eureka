@@ -87,7 +87,7 @@ PYTHONPATH=src python -m tools.check_sort_rounds "$OUT/pg.json" "$OUT/studio.jso
   "$OUT/program-readback" "$NEUTRAL" "$JOURNAL_ROOT" "$ROLLOUT1" "$ROLLOUT2"
 ```
 
-- `deployment.json` 含部署实取的 `candidate/project/goal/account_ref` 和 PG 首次开窗的 `opened_at/deadline`。目标文件按数据库字符串编码，保留确切字节。源决定核对通过只表示该事件在导出时真实存在。执行方仍须在每个权限使用点核对实时撤回、期限、隔离和限额。
+- `deployment.json` 含部署实取的 `candidate/project/goal/account_ref/runtime_image/client_sha256` 和 PG 首次开窗的 `opened_at/deadline`。目标文件按数据库字符串编码，保留确切字节。源决定核对通过只表示该事件在导出时真实存在。执行方仍须在每个权限使用点核对实时撤回、期限、隔离和限额。
 - 独立审计者在停止写入后从 PG 按项目、目标及运行取全部版本，按 revision 升序，导出 `ref/at/transaction/study`。事务证据可用同一只读快照中每行的 PostgreSQL `xmin::text`，配合实际正常宿主代码及命令时间线验证冻结、预留和测量分属已提交事务。根字段为 `project/goal/run_ref/candidate/baseline_ref/goal_text/records/source`，最后一项从已授权来源取 `id/version/sha256`。独立回读指定物理版本的程序字节，并核对其与实际部署代码的关系。
 - 在正常浏览器的获准目标页读取全部页，保存截图、页尾和对账时刻，导出同一 `project/goal/run_ref/candidate` 及按相同顺序排列的 `records`，每条为 `ref/study`。保留最初的浏览器响应和 PG 快照以核查各自来源。独立收集正常出口两轮 SQLite journal（只读事务）、进程回执与确切线程的原生 rollout；从授权窗内全项目账本检查额外的运行、预留、提交、干预及未决事项。
 - 完整两轮核对工具比较原生回答、真实消息的数据段、冻结与干预版本、物理程序摘要、读数、判词和计量。审计者另查完整出站指令及工具声明/实际调用，确认第二轮理由是否解释了首轮结果如何影响所选新干预，并登记操作者、人工运维和科学分母。程序输出只给技术匹配结果。中断、未答、未知或等待的运行，保存原始分母和最后可核环节，按协议逐项报告。
