@@ -24,6 +24,7 @@ from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
 from eureka.agenda_counter import PLANNER, TOTAL_RESOURCES
+from eureka.dare.counter_contracts import CounterEnvironment
 from eureka.dare.domain.authority import Consent, Manifest, Rejected, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.postgres import _digest, _one
@@ -237,6 +238,7 @@ def manifest_digest(
     mechanism: bool = False,
     agenda_goal: str | None = None,
     agenda_rounds: int = 1,
+    counter_environment: CounterEnvironment | None = None,
 ) -> str:
     if mechanism and study is not None:
         inputs: list[object] = ["counter-intervention@1", study.model_dump(), action_limit, RULES]
@@ -245,6 +247,8 @@ def manifest_digest(
             # Preserve the original one-round manifest digest on existing installations.
             if agenda_rounds != 1:
                 inputs.append({"agenda_rounds": agenda_rounds})
+            if counter_environment is not None and not counter_environment.is_default:
+                inputs.append({"counter_environment": counter_environment.model_dump(mode="json")})
         return _digest(inputs)
     if failure_visibility:
         return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
@@ -270,7 +274,11 @@ def install_project(
     bounded_practice: bool = False,
     agenda_goal: str | None = None,
     agenda_rounds: int = 1,
+    counter_environment: CounterEnvironment | None = None,
 ) -> UUID:
+    if counter_environment is not None and not counter_environment.is_default:
+        if not (mechanism and agenda_goal) or environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+            raise Rejected("invalid_counter_environment")
     manager = config.context("manager", "create project")
     project = manager.project
     db.execute(
@@ -304,6 +312,7 @@ def install_project(
                 mechanism=mechanism,
                 agenda_goal=agenda_goal,
                 agenda_rounds=agenda_rounds,
+                counter_environment=counter_environment,
             ),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
@@ -355,6 +364,7 @@ def install_project(
             mechanism=mechanism,
             agenda_goal=agenda_goal,
             agenda_rounds=agenda_rounds,
+            counter_environment=counter_environment,
         )
     if bounded_goal is not None:
         from eureka.private_bounded_setup import install
@@ -472,7 +482,14 @@ def bootstrap(
     bounded_practice: bool = False,
     agenda_goal: str | None = None,
     agenda_rounds: int | None = None,
+    counter_environment: CounterEnvironment | None = None,
 ) -> UUID:
+    if (
+        counter_environment is not None
+        and not counter_environment.is_default
+        and (not agenda_goal or environ.get("EUREKA_PRIVATE_PREVIEW") == "1")
+    ):
+        raise Rejected("invalid_counter_environment")
     if agenda_rounds is not None and (
         not agenda_goal or type(agenda_rounds) is not int or agenda_rounds not in (1, 2, 3)
     ):
@@ -580,6 +597,7 @@ def bootstrap(
                     mechanism=bool(agenda_goal),
                     agenda_goal=agenda_goal,
                     agenda_rounds=rounds,
+                    counter_environment=counter_environment,
                 ),
             ):
                 raise Rejected("study_bootstrap_conflict")
@@ -627,6 +645,7 @@ def bootstrap(
             bounded_practice=bounded_practice,
             agenda_goal=agenda_goal,
             agenda_rounds=rounds,
+            counter_environment=counter_environment,
         )
         if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
@@ -663,6 +682,11 @@ def main() -> None:
             choices=(1, 2, 3),
             help="Freeze the number of offline counter panels at Development creation (default 1)",
         )
+        parser.add_argument(
+            "--counter-environment",
+            type=CounterEnvironment.model_validate_json,
+            help="Freeze a public Development counter environment JSON at project creation",
+        )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
         parser.add_argument(
             "--agenda-counter-goal",
@@ -697,6 +721,7 @@ def main() -> None:
             bounded_practice=args.bounded_practice,
             agenda_goal=args.agenda_counter_goal,
             agenda_rounds=args.agenda_rounds,
+            counter_environment=args.counter_environment,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:
