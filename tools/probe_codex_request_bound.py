@@ -162,23 +162,20 @@ def probe(
             try:
                 result = subprocess.run(
                     [*command, "-"],
-                    input=prompt,
+                    input=prompt.encode(),
                     cwd=workspace,
                     env=env,
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )
-                rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith("{")]
+                rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith(b"{")]
                 events = [r["type"] for r in rows]
                 if scenario == "success":
                     if check_events:
-                        check_events(result.stdout.encode())
+                        check_events(result.stdout)
                     original_thread, turn, model, usage, answer = read_receipt(
-                        result.stdout.encode(), workspace, env=env
+                        result.stdout, workspace, env=env
                     )
                     if not model or answer != fixture_answer:
                         raise AssertionError("missing synthetic turn receipt")
