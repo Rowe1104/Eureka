@@ -102,7 +102,6 @@ def test_two_round_committed_feedback(
                 project=str(ctx.project),
                 account="offline",
                 approval_sha256=pin,
-                coverage_sha256="b" * 64,
             ),
         )
 

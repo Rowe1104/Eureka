@@ -115,16 +115,21 @@ def death_job(proc: subprocess.Popen[bytes]) -> Any:
 
 
 def metadata(
-    cwd: Path, methods: list[tuple[str, dict[str, object]]], *, env: dict[str, str] | None = None
+    cwd: Path,
+    methods: list[tuple[str, dict[str, object]]],
+    *,
+    env: dict[str, str] | None = None,
+    binary: str | None = None,
+    options: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
-    binary = shutil.which("codex.exe") or shutil.which("codex")
+    binary = binary or shutil.which("codex.exe") or shutil.which("codex")
     if binary is None:
         raise RuntimeError("codex_unavailable")
     allowed = {"account/read", "account/rateLimits/read", "thread/read", "thread/turns/list"}
     if any(method not in allowed for method, _ in methods):
         raise ValueError("unsupported metadata method")
     with subprocess.Popen(
-        [binary, "app-server", "--stdio"],
+        [binary, "app-server", "--stdio", *options],
         cwd=cwd,
         env=product_env() if env is None else env,
         stdin=subprocess.PIPE,
@@ -173,14 +178,37 @@ def metadata(
             proc.wait(timeout=5)
 
 
-def account(cwd: Path, account_ref: str) -> dict[str, object]:
+STANDARD_SUBSCRIPTION = (
+    "-c",
+    'model_provider="openai"',
+    "-c",
+    'forced_login_method="chatgpt"',
+    "-c",
+    'service_tier="default"',
+    "--disable",
+    "fast_mode",
+    "--disable",
+    "ultrafast_mode",
+)
+
+
+def account(
+    cwd: Path, account_ref: str, *, subscription_binary: str | None = None
+) -> dict[str, Any]:
     identity, limit = metadata(
-        cwd, [("account/read", {"refreshToken": False}), ("account/rateLimits/read", {})]
+        cwd,
+        [("account/read", {"refreshToken": False}), ("account/rateLimits/read", {})],
+        binary=subscription_binary,
+        options=STANDARD_SUBSCRIPTION if subscription_binary else (),
     )
     acc = identity.get("account") or {}
     snapshot = (limit.get("rateLimitsByLimitId") or {}).get("codex") or {}
     credits = snapshot.get("credits") or {}
     windows = [snapshot[k] for k in ("primary", "secondary") if snapshot.get(k)]
+    if subscription_binary and any(
+        not isinstance(w, dict) or type(w.get("usedPercent")) is not int for w in windows
+    ):
+        raise RuntimeError("ordinary_subscription_unverified")
     if (
         acc.get("type") != "chatgpt"
         or acc.get("planType") not in ("prolite", "pro", "plus")
@@ -192,7 +220,7 @@ def account(cwd: Path, account_ref: str) -> dict[str, object]:
         or any(w["usedPercent"] >= 100 for w in windows)
     ):
         raise RuntimeError("subscription_scope_unverified")
-    return dict(
+    observed = dict(
         account_ref=account_ref,
         plan=acc["planType"],
         ordinary_usage_allowed=True,
@@ -200,3 +228,33 @@ def account(cwd: Path, account_ref: str) -> dict[str, object]:
         windows=windows,
         checked_at=datetime.now(UTC).isoformat(),
     )
+    if subscription_binary:
+        if (
+            snapshot.get("limitId") != "codex"
+            or snapshot.get("planType") != acc["planType"]
+            or snapshot.get("spendControlReached") is not False
+            or "rateLimitReachedType" not in snapshot
+            or snapshot["rateLimitReachedType"] is not None
+            or credits.get("balance") != "0"
+            or any(
+                type(w.get("usedPercent")) is not int
+                or not 0 <= w["usedPercent"] < 100
+                or type(w.get("resetsAt")) is not int
+                or w["resetsAt"] <= datetime.now(UTC).timestamp()
+                or type(w.get("windowDurationMins")) is not int
+                or w["windowDurationMins"] <= 0
+                for w in windows
+            )
+        ):
+            raise RuntimeError("ordinary_subscription_unverified")
+        observed.update(
+            source="codex_account_and_rate_limits",
+            login_type=acc["type"],
+            limit_id=snapshot["limitId"],
+            credit_balance=credits["balance"],
+            unlimited_credits=credits["unlimited"],
+            spend_control_reached=snapshot["spendControlReached"],
+            rate_limit_reached_type=snapshot["rateLimitReachedType"],
+            auto_reload=None,
+        )
+    return observed

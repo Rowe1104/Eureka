@@ -23,6 +23,7 @@ def probe(
 ) -> dict[str, object]:
     calls: list[str] = []
     tool_names: list[str] = []
+    tiers: list[str | None] = []
     sentinel = "local-private-instruction-5cd724"
 
     class Receiver(BaseHTTPRequestHandler):
@@ -42,9 +43,9 @@ def probe(
                         k for k in ("profile", "workspace") if (sentinel + k).encode() in body
                     )
                 )
-            tool_names.extend(
-                str(t.get("name", t.get("type"))) for t in json.loads(body).get("tools", [])
-            )
+            request = json.loads(body)
+            tool_names.extend(str(t.get("name", t.get("type"))) for t in request.get("tools", []))
+            tiers.append(request.get("service_tier"))
             calls.append(self.path)
             if len(calls) > 2:
                 self.send_error(400)
@@ -163,6 +164,7 @@ def probe(
                     exit_code=result.returncode,
                     events=events,
                     advertised_tools=sorted(set(tool_names)),
+                    service_tiers=tiers,
                     item_types=[r["item"]["type"] for r in rows if "item" in r],
                 )
             finally:
@@ -184,6 +186,8 @@ if __name__ == "__main__":
             fact = probe(executable, case, proposal_command, verify_text_turn)
             if fact["advertised_tools"]:
                 raise SystemExit("Research client advertised tools")
+            if any(t not in (None, "default") for t in fact["service_tiers"]):
+                raise SystemExit("Research client requested a nonstandard tier")
         else:
             fact = probe(executable, case)
         print(json.dumps(fact))

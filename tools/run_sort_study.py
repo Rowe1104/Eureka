@@ -13,8 +13,15 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from orca_c1_client import MODEL, account, check_profile, isolated_command, product_env
-from run_orca_c1 import TrialJournal, digest, execute, result, single_process, utc, verify_coverage
+from orca_c1_client import (
+    MODEL,
+    STANDARD_SUBSCRIPTION,
+    account,
+    check_profile,
+    isolated_command,
+    product_env,
+)
+from run_orca_c1 import TrialJournal, digest, execute, result, single_process, utc
 
 STUDY = "3bd1c8f0-6cf8-4517-b459-5f7b081ca41f"
 AUTHORITY = "WP04-132-" + STUDY
@@ -23,6 +30,7 @@ WORKSPACE = Path("D:/EurekaRun") / STUDY / "workspace"
 
 def proposal_command(binary: str) -> list[str]:
     args = isolated_command(binary)
+    args.extend(STANDARD_SUBSCRIPTION)
     args.extend(("-c", "suppress_unstable_features_warning=true"))
     for feature in (
         "code_mode_host",
@@ -68,6 +76,44 @@ def verify_text_turn(raw: bytes) -> None:
             raise ValueError("unexpected_research_client_activity")
 
 
+def coverage_digest(fact: dict[str, Any]) -> str:
+    return digest(json.dumps(fact, sort_keys=True, separators=(",", ":")).encode())
+
+
+def subscription_snapshot(account_ref: str, workspace: Path, binary: str) -> dict[str, Any]:
+    check_profile(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))))
+    orca = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
+    if not orca:
+        raise RuntimeError("orca_unavailable")
+    enrollment = execute([orca, "account", "list", "--agent", "codex", "--json"])["result"]
+    if not any(
+        a["id"] == enrollment["activeAccountId"] and a.get("providerAccountId") == account_ref
+        for a in enrollment["accounts"]
+    ):
+        raise RuntimeError("orca_account_changed")
+    return {
+        **account(workspace, account_ref, subscription_binary=binary),
+        "orca_account": enrollment["activeAccountId"],
+        "provider": "openai",
+        "model_requested": MODEL,
+        "service_tier": "default",
+        "authority": AUTHORITY,
+    }
+
+
+def covered_interval(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    # A later quota reset cannot establish what funded the original turn.
+    return (
+        all(before[k] == after[k] for k in ("account_ref", "orca_account", "plan", "limit_id"))
+        and len(before["windows"]) == len(after["windows"])
+        and all(
+            (a["windowDurationMins"], a["resetsAt"]) == (b["windowDurationMins"], b["resetsAt"])
+            and a["usedPercent"] <= b["usedPercent"]
+            for a, b in zip(before["windows"], after["windows"], strict=True)
+        )
+    )
+
+
 class Transport:
     def __init__(self, root: Path, args: argparse.Namespace):
         self.root, self.args = root, args
@@ -79,7 +125,6 @@ class Transport:
             container=args.container,
             project=self.project,
             approval=args.approval_sha256,
-            coverage=args.coverage_sha256,
             account=args.account,
         )
 
@@ -143,33 +188,25 @@ class Transport:
             raise RuntimeError("sort_context_mismatch")
         return view
 
-    def coverage(self) -> dict[str, object]:
-        verify_coverage(
-            self.root / "coverage.json", self.args.coverage_sha256, self.args.account, AUTHORITY
+    def coverage(self) -> dict[str, Any]:
+        return subscription_snapshot(
+            self.args.account, self.workspace, self.client(self.verify_release())
         )
-        orca = os.environ.get("ORCA_CLI_COMMAND") or shutil.which("orca")
-        if not orca:
-            raise RuntimeError("orca_unavailable")
-        enrollment = execute([orca, "account", "list", "--agent", "codex", "--json"])["result"]
-        if not any(
-            a["id"] == enrollment["activeAccountId"]
-            and a.get("providerAccountId") == self.args.account
-            for a in enrollment["accounts"]
-        ):
-            raise RuntimeError("orca_account_changed")
-        return account(self.workspace, self.args.account)
 
     def receipt(
         self, view: dict[str, Any], raw: bytes, when: str, journal: TrialJournal
     ) -> dict[str, Any]:
         verify_text_turn(raw)
         thread, turn_id, model, usage, answer = result(raw, self.workspace)
-        measured_cost = None
-        try:
-            journal.fact("quota_after", self.coverage())
-            measured_cost = 0
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            journal.fact("quota_after", {"status": "unknown"})
+        before, after = journal.last("quota_before"), journal.last("quota_after")
+        measured_cost = (
+            0
+            if before
+            and after
+            and after.get("source") == "codex_account_and_rate_limits"
+            and covered_interval(before, after)
+            else None
+        )
         receipt = {
             **view["study"]["turn"],
             "state": "answered",
@@ -201,7 +238,7 @@ class Transport:
         return {
             "request_sha256": view["study"]["turn"]["request_sha256"],
             "account_ref": self.args.account,
-            "coverage_ref": self.args.coverage_sha256,
+            "coverage_ref": view["study"]["turn"]["coverage_ref"],
         }
 
     def deliver(self, view: dict[str, Any], journal: TrialJournal) -> dict[str, Any]:
@@ -270,17 +307,32 @@ class Transport:
                 "launch_intent",
                 dict(terminal=os.environ["ORCA_TERMINAL_HANDLE"], at=utc().isoformat()),
             )
+
+            def check_live() -> None:
+                self.host("check", view["version_ref"])
+                self.coverage()
+
             code, raw = single_process(
                 [*proposal_command(binary), "--output-schema", str(schema), "-"],
                 view["prompt"].encode(),
                 self.workspace,
                 deadline,
-                lambda: self.host("check", view["version_ref"]),
+                check_live,
                 product_env(),
             )
             journal.fact(
                 "native_exit", dict(code=code, stdout=raw.decode(), ended_at=utc().isoformat())
             )
+            # Record the original ending window even if the native answer projection lags.
+            try:
+                after = self.coverage()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                after = {
+                    "status": "unknown",
+                    "error": type(exc).__name__,
+                    "checked_at": utc().isoformat(),
+                }
+            journal.fact("quota_after", after)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             intent = journal.last("launch_intent")
             receipt = {
@@ -394,11 +446,20 @@ class Transport:
                         journal.reserve(key, binding)
                         if state == "not_submitted":
                             try:
-                                journal.fact("admission", self.coverage())
+                                admission = self.coverage()
+                                journal.fact("admission", admission)
                             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                                 view = self.host("block", view["version_ref"])
                                 break
-                            view = self.host("reserve", view["version_ref"], self.proof(view))
+                            proof = {**self.proof(view), "coverage_ref": coverage_digest(admission)}
+                            view = self.host("reserve", view["version_ref"], proof)
+                        persisted_admission = journal.last("admission")
+                        if (
+                            not persisted_admission
+                            or coverage_digest(persisted_admission)
+                            != view["study"]["turn"]["coverage_ref"]
+                        ):
+                            raise RuntimeError("subscription_receipt_mismatch")
                         if not journal.last("reservation"):
                             journal.claim_launch({"view": view})
                         # A previous controller may have crashed after the send claim and before recording stdout.
@@ -423,9 +484,27 @@ def main() -> None:
     import msvcrt
 
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("container", "project", "account", "approval-sha256", "coverage-sha256"):
-        parser.add_argument("--" + name, required=True)
+    parser.add_argument(
+        "--subscription-check",
+        action="store_true",
+        help="Read the native account and quota without opening a study or submitting a turn",
+    )
+    parser.add_argument("--account", required=True)
+    for name in ("container", "project", "approval-sha256"):
+        parser.add_argument("--" + name)
     args = parser.parse_args()
+    if args.subscription_check:
+        binary = shutil.which("codex.exe")
+        if (
+            not binary
+            or not os.environ.get("ORCA_TERMINAL_HANDLE")
+            or Path.cwd().resolve() != WORKSPACE
+        ):
+            raise RuntimeError("neutral_orca_terminal_required")
+        print(json.dumps(subscription_snapshot(args.account, WORKSPACE, binary)))
+        return
+    if not (args.container and args.project and args.approval_sha256):
+        parser.error("execution requires container, project and approval-sha256")
     root = Path(os.environ["LOCALAPPDATA"]) / "Eureka" / "research" / AUTHORITY
     # Only one controller may query, submit or reconcile this pair of slots at a time.
     with (root / "controller.lock").open("a+b") as lock:
