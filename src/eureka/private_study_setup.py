@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from eureka import paired_counter as paired
+from eureka.agenda_counter import TOTAL_RESOURCES
 from eureka.dare.arp_access import Enrollment, authenticate, bootstrap, digest, registration
 from eureka.dare.domain.authority import Consent, Scope
 from eureka.dare.domain.research import Coverage, Goal
@@ -122,6 +123,7 @@ def install(
     *,
     method_trial: bool = False,
     mechanism: bool = False,
+    agenda_goal: str | None = None,
 ) -> Goal:
     from eureka.private_bootstrap import write_private
 
@@ -345,13 +347,14 @@ def install(
             protocol,
             Jsonb(profile),
             seconds,
-            Jsonb(program_caps),
+            Jsonb(TOTAL_RESOURCES if agenda_goal else program_caps),
             1 + CONFIGURATION_ATTEMPTS if method_trial else 3,
         ),
     )
     return Goal(
         c.ref("goal"),
-        "Does a per-item increment explain the observed response on unseen input lengths?"
+        agenda_goal
+        or "Does a per-item increment explain the observed response on unseen input lengths?"
         if mechanism
         else "Does the score change persist on the same input under independent rescoring?"
         if observation

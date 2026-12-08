@@ -38,6 +38,16 @@ def install_preview_code(
         or not re.fullmatch("preview_[0-9a-f]{12}", db.info.dbname or "")
     ):
         raise Rejected("synthetic_preview_required")
+    return _install_code(db, config, mechanism)
+
+
+def install_agenda_code(db: Connection, config: PrivateConfig) -> CodeSnapshot:
+    if environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+        raise Rejected("private_development_only")
+    return _install_code(db, config, True)
+
+
+def _install_code(db: Connection, config: PrivateConfig, mechanism: bool) -> CodeSnapshot:
     ctx = config.context("manager")
     # Both bootstrap anchors were inserted atomically and have immutable transaction IDs.
     if not db.execute(

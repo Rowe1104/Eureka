@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from eureka.counter_experiment import METHOD, TASKS, CounterProgram, delivery_bytes, method_digest
 from eureka.dare.counter_contracts import Cohort
+from eureka.dare.counter_planning import approved_counter_methods, check_plan_authority
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
@@ -64,6 +65,20 @@ class CounterExecution(PostgresExecution):
             panel = ExperimentPlan.model_validate(payload).counter_panel
             if panel is None:
                 raise Rejected("counter_plan_required")
+            if panel.methods is not None:
+                check_plan_authority(db, ctx, manifest)
+                current = approved_counter_methods(
+                    db, ctx.project, live.policy, UUID(package["goal"]), panel
+                )
+                frozen = panel.methods[cohort]
+                if (
+                    current != panel.methods
+                    or package["method"] != str(frozen.method_ref)
+                    or package["method_sha256"] != frozen.method_sha256
+                    or package["template"] != str(frozen.template_ref)
+                    or package["template_sha256"] != frozen.template_sha256
+                ):
+                    raise Rejected("counter_freeze_mismatch")
             assignments = [
                 (a.unit, a.length, tuple(a.order)) for a in panel.assignments if a.cohort == cohort
             ]
@@ -147,6 +162,8 @@ class CounterExecution(PostgresExecution):
         ):
             raise Rejected("counter_invalid_meter")
         with self._live(ctx, workflow, task, attempt) as (db, live):
+            if panel.methods is not None:
+                check_plan_authority(db, ctx, manifest)
             withdrawn, sources = version_ancestry(db, ctx, manifest)
             checked_sources(db, ctx, sources)
             if withdrawn:

@@ -8,6 +8,7 @@ from eureka.dare.domain.authority import Rejected
 from eureka.dare.research_foundation import ExperimentPlan, Forecast
 
 PLANNER = "agenda-counter@1"
+TOTAL_RESOURCES = {"action": 300, "world_tick": 9750}
 DISCRIMINATOR = Discriminator(
     intervention="Run the intact counter on each input length from 3 through 62",
     control="Pair each length with increment removed, sham, restored, and capped after two items",

@@ -1,6 +1,6 @@
 """Frozen, private data passed between the offline plan, executor and independent analysis."""
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -24,18 +24,30 @@ class Assignment(Frozen):
     order: tuple[ArmName, ...]
 
 
+class CounterMethod(Frozen):
+    method_ref: UUID
+    method_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    template_ref: UUID
+    template_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class CounterPanel(Frozen):
     version: Literal["counter-intervention@1"] = "counter-intervention@1"
     hypothesis_ref: UUID
     analysis_code_sha256: str
     review_ref: UUID
     assignments: tuple[Assignment, ...]
+    methods: dict[Cohort, CounterMethod] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     minimum_effect_bp: Literal[5000] = 5000
     alpha_bp: Literal[500] = 500
     comparisons: Literal[1] = 1
 
     @model_validator(mode="after")
     def check_roster(self) -> Self:
+        if self.methods is not None and self.methods.keys() != {"primary", "replication"}:
+            raise ValueError("both counter methods must be frozen")
         if len(self.assignments) != 60:
             raise ValueError("require the complete finite counter roster")
         for i, a in enumerate(self.assignments):
