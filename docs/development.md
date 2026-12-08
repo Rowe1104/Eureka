@@ -70,6 +70,19 @@ python -m eureka.arp_client submit 1
 python -m eureka.arp_client revoke
 ```
 
+限时连续领取（可复用终端，Item 134）：在 `https://127.0.0.1:18443/participate` 选择 `timed` 模式、有效分钟与任务上限（`1..10`）并保存 `handoff.json`（`chmod 600`），将 `join.md` 中的计数器 JSON 模板保存为 `"$ARP_STATE/counter.json"` 后，可在同一终端自动领取、实际处理（确定性合成计数，零模型调用）、提交、空队列低开销指数退避等待并续领新到达任务，直至达限、超时、到期、中断或撤权：
+
+```bash
+chmod 600 "$ARP_STATE/handoff.json"
+python -m eureka.arp_client register --max-tasks 10
+python -m eureka.arp_client work \
+  --template "$ARP_STATE/counter.json" \
+  --poll-interval 1 --max-poll-interval 5 --idle-timeout 30 \
+  --revoke-on-exit
+```
+
+也可省略显式 `register` 而在交接短票后直接运行 `python -m eureka.arp_client work --template "$ARP_STATE/counter.json" --max-tasks 10 --idle-timeout 30 --revoke-on-exit` 自动注册并进入连续领取；不带 `--revoke-on-exit` 时退出后可复用同一注册会话再次运行 `work` 或执行 `revoke` 退出。以上流程使用合成计数执行器（`counter`，`model_calls=0`）、ARP 1.0 参考客户端（`eureka-reference` / Python 3.12 POSIX CLI）及单机隔离测试参与主体，不代表独立真人 C1/C2 参与或真实模型科研。
+
 合成任务提交状态是 `SUBMITTED`。本切片没有自动独立验证和后续多轮科研。管理、授权和客户端的代次由现有内核校验；停止或撤权后的恢复遵循已有流程。`/healthz` 表示进程存活，`/readyz` 检查迁移头、配置/持久项目、确切 S3 源版本与独立账本。授权的 Studio 运行面板和容器 `status` 命令提供研究状态；无可领任务可处于正常等待。认证、上传和材料均不走普通访问日志。
 
 ### 同卷重启和回退
