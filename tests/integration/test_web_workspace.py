@@ -623,6 +623,20 @@ async def test_decision_round_comparison(
     assert "winner" not in detail and "total" not in detail
     detail = await case.call("operator", "decision_rounds", ref=old_ref)
     assert {row["intent_ref"] for row in detail["candidates"]} == expected_ids
+    # The proposal's stored visibility has not changed. Its presentation must
+    # still follow the current visibility of the material it was derived from.
+    proposal = str(t.proposal)
+    for view in ("evidence", "timeline"):
+        assert (await case.display(view, ref=proposal))["items"][0]["details"]["summary"]
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE entity_version SET visibility='hidden' WHERE id=%s", (t.research.source,)
+        )
+    for view in ("evidence", "timeline"):
+        await case.display(view, 404, ref=proposal)
+        assert proposal not in json.dumps(await case.display(view))
+    await case.display("decisions", 404, ref=str(target))
+    assert proposal not in json.dumps((await case.display("live"))["process"])
     with psycopg.connect(database) as db:
         db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (t.proposal,))
     assert (await case.call("operator", "decision_rounds"))["total"] == 0

@@ -40,7 +40,48 @@ DisplayView = Literal[
 ]
 
 _GLOBALS = """
-WITH RECURSIVE protected(ref) AS (
+WITH RECURSIVE recorded_proposal_sources(consumer,source) AS (
+    SELECT p.id,s->>'id' FROM research_proposal p
+    CROSS JOIN LATERAL jsonb_array_elements(p.source_versions) s
+    WHERE p.project_id=%(project)s
+    UNION ALL
+    SELECT p.id,e.aggregate_id::text FROM research_proposal p
+    JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
+    JOIN domain_event e ON (e.project_id,e.id)=(received.project_id,received.causation_id)
+    WHERE p.project_id=%(project)s AND e.event_type='Artifact.Validated'
+), display_dependencies(consumer,source) AS (
+    SELECT d.consumer,d.source::text FROM research_dependency d
+    WHERE d.project_id=%(project)s
+      -- Withdrawal can invalidate an earlier claim. The claim's narrative did
+      -- not originate from its later judgment.
+      AND NOT EXISTS (SELECT FROM evidence_judgment j JOIN claim_revision c
+          ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+          WHERE (j.project_id,j.id,c.version_ref)=(d.project_id,d.source,d.consumer))
+    UNION ALL
+    SELECT consumer,source FROM recorded_proposal_sources
+    UNION ALL
+    SELECT id,run_id::text FROM research_proposal WHERE project_id=%(project)s AND run_id IS NOT NULL
+    UNION ALL
+    SELECT c.version_ref,h.origin_proposal_id::text FROM claim_revision c
+    JOIN claim_head h ON (h.project_id,h.id)=(c.project_id,c.lead_id)
+    WHERE c.project_id=%(project)s AND h.origin_proposal_id IS NOT NULL
+    UNION ALL
+    SELECT id,proposal_id::text FROM research_intent WHERE project_id=%(project)s
+    UNION ALL
+    SELECT task_id,intent_id::text FROM decision_task WHERE project_id=%(project)s
+    UNION ALL
+    SELECT task_id,artifact_id::text FROM task_input WHERE project_id=%(project)s
+    UNION ALL
+    SELECT id,task_id::text FROM run WHERE project_id=%(project)s
+    UNION ALL
+    SELECT id,producer_run::text FROM artifact_version
+    WHERE project_id=%(project)s AND producer_run IS NOT NULL
+    UNION ALL
+    SELECT id,producer_run_id::text FROM entity_version
+    WHERE project_id=%(project)s AND producer_run_id IS NOT NULL
+    UNION ALL
+    SELECT output_id,input_id::text FROM source_edge WHERE project_id=%(project)s
+), protected(ref) AS (
     (SELECT id FROM entity_version WHERE project_id=%(project)s AND visibility='hidden'
     UNION SELECT id FROM artifact_version WHERE project_id=%(project)s AND visibility='hidden'
     UNION SELECT source_id FROM confirmation_sample WHERE project_id=%(project)s
@@ -50,31 +91,16 @@ WITH RECURSIVE protected(ref) AS (
     UNION SELECT session_id FROM sample_session WHERE project_id=%(project)s
     UNION SELECT id FROM frozen_snapshot WHERE project_id=%(project)s
     UNION SELECT id FROM confirmation_analysis WHERE project_id=%(project)s
-    UNION SELECT a.id FROM artifact_version a JOIN run r
-        ON (r.project_id,r.id)=(a.project_id,a.producer_run)
-        JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
-        WHERE a.project_id=%(project)s AND t.formal
-    UNION SELECT v.id FROM entity_version v JOIN run r
-        ON (r.project_id,r.id)=(v.project_id,v.producer_run_id)
-        JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
-        WHERE v.project_id=%(project)s AND t.formal
-    UNION SELECT ref FROM (
-        SELECT id AS ref FROM task WHERE project_id=%(project)s AND formal
-        UNION ALL SELECT r.id FROM run r JOIN task t
-            ON (t.project_id,t.id)=(r.project_id,r.task_id)
-            WHERE r.project_id=%(project)s AND t.formal
-    ) formal)
+    UNION SELECT id FROM task WHERE project_id=%(project)s AND formal
+    UNION SELECT s.consumer FROM recorded_proposal_sources s WHERE NOT EXISTS (
+        SELECT FROM entity_version v
+        WHERE v.project_id=%(project)s AND v.id::text=s.source AND NOT EXISTS (
+            SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(v.project_id,v.id))))
     UNION
-    SELECT d.consumer FROM research_dependency d JOIN protected p ON p.ref=d.source
-        WHERE d.project_id=%(project)s
-        -- Withdrawal invalidates a claim readers have relied on. Its earlier
-        -- revision, however, did not originate from its later judgment.
-        AND NOT EXISTS (SELECT FROM evidence_judgment j JOIN claim_revision c
-            ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
-            WHERE (j.project_id,j.id,c.version_ref)=(d.project_id,d.source,d.consumer))
+    SELECT d.consumer FROM display_dependencies d JOIN protected p ON p.ref::text=d.source
 ), versions AS (
     SELECT v.* FROM entity_version v WHERE v.project_id=%(project)s
-        AND NOT EXISTS (SELECT FROM protected p WHERE p.ref IN (v.id,v.producer_run_id))
+        AND NOT EXISTS (SELECT FROM protected p WHERE p.ref=v.id)
 ), foundation AS (
     SELECT v.* FROM research_version v WHERE v.project_id=%(project)s
         AND NOT (v.payload ? 'bounded_practice')
@@ -86,26 +112,14 @@ WITH RECURSIVE protected(ref) AS (
         SELECT FROM jsonb_array_elements(a.source_refs) s JOIN protected p ON p.ref::text=s->>'id'
     )
 ), tasks AS (
-    SELECT t.* FROM task t WHERE t.project_id=%(project)s AND NOT t.formal
-    AND NOT EXISTS (SELECT FROM task_input i JOIN protected p ON p.ref=i.artifact_id
-        WHERE (i.project_id,i.task_id)=(t.project_id,t.id))
-    AND NOT EXISTS (SELECT FROM decision_task dt JOIN research_intent i
-        ON (i.project_id,i.id)=(dt.project_id,dt.intent_id)
-        JOIN protected p ON (p.ref=i.proposal_id OR p.ref=i.id)
-        WHERE (dt.project_id,dt.task_id)=(t.project_id,t.id))
+    SELECT t.* FROM task t WHERE t.project_id=%(project)s
+    AND NOT EXISTS (SELECT FROM protected p WHERE p.ref=t.id)
 ), decision_sources AS (
     SELECT v.id FROM versions v WHERE NOT EXISTS (
         SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(v.project_id,v.id))
 ), safe_proposals AS (
     SELECT p.project_id,p.id FROM research_proposal p JOIN decision_sources visible ON visible.id=p.id
-    JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
-    LEFT JOIN domain_event trigger ON (trigger.project_id,trigger.id)=(received.project_id,received.causation_id)
     WHERE p.project_id=%(project)s
-      AND (trigger.event_type IS DISTINCT FROM 'Artifact.Validated'
-        OR EXISTS (SELECT FROM decision_sources v WHERE v.id=trigger.aggregate_id))
-      AND NOT EXISTS (
-        SELECT FROM jsonb_array_elements(p.source_versions) source
-        WHERE NOT EXISTS (SELECT FROM decision_sources v WHERE v.id::text=source->>'id'))
 ), safe_rounds AS (
     SELECT r.* FROM decision_round r WHERE r.project_id=%(project)s
     AND NOT EXISTS (
