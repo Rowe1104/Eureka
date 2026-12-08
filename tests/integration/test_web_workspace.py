@@ -246,7 +246,17 @@ def test_observatory_graph_links_the_recorded_observation_trigger(database: str)
             """SELECT event_type,causation_id FROM domain_event WHERE (project_id,id)=(%s,%s)""",
             (case.ctx.project, due),
         ).fetchone() == ("ObservationWindow.Due", created)
-    result = Observatory(database).read(case.ctx.project, "live", None, goal.id, 0)
+        db.execute(
+            """INSERT INTO decision_template VALUES (%s,%s,false,'{}','{}',ARRAY['observe'],
+            false,'material@1','store@1',%s,NULL)""",
+            (case.ctx.project, case.template, case.policy),
+        )
+        intent = db.execute(
+            "SELECT id FROM research_intent WHERE project_id=%s AND package->>'window_event'=%s",
+            (case.ctx.project, str(due)),
+        ).fetchall()[0][0]
+    display = Observatory(database)
+    result = display.read(case.ctx.project, "live", None, goal.id, 0)
     nodes = {row["ref"]: row for row in result["process"]["nodes"]}
     assert nodes[due]["kind"] == "observation_window"
     assert (
@@ -259,6 +269,23 @@ def test_observatory_graph_links_the_recorded_observation_trigger(database: str)
         )
         in result["process"]["edges"]
     )
+    decisions = PostgresDecisions(database)
+    for revision, duplicate in enumerate((False, False, True)):
+        decisions.record_observation(
+            next_command(case.ctx, revision),
+            intent,
+            cell.source,
+            (),
+            "coverage",
+            "unknown",
+            duplicate=duplicate,
+        )
+        expected = (0, "waiting") if duplicate else (1, "observed")
+        coverage = display.read(case.ctx.project, "coverage", due, None, 0)["items"][0]
+        graph = display.read(case.ctx.project, "live", None, goal.id, 0)["process"]
+        window = next(node for node in graph["nodes"] if node["ref"] == due)
+        assert (coverage["details"]["observations"], coverage["state"]) == expected
+        assert (window["details"]["observations"], window["state"]) == expected
 
 
 @pytest.fixture

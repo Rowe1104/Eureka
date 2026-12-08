@@ -231,11 +231,15 @@ _STRATEGIES = """
 _COVERAGE = """
     SELECT d.event_id AS id,w.subject_config,w.subject_version,w.window_key,
         w.due_at,p.baseline_type AS task_type,
-        (SELECT count(*) FROM research_intent i JOIN decision_observation o
-           ON (o.project_id,o.intent_id)=(i.project_id,i.id)
+        (SELECT count(DISTINCT observation.event_id) FROM research_intent i
+           JOIN LATERAL (
+               SELECT o.event_id,o.duplicate FROM decision_observation o
+               JOIN decision_sources visible ON visible.id=o.source_id
+               WHERE (o.project_id,o.intent_id)=(i.project_id,i.id)
+               ORDER BY o.revision DESC LIMIT 1
+           ) observation ON NOT observation.duplicate
            WHERE i.project_id=d.project_id AND i.goal_id=d.goal_id
-              AND i.package->>'window_event'=d.event_id::text AND NOT o.duplicate
-              AND NOT EXISTS (SELECT FROM protected x WHERE x.ref=o.source_id)) AS observations
+              AND i.package->>'window_event'=d.event_id::text) AS observations
     FROM due_window d JOIN planned_window w USING (project_id,goal_id,subject_config,window_key)
     JOIN research_goal g ON (g.project_id,g.id)=(d.project_id,d.goal_id)
     JOIN research_pack p ON (p.project_id,p.id)=(g.project_id,g.pack_id)
