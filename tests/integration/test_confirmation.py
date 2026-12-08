@@ -483,7 +483,7 @@ def run_confirmation(
         with psycopg.connect(database) as db:
             assert db.execute(
                 "SELECT version_num,to_regclass('arp_consent') IS NOT NULL FROM alembic_version"
-            ).fetchone() == ("m023_orca_turn", True)
+            ).fetchone() == ("m024_arp_activity", True)
         arc["objects"][arc["plan"]["effect_rule_ref"]]["effect_bp"] = 9999
         arc["miss_credit_bp"] = 5000
         new = uuid4()

@@ -21,6 +21,8 @@ cd apps/web && npm ci && npm run format:check && npm run lint && npm run typeche
 
 ## 正常私有业务宿主
 
+访问 `http://127.0.0.1:$WEB_PORT/` 可查看研究直播与 Agent 状态，`/research` 提供研究列表、详情和治理状态。`GET /display` 是匿名只读展示入口，旧 Studio 深链重定向到主站。仍可在隔离测试中使用私有访问码对账原 `POST /workspace` 接口；执行、预算、授权和发布治理命令沿用原凭据。展示契约见 [Observatory](standards/contracts/observatory-display.md)。
+
 使用一个新的 Compose 项目名和独立本地卷。此入口运行内置的合成计数项目，提供一个只读/审查操作员、一个普通任务授权主体以及独立的扫描身份。完整测试栈继续使用原开发入口。以下命令在 Linux、macOS 或 WSL 的 POSIX shell 中执行，Docker Compose 须支持覆盖文件的 `!reset`。
 
 ```bash
@@ -58,7 +60,7 @@ export ARP_ORIGIN=https://127.0.0.1:18443 ARP_OBJECTS=https://127.0.0.1:18444
 curl --cacert "$ARP_CA" "$ARP_ORIGIN/readyz"
 ```
 
-在 `http://127.0.0.1:3000/studio` 输入 `browser-code`，验证实际项目时间线、运行和预算可见。打开 `https://127.0.0.1:18443/participate`，核对合成范围，输入 `owner-token`，批准一次并保存 `handoff.json`。从已安装项目的 Python 3.12 环境执行以下步骤。`list` 可能需要等一个决策扫描周期，领取时使用 `list` 返回的 `task_id`。
+在 `http://127.0.0.1:3000/research` 核对项目时间线、运行和预算概览。打开 `https://127.0.0.1:18443/participate`，核对合成范围，输入 `owner-token`，批准一次并保存 `handoff.json`。从已安装项目的 Python 3.12 环境执行以下步骤。`list` 可能需要等一个决策扫描周期，领取时使用 `list` 返回的 `task_id`。
 
 ```bash
 chmod 600 "$ARP_STATE/handoff.json"

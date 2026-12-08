@@ -31,6 +31,7 @@ from eureka.arp_evidence import OfflineEvidence, StaffCredential
 from eureka.arp_offline import create_offline_apps
 from eureka.dare.arp import OfflineARP
 from eureka.dare.arp_access import Enrollment, digest
+from eureka.dare.display import Observatory
 from eureka.dare.domain.authority import Rejected, Scope
 from eureka.dare.domain.materials import MaterialObject
 from eureka.dare.materials import MaterialStore
@@ -258,6 +259,7 @@ def create_private_apps(
         deployment.ledger,
         c.arp_key.get_secret_value(),
         frozenset({"fixture"}),
+        record_activity=True,
     )
     staff_token = c.staff_token.get_secret_value()
     staff = (
@@ -309,6 +311,7 @@ def create_private_apps(
         identities,
         participation_url=None if synthetic_preview else f"{origin}/participate",
         synthetic_preview=synthetic_preview,
+        observatory=Observatory(deployment.connections.pg),
     )
     for app in (api, storage, workspace):
         app.add_api_route("/healthz", health)

@@ -50,16 +50,32 @@ async function checkWebEntry(t, mode) {
     "network",
     "participate",
     "about",
-    "studio",
+    "research/projects",
+    "research/knowledge",
+    "research/foundation",
+    "research/methods",
   ]) {
     const page = await fetch(`${origin}/${route}`);
     assert.equal(page.status, 200, route);
     const html = await page.text();
     assert.match(html, /id="main-content"/);
-    assert.equal(/type="password"/.test(html), route === "studio", route);
-    if (["explore", "discoveries", "research"].includes(route))
-      assert.match(html, /Public research data is not connected/);
+    assert.doesNotMatch(html, /type="password"/, route);
   }
+  for (const [old, next] of [
+    ["studio", "research"],
+    ["studio/knowledge", "research/knowledge"],
+    ["studio/methods", "research/methods"],
+    ["studio/research_foundation", "research/foundation"],
+  ]) {
+    const response = await fetch(`${origin}/${old}`, { redirect: "manual" });
+    assert.equal(response.status, 308, old);
+    assert.equal(response.headers.get("location"), "/" + next, old);
+  }
+  const display = await fetch(origin + "/display");
+  assert.equal(display.status, 503);
+  assert.match(display.headers.get("cache-control"), /no-store/);
+  const mutation = await fetch(origin + "/display", { method: "POST" });
+  assert.equal(mutation.status, 405);
   for (const [source, credential, status] of [
     [origin.replace("http:", "https:"), "Bearer test-only", 403],
     [origin, "", 401],

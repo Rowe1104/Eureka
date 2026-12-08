@@ -107,7 +107,7 @@ check_studio_assets() {
   "${test_stack[@]}" exec -T web node --input-type=module <<'JS'
 import assert from "node:assert/strict";
 const origin = "http://127.0.0.1:3000";
-const page = await fetch(origin + "/studio", {signal: AbortSignal.timeout(5000)});
+  const page = await fetch(origin + "/research", {signal: AbortSignal.timeout(5000)});
 assert.equal(page.status, 200);
 const styles = [...(await page.text()).matchAll(/href="(\/_next\/static\/[^"]+\.css(?:\?[^"]*)?)"/g)];
 assert.ok(styles.length, "Studio returned no stylesheet");
@@ -117,7 +117,7 @@ for (const url of new Set(styles.map(match => match[1]))) {
   assert.match(response.headers.get("content-type") ?? "", /^text\/css/);
   assert.ok((await response.text()).trim().length);
 }
-console.log("Studio HTTP 200; served", styles.length, "stylesheet references");
+console.log("Research HTTP 200; served", styles.length, "stylesheet references");
 JS
 }
 

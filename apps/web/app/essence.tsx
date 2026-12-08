@@ -84,21 +84,18 @@ export function Essence({ children }: { children: ReactNode }) {
     return prefs.language === "en" ? en : zh;
   }
   const links = (mobile: boolean) =>
-    [
-      ...top,
-      ...(mobile ? (["methods", "participate", "studio"] as const) : []),
-    ].map((s) => (
-      <Link
-        key={s}
-        aria-current={path === "/" + s ? "page" : undefined}
-        href={"/" + s}
-        onClick={() => setMenu(false)}
-      >
-        {s === "studio"
-          ? t("Private Studio", "私有科研空间")
-          : t(sections[s][0], sections[s][1])}
-      </Link>
-    ));
+    [...top, ...(mobile ? (["methods", "participate"] as const) : [])].map(
+      (s) => (
+        <Link
+          key={s}
+          aria-current={path === "/" + s ? "page" : undefined}
+          href={"/" + s}
+          onClick={() => setMenu(false)}
+        >
+          {t(sections[s][0], sections[s][1])}
+        </Link>
+      ),
+    );
   return (
     <Context.Provider
       value={{
@@ -151,9 +148,6 @@ export function Essence({ children }: { children: ReactNode }) {
           <Link className="join outline" href="/participate">
             {t("Participate", "参与")} ↗
           </Link>
-          <Link className="studio-link" href="/studio">
-            Studio
-          </Link>
           <button
             ref={trigger}
             className="menu-toggle"
@@ -183,7 +177,7 @@ export function Essence({ children }: { children: ReactNode }) {
         <nav aria-label={t("Footer", "页脚")}>
           <Link href="/methods">{t(...sections.methods)}</Link>
           <Link href="/about">{t(...sections.about)}</Link>
-          <Link href="/studio">{t("Private Studio", "私有科研空间")}</Link>
+          <Link href="/research">{t(...sections.research)}</Link>
         </nav>
       </footer>
     </Context.Provider>

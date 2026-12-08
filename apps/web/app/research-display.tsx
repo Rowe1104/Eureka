@@ -1,0 +1,500 @@
+"use client";
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import {
+  agentStates,
+  catalog,
+  DisplayError,
+  isCatalogView,
+  legacyViews,
+  readDisplay,
+  type AgentCounts,
+  type CatalogView,
+  type Entry,
+  type Snapshot,
+} from "./display-data";
+import { useEssence } from "./essence";
+import "./research-display.css";
+
+type Copy = Record<string, [string, string]>;
+
+const kinds: Copy = {
+  "Task.Created": ["Task created", "已创建任务"],
+  "Task.Ready": ["Task ready", "任务就绪"],
+  "Task.Claimed": ["Agent claimed a task", "Agent 已领取任务"],
+  "Task.Started": ["Agent started a run", "Agent 已开始执行"],
+  "Task.Submitted": ["Result submitted", "结果已提交"],
+  "Task.Completed": ["Result accepted", "结果已验收"],
+  "Task.Rejected": ["Result rejected", "结果被拒绝"],
+  "Task.Cancelled": ["Task cancelled", "任务已取消"],
+  "Task.Failed": ["Run failed", "执行失败"],
+  "Task.RetryScheduled": ["Retry scheduled", "已安排重试"],
+  "Task.ValidationStarted": ["Validation started", "已开始验证"],
+  goal: ["Research goal", "研究目标"],
+  program: ["Research program", "研究计划"],
+  research_unit: ["Research question", "研究问题"],
+  context_manifest: ["Research context", "研究上下文"],
+  mechanism_hypothesis: ["Mechanism hypothesis", "机制假设"],
+  hypothesis_review: ["Hypothesis review", "假设审查"],
+  experiment_plan: ["Experiment plan", "实验方案"],
+  research_manifest: ["Frozen research manifest", "冻结研究清单"],
+  evidence_profile: ["Evidence requirements", "证据要求"],
+  research_finding: ["Research finding", "研究成果"],
+  receipt: ["Execution receipt", "执行回执"],
+  judgment: ["Research judgment", "研究判断"],
+  analysis: ["Analysis", "分析"],
+  task: ["Research task", "科研任务"],
+  decision: ["Research decision", "研究决策"],
+  decision_round: ["Decision round", "决策轮次"],
+  knowledge: ["Knowledge revision", "知识修订"],
+  observation_window: ["Observation window", "观测窗口"],
+  research_protocol: ["Research protocol", "科研协议"],
+  confirmation_protocol: ["Blinded confirmation protocol", "盲评确认协议"],
+  configured_method: ["Configured method", "已配置方法"],
+  method_candidate: ["Method candidate", "候选方法"],
+  strategy: ["Research strategy", "科研策略"],
+};
+
+const states: Copy = {
+  waiting: ["Waiting", "等待"],
+  recorded: ["Recorded", "已记录"],
+  frozen: ["Frozen", "已冻结"],
+  candidate: ["Candidate", "候选"],
+  rejected: ["Rejected", "已拒绝"],
+  failed: ["Failed", "失败"],
+  withdrawn: ["Withdrawn", "已撤回"],
+  retracted: ["Retracted", "已撤回"],
+  superseded: ["Superseded", "已替代"],
+  pending_review: ["Pending review", "待审"],
+  review_required: ["Review required", "需重新审查"],
+  review_rejected: ["Review rejected", "审查未通过"],
+  published: ["Published", "已发布"],
+  reviewed: ["Reviewed", "已审查"],
+  retain: ["Retained", "保留"],
+  revise: ["Needs revision", "需修订"],
+  reject: ["Rejected", "已拒绝"],
+  wait: ["Waiting", "等待"],
+  open: ["Open", "进行中"],
+  paused: ["Paused", "已暂停"],
+  pending: ["Pending", "待处理"],
+  selected: ["Selected", "已选择"],
+  ready: ["Ready", "就绪"],
+  created: ["Created", "已创建"],
+  claimed: ["Claimed", "已认领"],
+  leased: ["Leased", "已认领"],
+  running: ["Running", "执行中"],
+  working: ["Working", "工作中"],
+  submitted: ["Awaiting validation", "等待验证"],
+  validating: ["Validating", "验证中"],
+  accepted: ["Accepted", "已验收"],
+  cancelled: ["Cancelled", "已取消"],
+  retry: ["Waiting to retry", "等待重试"],
+  sealed: ["Blind materials sealed", "盲评材料封存"],
+  active: ["Active", "已生效"],
+  configured: ["Configured", "已配置"],
+  historical: ["Historical", "历史版本"],
+  compiled: ["Compiled", "已编译"],
+  missing_method: ["Waiting for method", "等待方法"],
+  missing_budget: ["Waiting for budget", "等待预算"],
+  needs_discriminator: ["Waiting for a discriminating test", "等待区分性检验"],
+  dependency_blocked: ["Waiting for dependencies", "等待依赖"],
+  freeze_required: ["Waiting for freeze", "等待冻结"],
+  supports: ["Supports", "支持"],
+  challenges: ["Challenges", "挑战"],
+  inconclusive: ["Inconclusive", "结论未定"],
+};
+
+function useLabels() {
+  const { t, language } = useEssence();
+  const label = (copy: Copy, value: string) => {
+    const translation = copy[value];
+    return translation ? t(...translation) : value.replaceAll("_", " ");
+  };
+  return {
+    kind: (value: string) => label(kinds, value),
+    state: (value: string) => label(states, value.toLowerCase()),
+    time: (value: string) =>
+      new Intl.DateTimeFormat(language, {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      }).format(new Date(value)),
+  };
+}
+
+function AgentBar({ counts }: { counts?: AgentCounts }) {
+  const { t } = useEssence();
+  return (
+    <div className="agent-bar" aria-label={t("Agent status", "Agent 状态")}>
+      <Link href="/research/agents">{t("Research Agents", "研究 Agent")}</Link>
+      <dl>
+        {Object.entries(agentStates).map(([state, title]) => (
+          <div key={state} data-agent-state={state}>
+            <dt>{t(title[0], title[1])}</dt>
+            <dd>{counts?.[state as keyof AgentCounts] ?? "—"}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+function detailHref(view: CatalogView | "live", row: Entry) {
+  if (view === "live" || view === "timeline") {
+    if (row.kind.startsWith("Task.")) view = "events";
+    else if (row.kind === "judgment") view = "publications";
+    else if (row.kind === "receipt") view = "receipts";
+    else if (row.goal_ref) view = "foundation";
+    else view = "evidence";
+  }
+  return `/research/${view}/${row.ref}`;
+}
+
+function EntryList({
+  rows,
+  view,
+}: {
+  rows: Entry[];
+  view: CatalogView | "live";
+}) {
+  const { t } = useEssence();
+  const { kind, state, time } = useLabels();
+  if (!rows.length)
+    return (
+      <p className="display-empty">
+        {t("No research records yet.", "暂无研究记录。")}
+      </p>
+    );
+  return (
+    <ol className="display-entries">
+      {rows.map((row) => (
+        <li key={row.kind + ":" + row.ref}>
+          {row.at && <time dateTime={row.at}>{time(row.at)}</time>}
+          <div>
+            <Link href={detailHref(view, row)}>{kind(row.kind)}</Link>
+            {row.result && <p>{state(row.result)}</p>}
+          </div>
+          <span className="display-state" data-state={row.state}>
+            {state(row.state)}
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+export function LiveResearch() {
+  const { t } = useEssence();
+  const { time } = useLabels();
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [offline, setOffline] = useState(false);
+  useEffect(() => {
+    const session = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let active = false;
+    async function poll() {
+      if (active || session.signal.aborted) return;
+      clearTimeout(timer);
+      active = true;
+      try {
+        const data = await readDisplay("live", session.signal);
+        if (session.signal.aborted) return;
+        setSnapshot(data);
+        setOffline(false);
+      } catch {
+        if (session.signal.aborted) return;
+        setSnapshot(undefined);
+        setOffline(true);
+      } finally {
+        active = false;
+        if (!session.signal.aborted) timer = setTimeout(poll, 4000);
+      }
+    }
+    function disconnected() {
+      setSnapshot(undefined);
+      setOffline(true);
+    }
+    void poll();
+    window.addEventListener("online", poll);
+    window.addEventListener("offline", disconnected);
+    return () => {
+      session.abort();
+      clearTimeout(timer);
+      window.removeEventListener("online", poll);
+      window.removeEventListener("offline", disconnected);
+    };
+  }, []);
+  return (
+    <section className="wrap live-research" aria-labelledby="live-title">
+      <AgentBar counts={snapshot?.agents} />
+      <div className="live-header">
+        <div>
+          <h2 id="live-title">{t("Research live", "研究直播")}</h2>
+          <p className="live-connection" role="status">
+            <span data-connected={Boolean(snapshot)} aria-hidden="true" />
+            {offline
+              ? t("Disconnected · retrying", "直播已断线，正在重连")
+              : snapshot
+                ? `${t("Connected", "已连接")} · ${time(snapshot.as_of)}`
+                : t("Connecting…", "正在连接…")}
+          </p>
+        </div>
+        <Link href="/research/timeline">
+          {t("Research timeline", "研究时间线")} →
+        </Link>
+      </div>
+      {snapshot && <EntryList rows={snapshot.items.slice(0, 6)} view="live" />}
+    </section>
+  );
+}
+
+const groups: [string, string, CatalogView[]][] = [
+  [
+    "Research",
+    "研究",
+    [
+      "projects",
+      "goals",
+      "foundation",
+      "receipts",
+      "timeline",
+      "events",
+      "decisions",
+      "rounds",
+    ],
+  ],
+  [
+    "Evidence",
+    "证据",
+    ["evidence", "coverage", "knowledge", "publications", "methods"],
+  ],
+  [
+    "Activity",
+    "运行",
+    ["tasks", "operations", "diagnostics", "budget", "executors", "agents"],
+  ],
+];
+
+export function ResearchIndex() {
+  const { t } = useEssence();
+  useEffect(() => {
+    const oldView = window.location.hash.slice(1);
+    if (Object.hasOwn(legacyViews, oldView))
+      window.location.replace("/research/" + legacyViews[oldView]);
+  }, []);
+  return (
+    <article className="wrap public-page research-catalog">
+      <h1>{t("Research", "研究")}</h1>
+      <p className="lede">
+        {t(
+          "Follow research from question to evidence.",
+          "沿着问题、决策和证据查看科研进展。",
+        )}
+      </p>
+      {groups.map(([en, zh, views]) => (
+        <section key={en} className="research-group">
+          <h2>{t(en, zh)}</h2>
+          <ul>
+            {views.map((view) => (
+              <li key={view}>
+                <Link href={`/research/${view}`}>
+                  {t(catalog[view][0], catalog[view][1])} →
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </article>
+  );
+}
+
+function EntryDetail({ row }: { row: Entry }) {
+  const { t } = useEssence();
+  const { kind, time, state } = useLabels();
+  return (
+    <section className="display-detail">
+      <h2>{kind(row.kind)}</h2>
+      <dl>
+        <dt>{t("Status", "状态")}</dt>
+        <dd>{state(row.state)}</dd>
+        {row.at && (
+          <>
+            <dt>{t("Recorded", "记录时间")}</dt>
+            <dd>
+              <time dateTime={row.at}>{time(row.at)}</time>
+            </dd>
+          </>
+        )}
+        {row.result && (
+          <>
+            <dt>{t("Visible result", "可见结果")}</dt>
+            <dd>{state(row.result)}</dd>
+          </>
+        )}
+        <dt>{t("Record reference", "记录引用")}</dt>
+        <dd>
+          <code>{row.ref}</code>
+        </dd>
+        {row.revision && (
+          <>
+            <dt>{t("Version", "版本")}</dt>
+            <dd>{row.revision}</dd>
+          </>
+        )}
+      </dl>
+      {row.related_view &&
+        row.related_ref &&
+        isCatalogView(row.related_view) && (
+          <Link href={`/research/${row.related_view}/${row.related_ref}`}>
+            {t(catalog[row.related_view][0], catalog[row.related_view][1])} →
+          </Link>
+        )}
+      {row.kind === "goal" && (
+        <p>
+          <Link href={`/research/foundation?goal=${row.ref}`}>
+            {t("Research versions for this goal", "该目标的研究版本")} →
+          </Link>
+        </p>
+      )}
+      {row.kind === "research_manifest" && (
+        <p>
+          <Link href={`/research/receipts?goal=${row.goal_ref ?? ""}`}>
+            {t("Run receipts for this goal", "该目标的运行回执")} →
+          </Link>
+        </p>
+      )}
+    </section>
+  );
+}
+
+const countLabels: Copy = {
+  accounts: ["Configured accounts", "已配置账户"],
+  waiting: ["Waiting tasks", "等待任务"],
+  validating: ["Awaiting validation", "等待验证"],
+  failed: ["Failed or rejected tasks", "失败或被拒绝的任务"],
+};
+
+export function DisplayPage({
+  view,
+  ref,
+  goal,
+}: {
+  view: CatalogView;
+  ref?: string;
+  goal?: string;
+}) {
+  const { t } = useEssence();
+  const { time, state } = useLabels();
+  const [offset, setOffset] = useState(0);
+  const [request, setRequest] = useState(0);
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [error, setError] = useState<number>();
+  useEffect(() => {
+    const session = new AbortController();
+    readDisplay(view, session.signal, {
+      ref: view === "projects" ? undefined : ref,
+      goal,
+      offset,
+    })
+      .then((data) => {
+        if (session.signal.aborted) return;
+        if (view === "projects" && ref && data.project_ref !== ref)
+          setError(404);
+        else setSnapshot(data);
+      })
+      .catch((e: unknown) => {
+        if (!session.signal.aborted)
+          setError(e instanceof DisplayError ? e.status : 503);
+      });
+    return () => session.abort();
+  }, [view, ref, goal, offset, request]);
+  function load(next: number) {
+    setSnapshot(undefined);
+    setError(undefined);
+    setOffset(next);
+    setRequest((value) => value + 1);
+  }
+  return (
+    <article className="wrap public-page research-catalog">
+      <Link href={ref ? `/research/${view}` : "/research"}>
+        ← {ref ? t(catalog[view][0], catalog[view][1]) : t("Research", "研究")}
+      </Link>
+      <h1>{t(catalog[view][0], catalog[view][1])}</h1>
+      {error !== undefined ? (
+        <p role="status">
+          {error === 404
+            ? t("Research record unavailable.", "此研究记录不可用。")
+            : t("Research data disconnected.", "研究数据已断线。")}
+          {error !== 404 && (
+            <button onClick={() => load(offset)}>{t("Retry", "重试")}</button>
+          )}
+        </p>
+      ) : snapshot ? (
+        <>
+          <p className="display-asof">
+            {t("Updated", "更新时间")} ·{" "}
+            <time dateTime={snapshot.as_of}>{time(snapshot.as_of)}</time>
+          </p>
+          {view === "projects" && (
+            <section className="display-detail">
+              <h2>{t("Research project", "研究项目")}</h2>
+              <p>{state(snapshot.project_state)}</p>
+              {ref ? (
+                <>
+                  <p>
+                    <code>{snapshot.project_ref}</code>
+                  </p>
+                  <Link href="/research/goals">{t(...catalog.goals)} →</Link>
+                </>
+              ) : (
+                <Link href={`/research/projects/${snapshot.project_ref}`}>
+                  {t("Project details", "项目详情")} →
+                </Link>
+              )}
+            </section>
+          )}
+          {snapshot.agents && <AgentBar counts={snapshot.agents} />}
+          {snapshot.counts && (
+            <dl className="display-totals">
+              {Object.entries(snapshot.counts).map(([key, value]) => (
+                <div key={key}>
+                  <dt>{t(...(countLabels[key] ?? [key, key]))}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {ref && snapshot.items[0] ? (
+            <EntryDetail row={snapshot.items[0]} />
+          ) : (
+            ![
+              "projects",
+              "agents",
+              "executors",
+              "operations",
+              "budget",
+            ].includes(view) && <EntryList rows={snapshot.items} view={view} />
+          )}
+          {(offset > 0 || snapshot.next_offset !== null) && (
+            <nav className="display-pagination" aria-label={t("Pages", "分页")}>
+              {offset > 0 && (
+                <button onClick={() => load(Math.max(0, offset - 24))}>
+                  {t("Previous", "上一页")}
+                </button>
+              )}
+              {snapshot.next_offset !== null && (
+                <button onClick={() => load(snapshot.next_offset!)}>
+                  {t("Next", "下一页")}
+                </button>
+              )}
+            </nav>
+          )}
+        </>
+      ) : (
+        <p role="status">
+          {t("Reading research records…", "正在读取研究记录…")}
+        </p>
+      )}
+    </article>
+  );
+}

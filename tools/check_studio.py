@@ -236,16 +236,24 @@ def main(scenario: str) -> None:
     assert review["record"]["decision"] == "reject"
     assert workspace("review", **body) == review
     workspace("review", 409, **{**body, "reason": "Different input with original command ID"})
-    for route in ("/explore", "/discoveries", "/research"):
+    for route in ("/explore", "/discoveries", "/research", "/studio/knowledge"):
         public = request(origin + route)
-        assert b"Public research data is not connected" in public and ref.encode() not in public
+        assert b'type="password"' not in public and ref.encode() not in public
         assert all(item["revision_ref"].encode() not in public for item in knowledge)
-    private_entry = request(origin + "/studio/knowledge")
-    assert all(item["revision_ref"].encode() not in private_entry for item in knowledge)
+    shown = json.loads(request(origin + "/display?view=publications&ref=" + ref))
+    assert shown["project_ref"] == project
+    (item,) = shown["items"]
+    assert item["ref"] == ref and item["state"] == "review_rejected" and item["result"] is None
+    for record in knowledge:
+        path = origin + "/display?view=knowledge&ref=" + record["revision_ref"]
+        anonymous = json.loads(request(path))
+        (item,) = anonymous["items"]
+        assert item["ref"] == record["revision_ref"]
+        assert "summary" not in item and "source_refs" not in item
     print(
         f"M3 Studio normal project={project} pages={len(rows)}/{first['total']} "
         f"selected={len(selected)} judgment={ref} review={review['review_ref']} "
-        "independent_units=1 action=2 world_tick=2 public_empty=true"
+        "independent_units=1 action=2 world_tick=2 anonymous_display=true"
     )
 
 

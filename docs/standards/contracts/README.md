@@ -5,6 +5,7 @@
 | 文件 | 用途 | 版本 |
 | --- | --- | --- |
 | [openapi.yaml](openapi.yaml) | 公共 ARP/研究接口（OpenAPI 3.1） | 1.0.0 / ARP 1.0 |
+| [Observatory 展示](observatory-display.md) | 主站匿名只读展示、深链与在线判定 | Item 138 |
 | [event-envelope.schema.json](event-envelope.schema.json) | 唯一 DARE 事件信封 | 1.0 |
 | [event-registry.json](event-registry.json) | 事件类型、订阅与扫描 | 1.0 |
 | [kernel-state-machines.json](kernel-state-machines.json) | 核心聚合状态及守卫 | 1.0 |

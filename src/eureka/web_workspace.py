@@ -6,6 +6,7 @@ from uuid import UUID
 
 import psycopg
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -14,6 +15,7 @@ from eureka.arp_evidence import OfflineEvidence
 from eureka.arp_offline import bounded, decode, error, header
 from eureka.dare.arp import Call, OfflineARP
 from eureka.dare.arp_access import Fields, digest
+from eureka.dare.display import DisplayView, Observatory
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.executor_resources import ResourceChange
 from eureka.governance import Governance
@@ -101,6 +103,14 @@ class ExecutorEdit(BaseModel):
 _SCREEN = TypeAdapter(Screen | ExecutorEdit)
 
 
+class DisplayQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    view: DisplayView = "live"
+    ref: UUID | None = None
+    goal: UUID | None = None
+    offset: int = Field(default=0, ge=0, le=100_000)
+
+
 def _browser_numbers(value: object) -> object:
     # Preserve PostgreSQL bigint quantities exactly through JavaScript's JSON parser.
     if isinstance(value, int) and abs(value) > 2**53 - 1:
@@ -121,6 +131,7 @@ def create_workspace(
     *,
     participation_url: str | None = None,
     synthetic_preview: bool = False,
+    observatory: Observatory | None = None,
 ) -> FastAPI:
     project = reads.project
     roster = {identity.access_digest: identity for identity in identities}
@@ -134,6 +145,28 @@ def create_workspace(
     ):
         raise ValueError("A workspace requires one project and distinct browser credentials")
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    @app.get("/display")
+    def display(request: Request) -> JSONResponse:
+        if observatory is None:
+            return error(Rejected("unavailable"))
+        try:
+            query = dict(request.query_params)
+            if len(request.url.query) > 256 or len(query) != len(
+                request.query_params.multi_items()
+            ):
+                raise Rejected("bad_request")
+            params = DisplayQuery.model_validate(query)
+            if params.ref is not None and params.offset:
+                raise Rejected("bad_request")
+            result = observatory.read(project, params.view, params.ref, params.goal, params.offset)
+            return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
+        except ValidationError:
+            return error(Rejected("bad_request"))
+        except Rejected as exc:
+            return error(exc)
+        except (psycopg.OperationalError, OSError):
+            return error(Rejected("unavailable"))
 
     def render(screen: Screen | ExecutorEdit, identity: BrowserIdentity) -> Fields:
         view, token = screen.view, identity.bearer
