@@ -236,11 +236,15 @@ def manifest_digest(
     method_trial: bool = False,
     mechanism: bool = False,
     agenda_goal: str | None = None,
+    agenda_rounds: int = 1,
 ) -> str:
     if mechanism and study is not None:
         inputs: list[object] = ["counter-intervention@1", study.model_dump(), action_limit, RULES]
         if agenda_goal:
             inputs.extend([PLANNER, agenda_goal, TOTAL_RESOURCES])
+            # Preserve the original one-round manifest digest on existing installations.
+            if agenda_rounds != 1:
+                inputs.append({"agenda_rounds": agenda_rounds})
         return _digest(inputs)
     if failure_visibility:
         return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
@@ -265,6 +269,7 @@ def install_project(
     *,
     bounded_practice: bool = False,
     agenda_goal: str | None = None,
+    agenda_rounds: int = 1,
 ) -> UUID:
     manager = config.context("manager", "create project")
     project = manager.project
@@ -298,6 +303,7 @@ def install_project(
                 method_trial=method_trial,
                 mechanism=mechanism,
                 agenda_goal=agenda_goal,
+                agenda_rounds=agenda_rounds,
             ),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
@@ -348,6 +354,7 @@ def install_project(
             method_trial=method_trial,
             mechanism=mechanism,
             agenda_goal=agenda_goal,
+            agenda_rounds=agenda_rounds,
         )
     if bounded_goal is not None:
         from eureka.private_bounded_setup import install
@@ -464,7 +471,13 @@ def bootstrap(
     bounded_goal: str | None = None,
     bounded_practice: bool = False,
     agenda_goal: str | None = None,
+    agenda_rounds: int | None = None,
 ) -> UUID:
+    if agenda_rounds is not None and (
+        not agenda_goal or type(agenda_rounds) is not int or agenda_rounds not in (1, 2, 3)
+    ):
+        raise Rejected("invalid_agenda_rounds")
+    rounds = agenda_rounds or 1
     if agenda_goal is not None and (
         not 1 <= len(agenda_goal.strip()) <= 512
         or study is None
@@ -566,6 +579,7 @@ def bootstrap(
                     method_trial=method_trial,
                     mechanism=bool(agenda_goal),
                     agenda_goal=agenda_goal,
+                    agenda_rounds=rounds,
                 ),
             ):
                 raise Rejected("study_bootstrap_conflict")
@@ -612,6 +626,7 @@ def bootstrap(
             bounded_goal=bounded_goal,
             bounded_practice=bounded_practice,
             agenda_goal=agenda_goal,
+            agenda_rounds=rounds,
         )
         if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
@@ -641,6 +656,12 @@ def main() -> None:
         )
         mode.add_argument(
             "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
+        )
+        parser.add_argument(
+            "--agenda-rounds",
+            type=int,
+            choices=(1, 2, 3),
+            help="Freeze the number of offline counter panels at Development creation (default 1)",
         )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
         parser.add_argument(
@@ -675,6 +696,7 @@ def main() -> None:
             bounded_goal=args.bounded_goal,
             bounded_practice=args.bounded_practice,
             agenda_goal=args.agenda_counter_goal,
+            agenda_rounds=args.agenda_rounds,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:

@@ -357,3 +357,5 @@ python tools/run_agenda_turn.py CONTAINER_ID PROJECT_UUID RUN_UUID request.json 
 `request.json` 是 goal/sources 对象，`fixture-answer.json` 是绑定原请求的合成答案。每个 run 使用专属日志目录。中断后用原参数重入，只恢复原键已有的交付记录；无法确定发送结果时保持 UNKNOWN。
 
 Codex CLI 0.174.0 在禁用工具和显式重试后，一次 exec 仍可能产生多个推理 POST。其 turn/start 接口缺少能在派发前强制实施的总 token 和推理请求上限。订阅目的地因此返回 `codex_hard_meter_unavailable`。真实实跑依赖可验证的硬计量能力和新授权。旧 WP-04 发布文件只适用于原研究。
+
+新建 Development 项目时，在 `python -m eureka.private_bootstrap --study "$OBSERVATIONS" --agenda-counter-goal "$MISSION"` 后可加 `--agenda-rounds 1`、`2` 或 `3`，默认一轮。研究包仍按每轮 300 action、9750 world_tick 配置。初始项目账户分别为 300 / 18601、600 / 28351、900 / 38101（action / world_tick）。后两档每多一轮增加该轮的实际用量，末轮沿用原单轮的峰值预留余量。每轮可产生一个主实验和一次独立复验。轮数进入初建清单摘要，重复初始化时核对该摘要；改轮数须另建项目。

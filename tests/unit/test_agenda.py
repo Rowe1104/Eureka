@@ -10,6 +10,8 @@ import pytest
 
 from eureka.agenda import AgendaInput
 from eureka.agenda_counter import method_description
+from eureka.dare.domain.authority import Rejected
+from eureka.private_bootstrap import bootstrap
 
 
 @pytest.mark.parametrize(
@@ -68,3 +70,17 @@ def test_read_bound_codex_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         bridge.capture(workspace, thread, turn, "another prompt")
     with pytest.raises(ValueError, match="receipt unavailable"):
         bridge.capture(workspace, thread, uuid4(), prompt)
+
+
+@pytest.mark.parametrize("rounds", [0, 4, -1])
+def test_invalid_development_round_limit(rounds: int) -> None:
+    with pytest.raises(Rejected, match="invalid_agenda_rounds"):
+        bootstrap(agenda_goal="Synthetic mission", agenda_rounds=rounds)
+
+
+def test_round_limit_requires_agenda_development(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(Rejected, match="invalid_agenda_rounds"):
+        bootstrap(agenda_rounds=1)
+    monkeypatch.setenv("EUREKA_PRIVATE_PREVIEW", "1")
+    with pytest.raises(Rejected, match="invalid_agenda_counter_goal"):
+        bootstrap(agenda_goal="Synthetic mission", agenda_rounds=2)
