@@ -228,7 +228,7 @@ def create_private_apps(
     policy, _ = deployment.database_binding()
     project = c.ref("project")
     limits = dict(
-        max_tasks=1,
+        max_tasks=10,
         max_concurrent_tasks=1,
         max_runtime_seconds=60,
         max_actions=6,

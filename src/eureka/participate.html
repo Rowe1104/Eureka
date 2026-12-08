@@ -4,14 +4,39 @@
 <pre id="scope">@SCOPE@</pre>
 <p><label>本人测试凭证 <input type="password" id="owner" autocomplete="off"></label></p>
 <p><label>模式 <select id="mode"><option value="once">一次</option><option value="timed">限时</option></select></label>
-<label>有效分钟 <input id="minutes" type="number" min="1" max="60" value="10"></label></p>
+<label>有效分钟 <input id="minutes" type="number" min="1" max="60" value="10"></label>
+<label>任务上限 <input id="max_tasks" type="number" min="1" max="@MAX_TASKS@" value="1" disabled></label></p>
 <p><label><input type="checkbox" id="private">已确认浏览器将短票保存在仅本人可读、无同步的本地目录。</label></p>
 <button id="approve">确认授权并下载短票</button>
 <p><label>授权 ID <input id="grant" autocomplete="off"></label> <button id="withdraw">撤销授权</button></p>
 <output id="status" aria-live="polite"></output>
 <script>
 const el = id => document.getElementById(id);
+const baseScope = JSON.parse(el("scope").textContent);
+const maxTimedTasks = Math.max(1, Number(el("max_tasks").max) || 1);
 const intents = new Map();
+function syncScope() {
+  const mode = el("mode").value;
+  const input = el("max_tasks");
+  if (mode === "once") {
+    input.value = "1";
+    input.disabled = true;
+  } else {
+    input.disabled = false;
+    if (Number(input.value) < 1 || Number(input.value) > maxTimedTasks) input.value = String(maxTimedTasks);
+  }
+  const tasks = mode === "once" ? 1 : Number(input.value);
+  const view = {...baseScope, limits: {...baseScope.limits, max_tasks: Number.isInteger(tasks) && tasks >= 1 ? tasks : 1}};
+  if (mode === "once") view.limits.max_concurrent_tasks = 1;
+  el("scope").textContent = JSON.stringify(view, null, 2);
+}
+el("mode").onchange = () => {
+  if (el("mode").value === "timed" && Number(el("max_tasks").value) === 1 && maxTimedTasks > 1) {
+    el("max_tasks").value = String(maxTimedTasks);
+  }
+  syncScope();
+};
+el("max_tasks").oninput = syncScope;
 async function send(path, body, choice) {
   let pending = intents.get(path);
   if (!pending) {
@@ -31,10 +56,16 @@ el("approve").onclick = async () => {
     if (!el("private").checked) throw Error("请先确认私密保存位置。");
     const minutes = Number(el("minutes").value);
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw Error("授权时间为 1–60 分钟。");
-    const body = JSON.parse(el("scope").textContent);
-    body.mode = el("mode").value;
+    const mode = el("mode").value;
+    const maxTasks = mode === "once" ? 1 : Number(el("max_tasks").value);
+    if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > maxTimedTasks) {
+      throw Error("任务上限为 1–" + maxTimedTasks + "。");
+    }
+    const body = {...baseScope, limits: {...baseScope.limits, max_tasks: maxTasks}};
+    if (mode === "once") body.limits.max_concurrent_tasks = 1;
+    body.mode = mode;
     body.expires_at = new Date(Date.now() + minutes*60000).toISOString();
-    const r = await send("/v1/authorizations/bootstrap", body, body.mode + "/" + minutes);
+    const r = await send("/v1/authorizations/bootstrap", body, body.mode + "/" + minutes + "/" + maxTasks);
     el("grant").value = r.authorization_id;
     const url = URL.createObjectURL(new Blob([JSON.stringify({...r, origin:location.origin})], {type:"application/json"}));
     const a = document.createElement("a"); a.download = "handoff.json"; a.href = url; a.click();

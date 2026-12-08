@@ -227,6 +227,7 @@ def create_offline_apps(
         "LIMITS": json.dumps(member.limits, ensure_ascii=False),
     }.items():
         guide = guide.replace("@" + name + "@", value)
+    max_timed_tasks = max(1, int(member.limits.get("max_tasks", 1)))
     scope = dict(
         project_id=str(member.owner.project),
         policy_version=str(member.policy),
@@ -245,6 +246,7 @@ def create_offline_apps(
         .with_name("participate.html")
         .read_text("utf-8")
         .replace("@SCOPE@", html.escape(json.dumps(scope, ensure_ascii=False, indent=2)))
+        .replace("@MAX_TASKS@", str(max_timed_tasks))
     )
 
     @api.get("/participate")
