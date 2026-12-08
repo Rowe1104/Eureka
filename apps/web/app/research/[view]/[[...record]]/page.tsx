@@ -7,24 +7,34 @@ export default async function ResearchRoute({
   searchParams,
 }: {
   params: Promise<{ view: string; record?: string[] }>;
-  searchParams: Promise<{ goal?: string | string[] }>;
+  searchParams: Promise<{
+    goal?: string | string[];
+    claim?: string | string[];
+    source?: string | string[];
+  }>;
 }) {
   const { view, record = [] } = await params;
-  const { goal } = await searchParams;
+  const { goal, claim, source } = await searchParams;
   const [ref] = record;
   if (
     !isCatalogView(view) ||
     record.length > 1 ||
     (ref && !isRef(ref)) ||
-    (goal !== undefined && (typeof goal !== "string" || !isRef(goal)))
+    (goal !== undefined && (typeof goal !== "string" || !isRef(goal))) ||
+    (claim &&
+      (view !== "knowledge" || typeof claim !== "string" || !isRef(claim))) ||
+    (source &&
+      (view !== "knowledge" || typeof source !== "string" || !isRef(source)))
   )
     notFound();
   return (
     <DisplayPage
-      key={[view, ref, goal].join(":")}
+      key={[view, ref, goal, claim, source].join(":")}
       view={view}
       ref={ref}
       goal={goal}
+      claim={claim || undefined}
+      source={source || undefined}
     />
   );
 }

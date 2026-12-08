@@ -59,6 +59,9 @@ export const agentStates = {
 } as const;
 
 export type AgentCounts = Record<keyof typeof agentStates, number>;
+export type DetailValue =
+  string | number | string[] | Array<Record<string, string>>;
+
 export type Entry = {
   ref: string;
   kind: string;
@@ -69,6 +72,8 @@ export type Entry = {
   related_view: string | null;
   goal_ref: string | null;
   result: string | null;
+  details: Record<string, DetailValue>;
+  links: { ref: string; view: CatalogView }[];
 };
 
 export type Snapshot = {
@@ -90,11 +95,25 @@ export class DisplayError extends Error {
 export async function readDisplay(
   view: CatalogView | "live",
   signal: AbortSignal,
-  { ref, goal, offset }: { ref?: string; goal?: string; offset?: number } = {},
+  {
+    ref,
+    goal,
+    offset,
+    claim,
+    source,
+  }: {
+    ref?: string;
+    goal?: string;
+    offset?: number;
+    claim?: string;
+    source?: string;
+  } = {},
 ): Promise<Snapshot> {
   const query = new URLSearchParams({ view });
   if (ref) query.set("ref", ref);
   if (goal) query.set("goal", goal);
+  if (claim) query.set("claim", claim);
+  if (source) query.set("source", source);
   if (offset) query.set("offset", String(offset));
   const response = await fetch("/display?" + query, {
     cache: "no-store",

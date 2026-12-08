@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   agentStates,
@@ -10,10 +11,12 @@ import {
   readDisplay,
   type AgentCounts,
   type CatalogView,
+  type DetailValue,
   type Entry,
   type Snapshot,
 } from "./display-data";
 import { useEssence } from "./essence";
+import { KnowledgeSearch } from "./knowledge";
 import "./research-display.css";
 
 type Copy = Record<string, [string, string]>;
@@ -31,6 +34,7 @@ const kinds: Copy = {
   "Task.RetryScheduled": ["Retry scheduled", "已安排重试"],
   "Task.ValidationStarted": ["Validation started", "已开始验证"],
   goal: ["Research goal", "研究目标"],
+  claim: ["Claim", "主张"],
   program: ["Research program", "研究计划"],
   research_unit: ["Research question", "研究问题"],
   context_manifest: ["Research context", "研究上下文"],
@@ -48,6 +52,7 @@ const kinds: Copy = {
   decision_round: ["Decision round", "决策轮次"],
   knowledge: ["Knowledge revision", "知识修订"],
   observation_window: ["Observation window", "观测窗口"],
+  budget_account: ["Budget account", "预算账户"],
   research_protocol: ["Research protocol", "科研协议"],
   confirmation_protocol: ["Blinded confirmation protocol", "盲评确认协议"],
   configured_method: ["Configured method", "已配置方法"],
@@ -102,6 +107,19 @@ const states: Copy = {
   supports: ["Supports", "支持"],
   challenges: ["Challenges", "挑战"],
   inconclusive: ["Inconclusive", "结论未定"],
+  observed: ["Observed", "已观测"],
+  negative: ["Negative result", "负结果"],
+  execution_failed: ["Execution failed", "执行失败"],
+  incomplete: ["Incomplete", "未完成"],
+  proposed: ["Proposed", "已提案"],
+  judged: ["Judged", "已判断"],
+  answered: ["Answered", "已回执"],
+  not_submitted: ["Awaiting submission", "等待提交"],
+  send_unknown: ["Submission unknown", "提交状态未知"],
+  timed_out: ["Timed out", "已超时"],
+  stopped: ["Stopped", "已停止"],
+  support: ["Supports", "支持"],
+  challenge: ["Challenges", "挑战"],
 };
 
 function useLabels() {
@@ -149,6 +167,123 @@ function detailHref(view: CatalogView | "live", row: Entry) {
   return `/research/${view}/${row.ref}`;
 }
 
+const fieldLabels: Copy = {
+  summary: ["Summary", "摘要"],
+  question: ["Research question", "研究问题"],
+  scope: ["Scope", "适用范围"],
+  claim_id: ["Claim", "主张"],
+  claim_revision: ["Claim revision", "主张修订"],
+  first_observed_at: ["First observed", "首次观测"],
+  proposal_reason: ["Proposal rationale", "提案依据"],
+  reason: ["Reason", "理由"],
+  mechanism: ["Mechanism", "机制"],
+  phenomenon: ["Phenomenon", "现象"],
+  prediction: ["Prediction", "预测"],
+  falsifier: ["Falsifier", "反驳条件"],
+  alternatives: ["Competing explanations", "竞争解释"],
+  comparisons: ["Candidate comparison", "候选对比"],
+  visible_summary: ["Context summary", "上下文摘要"],
+  outcome: ["Outcome", "结果"],
+  task_type: ["Task family", "任务族"],
+  task_state: ["Task state", "任务状态"],
+  observations: ["Registered observations", "已登记观测"],
+  unit_ref: ["Unit", "单位"],
+  limit: ["Limit", "额度"],
+  available: ["Available", "可用余额"],
+  spent: ["Spent", "已花费"],
+  held: ["Held", "已占用"],
+  unknown_held: ["Unknown within held", "占用中未结算"],
+  account_kind: ["Account type", "账户类型"],
+  window_ref: ["Window", "窗口"],
+  starts_at: ["Starts", "开始时间"],
+  ends_at: ["Ends", "结束时间"],
+  precision_digits: ["Decimal places", "小数位"],
+  protocol_ref: ["Protocol", "协议"],
+  strategy_version: ["Strategy revision", "策略修订"],
+  estimated_cost: ["Estimated cost", "预计成本"],
+  cost_units: ["Used units", "实际用量"],
+  cohort: ["Run group", "运行分组"],
+  planned_slots: ["Planned observations", "计划观测"],
+  received_slots: ["Recorded observations", "实际观测"],
+  effective_units: ["Effective units", "有效单位"],
+  aggregate_effect: ["Aggregate effect", "汇总效应"],
+};
+
+function titleFor(row: Entry) {
+  return (
+    row.details.question ??
+    row.details.visible_summary ??
+    row.details.mechanism ??
+    row.details.summary ??
+    row.details.protocol_ref
+  );
+}
+
+const listFields: Record<string, string[]> = {
+  budget_account: [
+    "unit_ref",
+    "limit",
+    "available",
+    "spent",
+    "held",
+    "unknown_held",
+  ],
+  decision: ["proposal_reason", "reason", "outcome"],
+  decision_round: ["ranker", "strategy_version", "cost_unit"],
+  knowledge: ["scope"],
+  observation_window: ["subject_config", "subject_version", "observations"],
+};
+
+function FactList({
+  fields,
+  keys,
+}: {
+  fields: Entry["details"];
+  keys?: string[];
+}) {
+  const { t } = useEssence();
+  const { time } = useLabels();
+  function describe(key: string, value: DetailValue) {
+    if (typeof value === "string" && key.endsWith("_at")) return time(value);
+    if (!Array.isArray(value)) return value;
+    if (key === "alternatives" || key === "comparisons")
+      return (
+        <ul>
+          {value.map((item, index) => (
+            <li key={index}>
+              {typeof item === "string"
+                ? item
+                : Object.entries(item)
+                    .map(([name, value]) => {
+                      const label = fieldLabels[name];
+                      return `${label ? t(label[0], label[1]) : name} ${value}`;
+                    })
+                    .join(" · ")}
+            </li>
+          ))}
+        </ul>
+      );
+    return value.join(" · ");
+  }
+  const present = (keys ?? Object.keys(fields)).filter((key) =>
+    Object.hasOwn(fields, key),
+  );
+  if (!present.length) return null;
+  return (
+    <dl className="display-facts">
+      {present.map((key) => {
+        const label = fieldLabels[key];
+        return (
+          <div key={key}>
+            <dt>{label ? t(label[0], label[1]) : key.replaceAll("_", " ")}</dt>
+            <dd>{describe(key, fields[key])}</dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
+
 function EntryList({
   rows,
   view,
@@ -170,7 +305,14 @@ function EntryList({
         <li key={row.kind + ":" + row.ref}>
           {row.at && <time dateTime={row.at}>{time(row.at)}</time>}
           <div>
-            <Link href={detailHref(view, row)}>{kind(row.kind)}</Link>
+            <Link href={detailHref(view, row)}>
+              {typeof titleFor(row) === "string"
+                ? String(titleFor(row))
+                : kind(row.kind)}
+            </Link>
+            {view !== "live" && listFields[row.kind] && (
+              <FactList fields={row.details} keys={listFields[row.kind]} />
+            )}
             {row.result && <p>{state(row.result)}</p>}
           </div>
           <span className="display-state" data-state={row.state}>
@@ -197,7 +339,7 @@ export function LiveResearch() {
       active = true;
       try {
         const data = await readDisplay("live", session.signal);
-        if (session.signal.aborted) return;
+        if (session.signal.aborted || !navigator.onLine) return;
         setSnapshot(data);
         setOffline(false);
       } catch {
@@ -234,9 +376,14 @@ export function LiveResearch() {
             {offline
               ? t("Disconnected · retrying", "直播已断线，正在重连")
               : snapshot
-                ? `${t("Connected", "已连接")} · ${time(snapshot.as_of)}`
+                ? t("Connected", "已连接")
                 : t("Connecting…", "正在连接…")}
           </p>
+          {snapshot && (
+            <time className="display-asof" dateTime={snapshot.as_of}>
+              {time(snapshot.as_of)}
+            </time>
+          )}
         </div>
         <Link href="/research/timeline">
           {t("Research timeline", "研究时间线")} →
@@ -313,7 +460,11 @@ function EntryDetail({ row }: { row: Entry }) {
   const { kind, time, state } = useLabels();
   return (
     <section className="display-detail">
-      <h2>{kind(row.kind)}</h2>
+      <h2>
+        {typeof titleFor(row) === "string"
+          ? String(titleFor(row))
+          : kind(row.kind)}
+      </h2>
       <dl>
         <dt>{t("Status", "状态")}</dt>
         <dd>{state(row.state)}</dd>
@@ -342,6 +493,7 @@ function EntryDetail({ row }: { row: Entry }) {
           </>
         )}
       </dl>
+      <FactList fields={row.details} />
       {row.related_view &&
         row.related_ref &&
         isCatalogView(row.related_view) && (
@@ -363,6 +515,23 @@ function EntryDetail({ row }: { row: Entry }) {
           </Link>
         </p>
       )}
+      {row.links.length > 0 && (
+        <section
+          className="display-links"
+          aria-label={t("Related records", "关联记录")}
+        >
+          <h3>{t("Related records", "关联记录")}</h3>
+          <ul>
+            {row.links.map(({ view, ref }) => (
+              <li key={view + ":" + ref}>
+                <Link href={`/research/${view}/${ref}`}>
+                  {t(catalog[view][0], catalog[view][1])} · <code>{ref}</code>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </section>
   );
 }
@@ -378,11 +547,16 @@ export function DisplayPage({
   view,
   ref,
   goal,
+  claim,
+  source,
 }: {
   view: CatalogView;
   ref?: string;
   goal?: string;
+  claim?: string;
+  source?: string;
 }) {
+  const router = useRouter();
   const { t } = useEssence();
   const { time, state } = useLabels();
   const [offset, setOffset] = useState(0);
@@ -392,9 +566,11 @@ export function DisplayPage({
   useEffect(() => {
     const session = new AbortController();
     readDisplay(view, session.signal, {
-      ref: view === "projects" ? undefined : ref,
+      ref,
       goal,
       offset,
+      claim,
+      source,
     })
       .then((data) => {
         if (session.signal.aborted) return;
@@ -407,7 +583,7 @@ export function DisplayPage({
           setError(e instanceof DisplayError ? e.status : 503);
       });
     return () => session.abort();
-  }, [view, ref, goal, offset, request]);
+  }, [view, ref, goal, offset, request, claim, source]);
   function load(next: number) {
     setSnapshot(undefined);
     setError(undefined);
@@ -420,6 +596,22 @@ export function DisplayPage({
         ← {ref ? t(catalog[view][0], catalog[view][1]) : t("Research", "研究")}
       </Link>
       <h1>{t(catalog[view][0], catalog[view][1])}</h1>
+      {view === "knowledge" && !ref && (
+        <KnowledgeSearch
+          filters={{ claim_ref: claim, source_ref: source }}
+          search={(filters) => {
+            const query = new URLSearchParams();
+            if (filters.claim_ref) query.set("claim", filters.claim_ref);
+            if (filters.source_ref) query.set("source", filters.source_ref);
+            router.push(
+              "/research/knowledge" + (query.size ? "?" + query : ""),
+            );
+          }}
+          history={(record) =>
+            router.push("/research/knowledge/" + encodeURIComponent(record))
+          }
+        />
+      )}
       {error !== undefined ? (
         <p role="status">
           {error === 404
@@ -467,13 +659,9 @@ export function DisplayPage({
           {ref && snapshot.items[0] ? (
             <EntryDetail row={snapshot.items[0]} />
           ) : (
-            ![
-              "projects",
-              "agents",
-              "executors",
-              "operations",
-              "budget",
-            ].includes(view) && <EntryList rows={snapshot.items} view={view} />
+            !["projects", "agents", "executors", "operations"].includes(
+              view,
+            ) && <EntryList rows={snapshot.items} view={view} />
           )}
           {(offset > 0 || snapshot.next_offset !== null) && (
             <nav className="display-pagination" aria-label={t("Pages", "分页")}>

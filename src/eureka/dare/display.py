@@ -11,6 +11,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 from eureka.dare.arp_access import Fields
+from eureka.dare.display_content import present
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.postgres import PostgresAuthority
 
@@ -42,9 +43,20 @@ WITH RECURSIVE protected(ref) AS (
     (SELECT id FROM entity_version WHERE project_id=%(project)s AND visibility='hidden'
     UNION SELECT id FROM artifact_version WHERE project_id=%(project)s AND visibility='hidden'
     UNION SELECT source_id FROM confirmation_sample WHERE project_id=%(project)s
+    UNION SELECT id FROM confirmation_sample WHERE project_id=%(project)s
     UNION SELECT unit_id FROM confirmation_sample WHERE project_id=%(project)s AND unit_id IS NOT NULL
+    UNION SELECT id FROM confirmation_batch WHERE project_id=%(project)s
+    UNION SELECT session_id FROM sample_session WHERE project_id=%(project)s
     UNION SELECT id FROM frozen_snapshot WHERE project_id=%(project)s
     UNION SELECT id FROM confirmation_analysis WHERE project_id=%(project)s
+    UNION SELECT a.id FROM artifact_version a JOIN run r
+        ON (r.project_id,r.id)=(a.project_id,a.producer_run)
+        JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
+        WHERE a.project_id=%(project)s AND t.formal
+    UNION SELECT v.id FROM entity_version v JOIN run r
+        ON (r.project_id,r.id)=(v.project_id,v.producer_run_id)
+        JOIN task t ON (t.project_id,t.id)=(r.project_id,r.task_id)
+        WHERE v.project_id=%(project)s AND t.formal
     UNION SELECT ref FROM (
         SELECT id AS ref FROM task WHERE project_id=%(project)s AND formal
         UNION ALL SELECT r.id FROM run r JOIN task t
@@ -54,6 +66,11 @@ WITH RECURSIVE protected(ref) AS (
     UNION
     SELECT d.consumer FROM research_dependency d JOIN protected p ON p.ref=d.source
         WHERE d.project_id=%(project)s
+        -- Withdrawal invalidates a claim readers have relied on. Its earlier
+        -- revision, however, did not originate from its later judgment.
+        AND NOT EXISTS (SELECT FROM evidence_judgment j JOIN claim_revision c
+            ON (c.project_id,c.lead_id,c.rev)=(j.project_id,j.claim_id,j.claim_rev)
+            WHERE (j.project_id,j.id,c.version_ref)=(d.project_id,d.source,d.consumer))
 ), versions AS (
     SELECT v.* FROM entity_version v WHERE v.project_id=%(project)s
         AND NOT EXISTS (SELECT FROM protected p WHERE p.ref IN (v.id,v.producer_run_id))
@@ -75,6 +92,28 @@ WITH RECURSIVE protected(ref) AS (
         ON (i.project_id,i.id)=(dt.project_id,dt.intent_id)
         JOIN protected p ON (p.ref=i.proposal_id OR p.ref=i.id)
         WHERE (dt.project_id,dt.task_id)=(t.project_id,t.id))
+), safe_rounds AS (
+    SELECT r.* FROM decision_round r WHERE r.project_id=%(project)s
+    AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements(nullif(r.snapshot->'candidates','null')) c
+        JOIN research_intent i ON i.project_id=r.project_id AND i.id::text=c->>'intent'
+        JOIN research_proposal p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+        WHERE i.package ? 'batch' OR EXISTS (SELECT FROM protected x WHERE x.ref IN (i.id,i.proposal_id))
+            OR EXISTS (SELECT FROM jsonb_array_elements(p.source_versions) s
+                JOIN protected x ON x.ref::text=s->>'id')
+    )
+), visible_accounts AS (
+    SELECT a.* FROM budget_account a WHERE a.project_id=%(project)s AND a.kind<>'actor_slot'
+    AND NOT EXISTS (
+        SELECT FROM budget_ledger l JOIN run r ON (r.project_id,r.id)=(l.project_id,l.run_id)
+        WHERE (l.project_id,l.account_id)=(a.project_id,a.id)
+            AND NOT EXISTS (SELECT FROM tasks t WHERE t.id=r.task_id)
+    )
+    AND NOT EXISTS (
+        SELECT FROM reservation s JOIN run r ON (r.project_id,r.id)=(s.project_id,s.run_id)
+        WHERE (s.project_id,s.account_id)=(a.project_id,a.id)
+            AND NOT EXISTS (SELECT FROM tasks t WHERE t.id=r.task_id)
+    )
 ), findings AS (
     SELECT j.id,j.version,j.recorded_at,
         CASE
@@ -112,7 +151,11 @@ _TASK_EVENTS = """
             WHEN 'Task.ValidationStarted' THEN 'validating'
         END AS state,
         e.occurred_at AS at,e.aggregate_version::text AS revision,t.id AS related_ref,
-        'tasks' AS related_view,NULL::uuid AS goal_ref,NULL::text AS result
+        'tasks' AS related_view,NULL::uuid AS goal_ref,
+        CASE WHEN e.event_type='Task.Submitted' AND
+            convert_from(e.payload_bytes,'UTF8')::jsonb->>'outcome' IN
+                ('observed','negative','inconclusive','execution_failed','incomplete')
+            THEN convert_from(e.payload_bytes,'UTF8')::jsonb->>'outcome' END AS result
     FROM domain_event e JOIN tasks t ON (t.project_id,t.id)=(e.project_id,e.aggregate_id)
     WHERE e.project_id=%(project)s AND e.aggregate_type='task'
         AND e.visibility IN ('project','governance')
@@ -178,10 +221,12 @@ _TASKS = """
 """
 
 _VERSIONS = """
-    SELECT v.id AS ref,v.kind,'recorded' AS state,v.recorded_at AS at,
+    SELECT v.id AS ref,CASE WHEN c.version_ref IS NOT NULL THEN 'claim' ELSE v.kind END AS kind,
+        coalesce(c.state,'recorded') AS state,v.recorded_at AS at,
         CASE WHEN v.version ~ '^[0-9]{1,19}$' THEN v.version END AS revision,
         NULL::uuid AS related_ref,NULL::text AS related_view,NULL::uuid AS goal_ref,NULL::text AS result
-    FROM versions v WHERE NOT EXISTS (SELECT FROM publication_blocked b
+    FROM versions v LEFT JOIN claim_revision c ON (c.project_id,c.version_ref)=(v.project_id,v.id)
+    WHERE NOT EXISTS (SELECT FROM publication_blocked b
         WHERE (b.project_id,b.id)=(v.project_id,v.id))
 """
 
@@ -206,7 +251,9 @@ _QUERIES = {
     "events": _TASK_EVENTS,
     "diagnostics": _TASK_EVENTS,
     "live": " UNION ALL ".join((_FOUNDATION, _RECEIPTS, _TASK_EVENTS, _PUBLICATIONS)),
-    "timeline": " UNION ALL ".join((_FOUNDATION, _RECEIPTS, _VERSIONS, _PUBLICATIONS)),
+    "timeline": " UNION ALL ".join(
+        (_FOUNDATION, _RECEIPTS, _VERSIONS, _PUBLICATIONS, _TASK_EVENTS)
+    ),
     "evidence": _VERSIONS,
     "publications": _PUBLICATIONS,
     "tasks": _TASKS,
@@ -216,21 +263,25 @@ _QUERIES = {
             CASE WHEN r.permit_id IS NULL THEN 'waiting' ELSE 'selected' END AS state,
             e.occurred_at AS at,r.version::text AS revision,
             NULL::uuid AS related_ref,NULL::text AS related_view,NULL::uuid AS goal_ref,NULL::text AS result
-        FROM decision_round r JOIN domain_event e ON (e.project_id,e.id)=(r.project_id,r.event_id)
-        WHERE r.project_id=%(project)s
-          AND NOT EXISTS (SELECT FROM jsonb_array_elements(r.snapshot->'candidates') c
-              JOIN research_intent i ON i.project_id=r.project_id AND i.id::text=c->>'intent'
-              WHERE i.package ? 'batch' OR EXISTS (
-                  SELECT FROM protected p WHERE p.ref IN (i.id,i.proposal_id)))
+        FROM safe_rounds r JOIN domain_event e ON (e.project_id,e.id)=(r.project_id,r.event_id)
     """,
     "knowledge": """
         SELECT k.revision_id AS ref,'knowledge' AS kind,
             CASE WHEN r.revision_id IS NULL THEN 'recorded' ELSE 'retracted' END AS state,
-            v.recorded_at AS at,NULL::text AS revision,
+            v.recorded_at AS at,v.version AS revision,
             NULL::uuid AS related_ref,NULL::text AS related_view,NULL::uuid AS goal_ref,NULL::text AS result
         FROM knowledge_revision k JOIN versions v ON (v.project_id,v.id)=(k.project_id,k.revision_id)
         LEFT JOIN knowledge_retraction r ON (r.project_id,r.revision_id)=(k.project_id,k.revision_id)
         WHERE k.project_id=%(project)s
+        AND (%(claim)s::uuid IS NULL OR k.claim_id=%(claim)s)
+        AND (%(source)s::uuid IS NULL OR EXISTS (
+            SELECT FROM provenance_edge edge JOIN versions source
+              ON (source.project_id,source.id)=(edge.project_id,edge.to_version_id)
+            WHERE (edge.project_id,edge.from_version_id,edge.to_version_id)=
+              (k.project_id,k.revision_id,%(source)s) AND edge.visibility<>'hidden'
+              AND NOT EXISTS (SELECT FROM publication_blocked b
+                  WHERE (b.project_id,b.id)=(source.project_id,source.id))
+        ))
     """,
     "coverage": """
         SELECT e.id AS ref,'observation_window' AS kind,'waiting' AS state,
@@ -238,6 +289,12 @@ _QUERIES = {
             d.goal_id AS related_ref,'goals' AS related_view,d.goal_id AS goal_ref,NULL::text AS result
         FROM due_window d JOIN domain_event e ON (e.project_id,e.id)=(d.project_id,d.event_id)
         WHERE d.project_id=%(project)s AND e.visibility IN ('project','governance')
+    """,
+    "budget": """
+        SELECT id AS ref,'budget_account' AS kind,'recorded' AS state,
+            CASE WHEN isfinite(starts_at) THEN starts_at END AS at,version::text AS revision,
+            NULL::uuid AS related_ref,NULL::text AS related_view,NULL::uuid AS goal_ref,NULL::text AS result
+        FROM visible_accounts
     """,
     "methods": """
         SELECT p.id AS ref,'research_protocol' AS kind,'configured' AS state,
@@ -270,7 +327,10 @@ _PRESENCE = """
             CASE
                 WHEN c.global_generation<>gg.generation OR c.project_generation<>p.generation
                     OR gg.state<>'open' OR p.state<>'open' OR g.revoked_at IS NOT NULL OR g.pending THEN 0
-                WHEN g.expires_at<=transaction_timestamp() THEN 1
+                WHEN g.expires_at<=transaction_timestamp() OR NOT EXISTS (
+                    SELECT FROM arp_token t WHERE (t.project_id,t.consent_id)=(c.project_id,c.id)
+                    AND t.kind='agent' AND t.expires_at>transaction_timestamp()
+                ) THEN 1
                 WHEN c.last_activity_at IS NULL THEN 2
                 WHEN c.last_activity_at<=transaction_timestamp()-interval '90 seconds' THEN 0
                 WHEN c.last_activity_at<=transaction_timestamp()-interval '30 seconds' THEN 1
@@ -300,7 +360,15 @@ _PAGE_SIZE = 24
 
 class Observatory(PostgresAuthority):
     def read(
-        self, project: UUID, view: DisplayView, ref: UUID | None, goal: UUID | None, offset: int
+        self,
+        project: UUID,
+        view: DisplayView,
+        ref: UUID | None,
+        goal: UUID | None,
+        offset: int,
+        *,
+        claim: UUID | None = None,
+        source: UUID | None = None,
     ) -> Fields:
         # This endpoint cannot select another project, take locks or mutate authority.
         with self._database_transaction(
@@ -322,27 +390,25 @@ class Observatory(PostgresAuthority):
                 "project": project,
                 "ref": ref,
                 "goal": goal,
+                "claim": claim,
+                "source": source,
                 "offset": offset,
                 "limit": _PAGE_SIZE + 1,
             }
             if view in ("agents", "live", "executors"):
                 result["agents"] = self._row(db, _GLOBALS + _PRESENCE, args)
-            if view in ("operations", "budget"):
+            if view == "operations":
                 result["counts"] = self._row(
                     db,
                     _GLOBALS
-                    + (
-                        """SELECT count(*) FILTER (WHERE state IN ('CREATED','READY')) AS waiting,
+                    + """SELECT count(*) FILTER (WHERE state IN ('CREATED','READY')) AS waiting,
                         count(*) FILTER (WHERE state IN ('SUBMITTED','VALIDATING')) AS validating,
                         count(*) FILTER (WHERE state IN ('FAILED','REJECTED')) AS failed
-                       FROM tasks"""
-                        if view == "operations"
-                        else "SELECT count(*) AS accounts FROM budget_account WHERE project_id=%(project)s"
-                    ),
+                       FROM tasks""",
                     args,
                 )
-            if view in ("projects", "agents", "executors", "operations", "budget"):
-                if ref is not None or goal is not None or offset:
+            if view in ("projects", "agents", "executors", "operations"):
+                if (ref is not None and (view != "projects" or ref != project)) or goal or offset:
                     raise Rejected("not_found")
                 return result
             with db.cursor(row_factory=dict_row) as cur:
@@ -360,9 +426,13 @@ class Observatory(PostgresAuthority):
                 ).fetchall()
             if ref is not None and not rows:
                 raise Rejected("not_found")
+            items = rows[:_PAGE_SIZE]
+            present(db, _GLOBALS, project, items, detail=ref is not None)
             result.update(
-                items=rows[:_PAGE_SIZE],
-                next_offset=offset + _PAGE_SIZE if len(rows) > _PAGE_SIZE else None,
+                items=items,
+                next_offset=offset + _PAGE_SIZE
+                if len(rows) > _PAGE_SIZE and offset < 100_000
+                else None,
             )
             return result
 
@@ -377,5 +447,4 @@ assert set(get_args(DisplayView)) == set(_QUERIES) | {
     "agents",
     "executors",
     "operations",
-    "budget",
 }

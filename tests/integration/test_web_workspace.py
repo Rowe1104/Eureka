@@ -17,7 +17,14 @@ from eureka.dare.arp import OfflineARP, PreparedObjects
 from eureka.dare.arp_access import Enrollment, Fields, digest
 from eureka.dare.display import Observatory
 from eureka.dare.domain.authority import CommandContext, Consent, Scope
-from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
+from eureka.dare.domain.claims import (
+    AnalysisMode,
+    Assessment,
+    ClaimDraft,
+    JudgmentDisposition,
+    JudgmentSpec,
+    KnowledgeSpec,
+)
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_decisions import PostgresDecisions
 from eureka.dare.postgres_strategies import PostgresStrategies
@@ -145,6 +152,8 @@ async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activ
         "related_view",
         "goal_ref",
         "result",
+        "details",
+        "links",
     }
     for view in (
         "projects",
@@ -280,7 +289,11 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     assert (await case.call("operator", "entry"))["event_authorization"] == events[
         "event_authorization"
     ]
-    assert (await case.call("operator", "goals"))["items"]
+    goals = (await case.call("operator", "goals"))["items"]
+    assert goals
+    goal = goals[0]
+    anonymous_goal = (await case.display("goals", ref=goal["goal_id"]))["items"][0]
+    assert anonymous_goal["details"]["question"] == goal["question"]
     await case.call("operator", "decisions", 400, project_id=str(uuid4()))
     await case.call("participant", "budget", 403)
     await case.call("participant", "record", 404, ref=case.refs["restricted"])
@@ -298,10 +311,22 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     assert {(a["limit"], a["spent"], a["held"], a["unknown_held"]) for a in accounts} == {
         ("9007199254740993", 7, 6, 2)
     }
+    anonymous_budget = (await case.display("budget", ref=accounts[0]["account_ref"]))["items"][0]
+    balance = anonymous_budget["details"]
+    assert (balance["limit"], balance["spent"], balance["held"], balance["unknown_held"]) == (
+        "9007199254740993",
+        "7",
+        "6",
+        "2",
+    )
+    assert balance["available"] == "9007199254740980" and "scope_ref" not in balance
     assert (await case.call("scoped-operator", "entry"))["landing"] == "operations"
     assert (await case.call("scoped-operator", "budget"))["accounts"] == []
     await case.call("scoped-operator", "budget", 400, cursor=first["next_cursor"])
     task = (await case.call("participant", "tasks"))["items"][0]
+    anonymous_task = (await case.display("tasks", ref=task["task_id"]))["items"][0]
+    assert anonymous_task["details"]["question"] == task["question"]
+    assert anonymous_task["state"] == task["state"].lower()
     detail = await case.call("participant", "task", ref=task["task_id"])
     assert (detail["task_id"], detail["question"], detail["row_version"]) == (
         task["task_id"],
@@ -325,6 +350,61 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
     await case.call("operator", "methods", 403)
     await case.call("operator", "events", 403, cursor=events["cursor"])
+
+
+@pytest.mark.anyio
+async def test_observatory_knowledge_text_and_stable_history(
+    database: str, participant: Participant
+) -> None:
+    case = compose_case(database, participant.host, (), {}, {})
+    ctx = participant.trial.ctx
+    with psycopg.connect(database) as db:
+        row = db.execute(
+            "SELECT goal_id,source_id FROM planned_window WHERE project_id=%s LIMIT 1",
+            (ctx.project,),
+        ).fetchone()
+        assert row is not None
+        goal, source = row
+    claims = PostgresClaims(database)
+    claim, _ = claims.register_claim(
+        next_command(ctx, 0),
+        ClaimDraft(
+            goal,
+            uuid4(),
+            "The synthetic count changes with input size",
+            "Output count changes",
+            "Synthetic counter",
+            "Constant count",
+            "Vary input size",
+            "Calibration observation",
+            (source,),
+        ),
+    )
+    summary = "Synthetic counter: repeated observations use the same input scope."
+    first = claims.record_knowledge(
+        next_command(ctx, 0), KnowledgeSpec(claim, summary, "Visible counter inputs", (source,))
+    )
+    canary = "api_key=OBSERVATORY_PROTECTED_CANARY"
+    second = claims.record_knowledge(
+        next_command(ctx, 0),
+        KnowledgeSpec(
+            claim,
+            "Revised counter calibration",
+            canary,
+            (source,),
+            knowledge_id=first.knowledge_id,
+            expected_rev=1,
+        ),
+    )
+    history = (await case.display("knowledge"))["items"]
+    assert {row["ref"] for row in history} >= {str(first.revision_ref), str(second.revision_ref)}
+    item = (await case.display("knowledge", ref=str(first.revision_ref)))["items"][0]
+    assert item["details"]["summary"] == summary
+    assert item["details"]["scope"] == "Visible counter inputs"
+    assert any(link["view"] == "evidence" for link in item["links"])
+    assert "OBSERVATORY_PROTECTED_CANARY" not in json.dumps(history)
+    protected = (await case.display("knowledge", ref=str(second.revision_ref)))["items"][0]
+    assert "scope" not in protected["details"]
 
 
 @pytest.mark.anyio

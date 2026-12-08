@@ -164,6 +164,35 @@
   border-color: var(--line);
   margin: 12px 8px 0 0;
 }
+.display-facts {
+  display: grid;
+  gap: 4px 18px;
+  margin-block: 9px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.display-entries .display-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+}
+.display-facts dt {
+  color: var(--muted);
+}
+.display-facts dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.display-detail > .display-facts {
+  display: block;
+}
+.display-detail .display-facts > div {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) minmax(0, 4fr);
+  gap: 4px 20px;
+  padding-block: 6px;
+}
+.display-links ul {
+  padding-inline-start: 20px;
+}
 @media (max-width: 620px) {
   .agent-bar {
     display: block;

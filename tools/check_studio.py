@@ -246,10 +246,18 @@ def main(scenario: str) -> None:
     assert item["ref"] == ref and item["state"] == "review_rejected" and item["result"] is None
     for record in knowledge:
         path = origin + "/display?view=knowledge&ref=" + record["revision_ref"]
+        if record["scope"].endswith("inconclusive"):
+            protected = request(path, code=404)
+            assert record["summary"].encode() not in protected
+            continue
         anonymous = json.loads(request(path))
         (item,) = anonymous["items"]
         assert item["ref"] == record["revision_ref"]
-        assert "summary" not in item and "source_refs" not in item
+        assert (item["details"]["summary"], item["details"]["scope"]) == (
+            record["summary"],
+            record["scope"],
+        )
+        assert "source_refs" not in item["details"]
     print(
         f"M3 Studio normal project={project} pages={len(rows)}/{first['total']} "
         f"selected={len(selected)} judgment={ref} review={review['review_ref']} "
