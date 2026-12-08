@@ -16,6 +16,46 @@ with pytest.MonkeyPatch.context() as workspace:
     )
 
 
+def test_only_reviewed_subscription_clarification_preserves_original_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    view, source, digest = evidence()
+    result = view["result"]
+    original_question, original_answer, status = result["events"]
+    original_question["id"], original_answer["id"], status["id"] = "e1581", "e1584", "e1585"
+    original_answer["data"]["answers"] = "e1581"
+    source.update(question_event="e1581", answer_event="e1584")
+    prompt: dict[str, Any] = {
+        "id": "e1590",
+        "kind": "commented",
+        "actor": {"kind": "bot"},
+        "data": {"text": "mode?"},
+    }
+    decision: dict[str, Any] = {
+        "id": "e1596",
+        "kind": "commented",
+        "actor": {"kind": "owner"},
+        "data": {"answers": "e1590", "text": "subscription only"},
+    }
+    result["events"].extend([prompt, decision])
+    result["item"]["lastEventId"] = "e1596"
+    monkeypatch.setattr(
+        "tools.check_sort_owner_source.SUBSCRIPTION_CLARIFICATION",
+        question_digest({"question": prompt, "answer": decision}),
+    )
+    verify_source(view, source, digest, "allow")
+    for event in (prompt, decision):
+        text = event["data"]["text"]
+        event["data"]["text"] = "changed"
+        with pytest.raises(ValueError, match="later Owner activity"):
+            verify_source(view, source, digest, "allow")
+        event["data"]["text"] = text
+    result["events"].append({**decision, "id": "e1598", "data": {"text": "stop"}})
+    result["item"]["lastEventId"] = "e1598"
+    with pytest.raises(ValueError, match="later Owner activity"):
+        verify_source(view, source, digest, "allow")
+
+
 def evidence() -> tuple[dict[str, Any], dict[str, Any], str]:
     data = {
         "text": "Synthetic limited use",
