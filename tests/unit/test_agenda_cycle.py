@@ -60,11 +60,15 @@ def test_visible_development_cases(
     if result.candidate:
         assert result.candidate.source_refs == (source,)
     else:
-        assert result.barrier and result.barrier.category == {
-            "confound": "unidentifiable",
-            "changed_observation": "theoretical_conflict",
-            "missing_method": "missing_method",
-        }[case]
+        assert (
+            result.barrier
+            and result.barrier.category
+            == {
+                "confound": "unidentifiable",
+                "changed_observation": "theoretical_conflict",
+                "missing_method": "missing_method",
+            }[case]
+        )
     visible = AgendaInput(
         request_ref=UUID(int=2),
         mission=mission,
