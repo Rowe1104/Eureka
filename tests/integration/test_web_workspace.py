@@ -27,6 +27,7 @@ from eureka.dare.domain.claims import (
 )
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_decisions import PostgresDecisions
+from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_strategies import PostgresStrategies
 from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
@@ -39,6 +40,7 @@ from .test_arp import participant as participant
 from .test_claims import _seed_artifact
 from .test_confirmation import run_confirmation
 from .test_decisions import trial
+from .test_research import setup_case
 from .test_research_reads import credential
 from .test_strategy_versioning import grant
 
@@ -157,25 +159,6 @@ async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activ
         and edge["relation"] in ("reference", "causation")
         for edge in process["edges"]
     )
-    with psycopg.connect(database) as db:
-        trigger = db.execute(
-            """SELECT d.event_id,g.id FROM due_window d JOIN research_goal g
-                ON (g.project_id,g.id)=(d.project_id,d.goal_id)
-                JOIN domain_event e ON (e.project_id,e.id)=(d.project_id,d.event_id)
-                WHERE d.project_id=%s AND e.causation_id=g.created_event LIMIT 1""",
-            (project,),
-        ).fetchone()
-    assert trigger is not None
-    assert (
-        dict(
-            source=str(trigger[1]),
-            target=str(trigger[0]),
-            kind="event_cause",
-            relation="causation",
-            evidence_ref=str(trigger[0]),
-        )
-        in process["edges"]
-    )
     assert all(
         value not in json.dumps(process) for value in (grant_ref, token, lease["lease_token"])
     )
@@ -247,6 +230,35 @@ async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activ
         "TaskPage",
     )
     assert (await case.display("live"))["agents"]["working"] == 1
+
+
+def test_observatory_graph_links_the_recorded_observation_trigger(database: str) -> None:
+    case = setup_case(database)
+    research = PostgresResearch(database)
+    goal = case.goal
+    cell = goal.coverage[0]
+    created = research.create_goal(next_command(case.ctx, 0), goal)
+    due = research.mark_window_due(
+        next_command(case.ctx, 1), goal.id, cell.subject_config, cell.window, created
+    )
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            """SELECT event_type,causation_id FROM domain_event WHERE (project_id,id)=(%s,%s)""",
+            (case.ctx.project, due),
+        ).fetchone() == ("ObservationWindow.Due", created)
+    result = Observatory(database).read(case.ctx.project, "live", None, goal.id, 0)
+    nodes = {row["ref"]: row for row in result["process"]["nodes"]}
+    assert nodes[due]["kind"] == "observation_window"
+    assert (
+        dict(
+            source=str(goal.id),
+            target=str(due),
+            kind="event_cause",
+            relation="causation",
+            evidence_ref=due,
+        )
+        in result["process"]["edges"]
+    )
 
 
 @pytest.fixture
