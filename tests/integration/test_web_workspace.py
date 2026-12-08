@@ -563,6 +563,11 @@ async def test_decision_round_comparison(
             assert row["estimated_cost"] == 1
         recorded.append(candidates)
     assert recorded[0][str(target)]["score"] != recorded[1][str(target)]["score"]
+    visible_round = await case.display("rounds", ref=head["decision_ref"])
+    assert len(visible_round["items"][0]["details"]["comparisons"]) == 2
+    assert head["decision_ref"] in {
+        node["ref"] for node in (await case.display("live"))["process"]["nodes"]
+    }
 
     foreign = trial(database, (1,))
     decisions.decide(next_command(foreign.ctx, 0))
@@ -575,6 +580,15 @@ async def test_decision_round_comparison(
     # participate in the older round, whose comparison must still be readable.
     with psycopg.connect(database) as db:
         db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (basis,))
+    await case.display("rounds", 404, ref=head["decision_ref"])
+    anonymous = await case.display("rounds", ref=old_ref)
+    assert len(anonymous["items"][0]["details"]["comparisons"]) == 2
+    graph = (await case.display("live"))["process"]
+    assert head["decision_ref"] not in json.dumps(graph)
+    assert str(basis) not in json.dumps(graph)
+    assert old_ref in {node["ref"] for node in graph["nodes"]}
+    candidate = await case.display("decisions", ref=str(target))
+    assert head["decision_ref"] not in json.dumps(candidate)
     detail = await case.call("operator", "decision_rounds", ref=head["decision_ref"])
     assert detail["candidates"] == [recorded[1][str(t.ids["p1"])]]
     assert str(target) not in json.dumps(detail)

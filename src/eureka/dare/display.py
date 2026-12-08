@@ -93,15 +93,40 @@ WITH RECURSIVE protected(ref) AS (
         ON (i.project_id,i.id)=(dt.project_id,dt.intent_id)
         JOIN protected p ON (p.ref=i.proposal_id OR p.ref=i.id)
         WHERE (dt.project_id,dt.task_id)=(t.project_id,t.id))
+), decision_sources AS (
+    SELECT v.id FROM versions v WHERE NOT EXISTS (
+        SELECT FROM publication_blocked b WHERE (b.project_id,b.id)=(v.project_id,v.id))
+), safe_proposals AS (
+    SELECT p.project_id,p.id FROM research_proposal p JOIN decision_sources visible ON visible.id=p.id
+    JOIN domain_event received ON (received.project_id,received.id)=(p.project_id,p.received)
+    LEFT JOIN domain_event trigger ON (trigger.project_id,trigger.id)=(received.project_id,received.causation_id)
+    WHERE p.project_id=%(project)s
+      AND (trigger.event_type IS DISTINCT FROM 'Artifact.Validated'
+        OR EXISTS (SELECT FROM decision_sources v WHERE v.id=trigger.aggregate_id))
+      AND NOT EXISTS (
+        SELECT FROM jsonb_array_elements(p.source_versions) source
+        WHERE NOT EXISTS (SELECT FROM decision_sources v WHERE v.id::text=source->>'id'))
 ), safe_rounds AS (
     SELECT r.* FROM decision_round r WHERE r.project_id=%(project)s
     AND NOT EXISTS (
         SELECT FROM jsonb_array_elements(nullif(r.snapshot->'candidates','null')) c
-        JOIN research_intent i ON i.project_id=r.project_id AND i.id::text=c->>'intent'
-        JOIN research_proposal p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
-        WHERE i.package ? 'batch' OR EXISTS (SELECT FROM protected x WHERE x.ref IN (i.id,i.proposal_id))
-            OR EXISTS (SELECT FROM jsonb_array_elements(p.source_versions) s
-                JOIN protected x ON x.ref::text=s->>'id')
+        LEFT JOIN research_intent i ON i.project_id=r.project_id AND i.id::text=c->>'intent'
+        LEFT JOIN safe_proposals p ON (p.project_id,p.id)=(i.project_id,i.proposal_id)
+        WHERE p.id IS NULL OR i.package ? 'batch'
+          OR EXISTS (SELECT FROM protected x WHERE x.ref=i.id)
+          OR EXISTS (
+            SELECT FROM jsonb_array_elements_text(nullif(c#>'{facts,proposals}','null')) linked
+            WHERE NOT EXISTS (SELECT FROM safe_proposals p2 WHERE p2.id::text=linked))
+          OR EXISTS (
+            SELECT FROM jsonb_array_elements(nullif(c#>'{facts,package,source_versions}','null')) source
+            WHERE NOT EXISTS (SELECT FROM decision_sources v WHERE v.id::text=source->>'id'))
+          OR EXISTS (
+            SELECT FROM (VALUES (c#>>'{facts,observation,source_id}'),(c#>>'{facts,cell,source}')) basis(ref)
+            WHERE basis.ref IS NOT NULL
+              AND NOT EXISTS (SELECT FROM decision_sources v WHERE v.id::text=basis.ref))
+          OR (c#>>'{facts,cell,covered_by}' IS NOT NULL AND NOT EXISTS (
+            SELECT FROM decision_observation o JOIN decision_sources v ON v.id=o.source_id
+            WHERE o.project_id=r.project_id AND o.event_id::text=c#>>'{facts,cell,covered_by}'))
     )
 ), visible_accounts AS (
     SELECT a.* FROM budget_account a WHERE a.project_id=%(project)s AND a.kind<>'actor_slot'
