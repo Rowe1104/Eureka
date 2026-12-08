@@ -346,6 +346,7 @@ class SortStudyHost(BoundedHost):
                     AND payload->'bounded_study'->>'schema_version'='sort-subscription@1'
                     ORDER BY record_id,revision DESC) latest WHERE
                     s->'turn'->>'state' IN ('reserved','send_unknown') OR
+                    s#>>'{detail,reason}'='orca_outcome_unresolved' OR
                     (s->'detail'->>'event'<>'waiting' AND (s->'permission'->>'deadline')::timestamptz>clock_timestamp())
                     LIMIT 1""",
                     (ctx.project,),

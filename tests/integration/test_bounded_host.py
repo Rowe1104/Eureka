@@ -759,7 +759,9 @@ def test_bounded_host(database: str, objects: tuple[S3Client, S3Client], scenari
         command.downgrade(Config("alembic.ini"), "m021_counter_runs")
 
 
-@pytest.mark.parametrize("scenario", ["auto", "late", "unverified", "revoked_grant"])
+@pytest.mark.parametrize(
+    "scenario", ["auto", "late", "unverified", "revoked_grant", "unknown_usage"]
+)
 def test_time_window_subscription(
     database: str,
     objects: tuple[S3Client, S3Client],
@@ -861,6 +863,58 @@ def test_time_window_subscription(
                 (ctx.project, release.study),
             ).fetchone()
             assert row == ("reserved",)
+        return
+    if scenario == "unknown_usage":
+        opened = request("open")
+        proof = dict(
+            request_sha256=opened["study"]["turn"]["request_sha256"],
+            account_ref=release.account_ref,
+            coverage_ref="e" * 64,
+        )
+        held = request("reserve", opened["version_ref"], proof)
+        raw_answer = json.dumps(
+            dict(
+                action="stop",
+                reason="Synthetic natural completion",
+                proposal=None,
+                measured_version=None,
+                observed_comparisons=None,
+            )
+        )
+        receipt = {
+            **held["study"]["turn"],
+            "state": "answered",
+            "confirmed_submissions": 1,
+            "ended_at": datetime.now(UTC).isoformat(),
+            "thread_ref": "test-thread",
+            "turn_ref": "test-turn",
+            "actual_model": release.model,
+            "stop_outcome": "not_needed",
+            "response_sha256": sha256_text(raw_answer),
+        }
+        evidence = {**proof, "receipt": receipt, "answer": raw_answer}
+        unresolved = request("finish", held["version_ref"], evidence)
+        assert unresolved["study"]["detail"]["reason"] == "orca_outcome_unresolved"
+        other = release.model_copy(update={"study": uuid4()})
+        other_pin = sha256_text(other.model_dump_json())
+        with pytest.raises(Rejected, match="subscription_run_unsettled"):
+            host.command(ctx, goal, other, other_pin, "open", Command())
+        wrong = {
+            **receipt,
+            "turn_ref": "different",
+            "usage": {
+                **receipt["usage"],
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "incremental_cost": 0,
+            },
+        }
+        with pytest.raises(Rejected):
+            request("finish", unresolved["version_ref"], {**evidence, "receipt": wrong})
+        known = {**receipt, "usage": wrong["usage"]}
+        done = request("finish", unresolved["version_ref"], {**evidence, "receipt": known})
+        assert done["study"]["detail"]["reason"] == "model_stop"
+        assert host.command(ctx, goal, other, other_pin, "open", Command()).study.round_number == 1
         return
     turns = []
 
