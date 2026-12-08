@@ -12,8 +12,10 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from eureka import paired_counter as paired
+from eureka.agenda_counter import TOTAL_RESOURCES
 from eureka.dare.arp_access import Enrollment, authenticate, bootstrap, digest, registration
-from eureka.dare.domain.authority import Consent, Scope
+from eureka.dare.counter_contracts import CounterEnvironment
+from eureka.dare.domain.authority import Consent, Rejected, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.materials import validate_fields
 from eureka.dare.postgres import _digest
@@ -122,8 +124,15 @@ def install(
     *,
     method_trial: bool = False,
     mechanism: bool = False,
+    agenda_goal: str | None = None,
+    agenda_rounds: int = 1,
+    counter_environment: CounterEnvironment | None = None,
 ) -> Goal:
     from eureka.private_bootstrap import write_private
+
+    if counter_environment is not None and not counter_environment.is_default:
+        if not (mechanism and agenda_goal):
+            raise Rejected("invalid_counter_environment")
 
     project = c.ref("project")
     raw = (
@@ -233,6 +242,12 @@ def install(
         accounts["method_attempt"] = CONFIGURATION_ATTEMPTS
     if mechanism:
         accounts.update(action=action_limit, world_tick=2 * caps["world_tick"] + 1)
+    if agenda_goal:
+        if type(agenda_rounds) is not int or agenda_rounds not in (1, 2, 3):
+            raise Rejected("invalid_agenda_rounds")
+        # Keep the original last-round reservation headroom. Earlier panels settle at actual usage.
+        for unit, spent in TOTAL_RESOURCES.items():
+            accounts[unit] += (agenda_rounds - 1) * spent
     for unit, limit in accounts.items():
         kind = "actor_slot" if unit == "slot" else "resource"
         db.execute(
@@ -288,6 +303,8 @@ def install(
             )
             template_caps = caps
             requirements.update(verification="counter-intervention@1")
+            if counter_environment is not None and not counter_environment.is_default:
+                requirements["outcome_rules"] = counter_environment.to_ref()
             method_sha = method_digest(name, requirements)
         if method:
             db.execute(
@@ -326,6 +343,9 @@ def install(
                 "INSERT INTO session_plan VALUES (%s,%s,%s,'counter@1',1,%s)",
                 (project, policy, str(tpl), 2 if observation else 1),
             )
+    derivation_limit = 1 + CONFIGURATION_ATTEMPTS if method_trial else 3
+    if agenda_goal:
+        derivation_limit = 1 + 2 * agenda_rounds
     profile = dict(
         kind="observation_pack",
         version_ref="paired-observation@1" if observation else visibility.PROTOCOL,
@@ -345,13 +365,14 @@ def install(
             protocol,
             Jsonb(profile),
             seconds,
-            Jsonb(program_caps),
-            1 + CONFIGURATION_ATTEMPTS if method_trial else 3,
+            Jsonb(TOTAL_RESOURCES if agenda_goal else program_caps),
+            derivation_limit,
         ),
     )
     return Goal(
         c.ref("goal"),
-        "Does a per-item increment explain the observed response on unseen input lengths?"
+        agenda_goal
+        or "Does a per-item increment explain the observed response on unseen input lengths?"
         if mechanism
         else "Does the score change persist on the same input under independent rescoring?"
         if observation

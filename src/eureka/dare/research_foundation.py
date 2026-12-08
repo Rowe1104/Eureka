@@ -6,10 +6,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from eureka.dare.agenda_admission import Submission
+from eureka.dare.agenda_contracts import AgendaAudit
+from eureka.dare.agenda_cycle_contracts import CycleDecision
 from eureka.dare.bounded_contracts import BoundedStudy, OrcaStudy
 from eureka.dare.counter_contracts import CounterPanel, CounterResult
 from eureka.dare.practice_contracts import PracticeEvent
-from eureka.dare.sort_study_contracts import SortStudy
+from eureka.dare.sort_study_contracts import SortStudy, SubscriptionStudy
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -137,9 +140,16 @@ class ContextManifest(Contract):
     limit: int = Field(strict=True, ge=1)
     discovery: Discovery | None = Field(default=None, exclude_if=lambda value: value is None)
     bounded_study: (
-        Annotated[BoundedStudy | OrcaStudy | SortStudy, Field(discriminator="schema_version")]
+        Annotated[
+            BoundedStudy | OrcaStudy | SortStudy | SubscriptionStudy,
+            Field(discriminator="schema_version"),
+        ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
+    agenda_submission: Submission | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    agenda: AgendaAudit | None = Field(default=None, exclude_if=lambda value: value is None)
     bounded_practice: PracticeEvent | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -288,6 +298,7 @@ class ResearchFinding(Contract):
     contributions: Texts
     # Public release remains exclusively owned by the publication aggregate.
     publication_ref: UUID | None = None
+    cycle: CycleDecision | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 Payload = Annotated[

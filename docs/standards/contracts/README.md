@@ -17,3 +17,5 @@
 检查：在仓库根目录安装 `tools/requirements-contracts.txt` 后执行 `python tools/check_contracts.py`。不再依赖 Git 历史草案做结构兼容比较。实际 CI 日志仅证明静态契约；运行、安全及科学验收另行执行。
 
 Session/Action 的组合恢复以 kernel-state-machines.json 的 cross_aggregate_rules 与 [DET-06](../03-系统详细设计.md#det-06) 为准；同一动作身份不可改绑，宿主受控恢复与普通传输重放分离。静态检查覆盖组合契约的结构与所需边，实际故障与账本行为由 DEV-014/027 验证。
+
+普通订阅时间窗口的私有批准输入见 [subscription-window.schema.json](subscription-window.schema.json)。宿主还须验证释放事件、独立摘要、部署候选、项目及当前 grant；issued_at 至 not_after 的窗口不得超过 window_seconds（最多 1800），已登记运行不得展期。此契约不改变 ARP 公共协议或历史冻结研究。

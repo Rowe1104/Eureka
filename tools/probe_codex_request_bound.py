@@ -10,6 +10,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from typing import Any
 
 from orca_c1_client import check_profile, isolated_command
 from run_orca_c1 import result as read_receipt
@@ -20,10 +21,18 @@ def probe(
     scenario: str,
     command_for: Callable[[str], list[str]] = isolated_command,
     check_events: Callable[[bytes], None] | None = None,
+    *,
+    prompt: str = "Return ok.",
+    fixture_answer: str = "ok",
+    guard: Callable[[], None] | None = None,
+    request_limit: int = 2,
+    timeout: float = 30,
+    capture: bool = False,
 ) -> dict[str, object]:
     calls: list[str] = []
     tool_names: list[str] = []
     tiers: list[str | None] = []
+    native_receipt: dict[str, Any] = {}
     sentinel = "local-private-instruction-5cd724"
 
     class Receiver(BaseHTTPRequestHandler):
@@ -44,10 +53,25 @@ def probe(
                     )
                 )
             request = json.loads(body)
+            if guard:
+                try:
+                    guard()
+                except Exception:
+                    self.send_error(403)
+                    return
+            if capture and not any(
+                block.get("text") == prompt
+                for item in request.get("input", [])
+                if isinstance(item, dict) and item.get("role") == "user"
+                for block in item.get("content", [])
+                if isinstance(block, dict)
+            ):
+                self.send_error(400)
+                return
             tool_names.extend(str(t.get("name", t.get("type"))) for t in request.get("tools", []))
             tiers.append(request.get("service_tier"))
             calls.append(self.path)
-            if len(calls) > 2:
+            if len(calls) > request_limit:
                 self.send_error(400)
                 return
             self.send_response(200)
@@ -77,7 +101,7 @@ def probe(
                     id="msg",
                     role="assistant",
                     status="completed",
-                    content=[dict(type="output_text", text="ok")],
+                    content=[dict(type="output_text", text=fixture_answer)],
                 )
             emit("response.output_item.done", output_index=0, item=item)
             emit(
@@ -96,12 +120,12 @@ def probe(
         profile = Path(folder, "synthetic-profile")
         profile.mkdir()
         (workspace / "AGENTS.md").write_text(sentinel, encoding="utf-8")
-        guard = profile / "AGENTS.md"
-        guard.write_text(sentinel, encoding="utf-8")
+        instructions_file = profile / "AGENTS.md"
+        instructions_file.write_text(sentinel, encoding="utf-8")
         try:
             check_profile(profile)
         except RuntimeError:
-            guard.unlink()
+            instructions_file.unlink()
         else:
             raise AssertionError("profile instruction guard did not stop admission")
         check_profile(profile)
@@ -138,27 +162,33 @@ def probe(
             try:
                 result = subprocess.run(
                     [*command, "-"],
-                    input="Return ok.",
+                    input=prompt.encode(),
                     cwd=workspace,
                     env=env,
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=30,
+                    timeout=timeout,
                     check=False,
                 )
-                rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith("{")]
+                rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith(b"{")]
                 events = [r["type"] for r in rows]
                 if scenario == "success":
                     if check_events:
-                        check_events(result.stdout.encode())
-                    _, _, model, _, answer = read_receipt(
-                        result.stdout.encode(), workspace, env=env
+                        check_events(result.stdout)
+                    original_thread, turn, model, usage, answer = read_receipt(
+                        result.stdout, workspace, env=env
                     )
-                    if not model or answer != "ok":
+                    if not model or answer != fixture_answer:
                         raise AssertionError("missing synthetic turn receipt")
+                    if capture:
+                        native_receipt = dict(
+                            thread=original_thread,
+                            turn=turn,
+                            model=model,
+                            usage=usage,
+                            answer=answer,
+                        )
                 return dict(
+                    **native_receipt,
                     scenario=scenario,
                     inference_posts=len(calls),
                     exit_code=result.returncode,

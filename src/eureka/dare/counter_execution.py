@@ -6,7 +6,12 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from eureka.counter_experiment import METHOD, TASKS, CounterProgram, delivery_bytes, method_digest
-from eureka.dare.counter_contracts import Cohort
+from eureka.dare.counter_contracts import Cohort, CounterRegime
+from eureka.dare.counter_planning import (
+    approved_counter_methods,
+    check_plan_authority,
+    parse_counter_environment,
+)
 from eureka.dare.domain.authority import CommandContext, Rejected
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
@@ -50,6 +55,7 @@ class CounterExecution(PostgresExecution):
                     (manifest, ctx.project, task, TASKS[cohort], METHOD, code_sha256),
                 )
             )
+            environment = parse_counter_environment(requirements)
             if (
                 package_digest != _digest(package)
                 or package.get("method_sha256") != method_digest(TASKS[cohort], requirements)
@@ -64,6 +70,20 @@ class CounterExecution(PostgresExecution):
             panel = ExperimentPlan.model_validate(payload).counter_panel
             if panel is None:
                 raise Rejected("counter_plan_required")
+            if panel.methods is not None:
+                check_plan_authority(db, ctx, manifest)
+                current = approved_counter_methods(
+                    db, ctx.project, live.policy, UUID(package["goal"]), panel
+                )
+                frozen = panel.methods[cohort]
+                if (
+                    current != panel.methods
+                    or package["method"] != str(frozen.method_ref)
+                    or package["method_sha256"] != frozen.method_sha256
+                    or package["template"] != str(frozen.template_ref)
+                    or package["template_sha256"] != frozen.template_sha256
+                ):
+                    raise Rejected("counter_freeze_mismatch")
             assignments = [
                 (a.unit, a.length, tuple(a.order)) for a in panel.assignments if a.cohort == cohort
             ]
@@ -89,10 +109,8 @@ class CounterExecution(PostgresExecution):
                 ORDER BY a.id FOR UPDATE OF a,r""",
                 (ctx.project, attempt.run),
             ).fetchall()
-            if {unit for _, unit, _ in accounts} != amounts.keys() or any(
-                available < amounts[unit] for _, unit, available in accounts
-            ):
-                raise Rejected("counter_budget_required")
+            # Resolve the invocation key before interpreting available units: a pending
+            # invocation already holds its full exposure. A shortfall rolls back a new key.
             admitted = db.execute(
                 """INSERT INTO counter_invocation VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING run_id""",
                 (ctx.project, attempt.run, manifest, cohort),
@@ -109,6 +127,10 @@ class CounterExecution(PostgresExecution):
                     if launched == attempt.run
                     else "counter_unresolved_prior_run"
                 )
+            if {unit for _, unit, _ in accounts} != amounts.keys() or any(
+                available < amounts[unit] for _, unit, available in accounts
+            ):
+                raise Rejected("counter_budget_required")
             for account, unit, _ in accounts:
                 n = amounts[unit]
                 db.execute(
@@ -124,7 +146,21 @@ class CounterExecution(PostgresExecution):
                     account,
                     Entry("unknown", attempt.run, n, unknown=n),
                 )
-        raw = CounterProgram(assignments).execute(issued)
+            regime: CounterRegime | None = None
+            if environment is not None:
+                (invocation_number,) = _one(
+                    db.execute(
+                        "SELECT count(*) FROM counter_invocation WHERE project_id=%s",
+                        (ctx.project,),
+                    )
+                )
+                regime = environment.regime_for_invocation(int(invocation_number))
+        program = (
+            CounterProgram(assignments)
+            if regime is None
+            else CounterProgram(assignments, regime=regime)
+        )
+        raw = program.execute(issued)
         try:
             output = json.loads(raw)
         except ValueError as error:
@@ -147,6 +183,8 @@ class CounterExecution(PostgresExecution):
         ):
             raise Rejected("counter_invalid_meter")
         with self._live(ctx, workflow, task, attempt) as (db, live):
+            if panel.methods is not None:
+                check_plan_authority(db, ctx, manifest)
             withdrawn, sources = version_ancestry(db, ctx, manifest)
             checked_sources(db, ctx, sources)
             if withdrawn:

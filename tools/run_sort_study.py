@@ -1,4 +1,4 @@
-"""Windows bridge for the single approved Item 132 run, inside its neutral Orca terminal."""
+"""Drive one owner-pinned public sorting study through native, subscription-only Codex."""
 
 import argparse
 import hashlib
@@ -117,7 +117,12 @@ def covered_interval(before: dict[str, Any], after: dict[str, Any]) -> bool:
 class Transport:
     def __init__(self, root: Path, args: argparse.Namespace):
         self.root, self.args = root, args
-        self.workspace = WORKSPACE
+        self.timed = getattr(args, "subscription", None) is not None
+        self.study_id = str(args.subscription) if self.timed else STUDY
+        self.authority = "subscription-" + self.study_id if self.timed else AUTHORITY
+        self.workspace = (
+            Path("D:/EurekaRun") / self.study_id / "workspace" if self.timed else WORKSPACE
+        )
         if not re.fullmatch(r"[a-f0-9]{64}", args.container):
             raise ValueError("immutable local container ID required")
         self.project = str(UUID(args.project))
@@ -129,7 +134,7 @@ class Transport:
         )
 
     def verify_release(self) -> dict[str, Any]:
-        raw = (self.root / "c2-approval.json").read_bytes()
+        raw = (self.root / ("subscription.json" if self.timed else "c2-approval.json")).read_bytes()
         if (
             len(raw) > 8192
             or digest(raw) != self.args.approval_sha256
@@ -139,10 +144,11 @@ class Transport:
         release = json.loads(raw)
         if (
             release["project"] != self.project
-            or release["study"] != STUDY
+            or release["study"] != self.study_id
             or release["account_ref"] != self.args.account
-            or release["model"] != MODEL
-            or release["decision"] != "owner_c2_released"
+            or release["model"] != ("gpt-6.2-sol" if self.timed else MODEL)
+            or release["decision"]
+            != ("owner_released_local_subscription" if self.timed else "owner_c2_released")
         ):
             raise RuntimeError("sort_release_mismatch")
         return release
@@ -177,27 +183,44 @@ class Transport:
                 "eureka.private_sort_study",
                 self.project,
                 op,
+                *(["--subscription"] if self.timed else []),
             ],
             json.dumps(dict(expected_version=version, evidence=evidence)).encode(),
         )
         if (
             view["study"]["permission"]["approval_sha256"] != self.args.approval_sha256
-            or view["study"]["run_ref"] != STUDY
+            or view["study"]["run_ref"] != self.study_id
             or digest(view["prompt"].encode()) != view["study"]["turn"]["request_sha256"]
         ):
             raise RuntimeError("sort_context_mismatch")
         return view
 
     def coverage(self) -> dict[str, Any]:
-        return subscription_snapshot(
-            self.args.account, self.workspace, self.client(self.verify_release())
-        )
+        release = self.verify_release()
+        snapshot = subscription_snapshot(self.args.account, self.workspace, self.client(release))
+        if self.timed:
+            if snapshot["orca_account"] != release["orca_account"]:
+                raise RuntimeError("orca_account_changed")
+            snapshot.update(
+                authority=self.authority, model_requested=release["model"], effort=release["effort"]
+            )
+        return snapshot
 
     def receipt(
         self, view: dict[str, Any], raw: bytes, when: str, journal: TrialJournal
     ) -> dict[str, Any]:
         verify_text_turn(raw)
-        thread, turn_id, model, usage, answer = result(raw, self.workspace)
+        if self.timed:
+            release = self.verify_release()
+            thread, turn_id, model, usage, answer = result(
+                raw,
+                self.workspace,
+                expected_model=release["model"],
+                expected_effort=release["effort"],
+                prompt_sha256=view["study"]["turn"]["request_sha256"],
+            )
+        else:
+            thread, turn_id, model, usage, answer = result(raw, self.workspace)
         before, after = journal.last("quota_before"), journal.last("quota_after")
         measured_cost = (
             0
@@ -305,15 +328,24 @@ class Transport:
             schema.write_text(json.dumps(view["response_schema"]), encoding="utf-8")
             journal.fact(
                 "launch_intent",
-                dict(terminal=os.environ["ORCA_TERMINAL_HANDLE"], at=utc().isoformat()),
+                dict(terminal=os.environ.get("ORCA_TERMINAL_HANDLE"), at=utc().isoformat()),
             )
 
             def check_live() -> None:
                 self.host("check", view["version_ref"])
                 self.coverage()
 
+            argv = proposal_command(binary)
+            if self.timed:
+                release = self.verify_release()
+                argv[argv.index("-m") + 1] = release["model"]
+                argv[argv.index('model_reasoning_effort="low"')] = (
+                    f'model_reasoning_effort="{release["effort"]}"'
+                )
+            else:
+                argv.extend(["--output-schema", str(schema)])
             code, raw = single_process(
-                [*proposal_command(binary), "--output-schema", str(schema), "-"],
+                [*argv, "-"],
                 view["prompt"].encode(),
                 self.workspace,
                 deadline,
@@ -347,7 +379,9 @@ class Transport:
             journal.fact("delivery", {**proof, "answer": None, "receipt": receipt})
 
     def run(self) -> dict[str, Any]:
-        if not os.environ.get("ORCA_TERMINAL_HANDLE") or Path.cwd().resolve() != self.workspace:
+        if (
+            not self.timed and not os.environ.get("ORCA_TERMINAL_HANDLE")
+        ) or Path.cwd().resolve() != self.workspace:
             raise RuntimeError("neutral_orca_terminal_required")
         release = self.verify_release()
         self.client(release)
@@ -398,10 +432,10 @@ class Transport:
 
     def _drive(self) -> dict[str, Any]:
         """Drive only from committed host views, including after a controller restart."""
-        machine = TrialJournal(self.root, AUTHORITY)
+        machine = TrialJournal(self.root, self.authority)
         with closing(machine.db):
             machine.reserve(self.args.approval_sha256, self.binding)
-            if not machine.last("opened"):
+            if not self.timed and not machine.last("opened"):
                 machine.fact("preflight", self.coverage())
             view = self.host("open")
             clock = {
@@ -411,14 +445,14 @@ class Transport:
             if machine.last("opened") not in (None, clock):
                 raise RuntimeError("sort_window_changed")
             machine.fact("opened", clock)
-            for _ in range(16):
+            while True:
                 study = view["study"]
                 n = study["round_number"]
-                if n not in (1, 2):
+                if type(n) is not int or n < 1 or (not self.timed and n not in (1, 2)):
                     raise RuntimeError("sort_limit")
                 slot = self.root / f"slot-{n}"
                 slot.mkdir(exist_ok=True)
-                journal = TrialJournal(slot, f"{AUTHORITY}/{n}")
+                journal = TrialJournal(slot, f"{self.authority}/{n}")
                 with closing(journal.db):
                     state = study["turn"]["state"]
                     event = study["detail"]["event"]
@@ -489,6 +523,9 @@ def main() -> None:
         action="store_true",
         help="Read the native account and quota without opening a study or submitting a turn",
     )
+    parser.add_argument(
+        "--subscription", type=UUID, help="Drive this explicitly authorized time-window run"
+    )
     parser.add_argument("--account", required=True)
     for name in ("container", "project", "approval-sha256"):
         parser.add_argument("--" + name)
@@ -505,7 +542,12 @@ def main() -> None:
         return
     if not (args.container and args.project and args.approval_sha256):
         parser.error("execution requires container, project and approval-sha256")
-    root = Path(os.environ["LOCALAPPDATA"]) / "Eureka" / "research" / AUTHORITY
+    root = (
+        Path(os.environ["LOCALAPPDATA"])
+        / "Eureka"
+        / "research"
+        / (("subscription-" + str(args.subscription)) if args.subscription else AUTHORITY)
+    )
     # Only one controller may query, submit or reconcile this pair of slots at a time.
     with (root / "controller.lock").open("a+b") as lock:
         lock.seek(0)

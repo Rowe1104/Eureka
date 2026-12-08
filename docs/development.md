@@ -326,3 +326,51 @@ python tools/run_orca_c1.py --container $containerId --project $projectId --acco
 宿主只导出已批准的目标、实际数字观测及固定响应结构。在空 Orca 文件夹中新建科研终端，Codex 创建新线程，标准输入只写一次。工具、记忆、技能发现、API key 环境、用户配置与仓库指令均隔离。Windows Job 绑定子进程寿命，宿主持续核查当前授权及截止时间。机上 SQLite 预留与发送意图跨进程和部署保留，恢复沿原编号登记回执。保持该目录及科研卷以备审计，不得删除账本以重新发送。整轮用量及回复来自新科研线程，后台请求数缺失时显示未知。结构无效、计费未知或到期会留下等待记录。
 
 若已有成功退出的执行回执但线程投影滞后，可运行 `python tools/run_orca_c1.py --reconcile`。该入口只查询原线程和订阅用量，以原研究目录、线程 ID、单轮 ID、模型及回复摘要为界登记新版本。产品分页尚未返回数据时，只检查该线程元数据指出的精确科研记录。核账时间晚于截止仍可登记原轮用量，已过期的研究不会据此启动新干预。
+## 阶段 A 私有离线发现入口
+
+在已初始化的私有开发环境中，用同一项目、同一操作者和同一 run UUID 运行两次下列入口。首次标准输入包含 `request.goal` 和 `request.sources`，分别为已登记的高层使命及其获准公开观测的精确版本 ID。宿主读取项目的批准方法和资源上限，返回冻结的 `context_version_ref` 与 `prompt`。只有批准映射包含 `counter_panel` 时，prompt 才包含该有限方法的公开用法。
+
+```sh
+python -m eureka.private_discovery "$PROJECT" --agenda --run-id "$RUN_ID" < command.json
+```
+
+第二次输入携带同一个 `request` 和 `replay`。合成工程案例用 `{"format":"synthetic_json","content":"…"}`，content 是符合冻结 prompt 中 schema 的 JSON 文本。Codex 原生单轮、无工具的 exec JSONL 可直接作为 `codex_exec_jsonl` 输入。受权的专用 Codex 工作区也可通过下列只读适配器，从绑定的单轮会话取得 `codex_thread_read` 回放对象。该命令用本机 Codex app-server 检查工作区、thread、turn、实际用户输入和最终答复。在没有单独授权的研究线程时，用合成材料验证协议。
+
+```sh
+python tools/read_agenda_turn.py "$DEDICATED_WORKSPACE" "$THREAD_ID" "$TURN_ID" < frozen-prompt.json
+```
+
+`AgendaHost.selected(ctx, goal, selection_version)` 返回 B 所用的选题、冻结上下文、研究单元、假设、审查及确切来源版本。再次提交须使用原请求及同一内容摘要。缺少完整答复时保留等待记录，可在原键继续。结构无效的完整提交会留下拒绝记录。选择记录保存所有候选、政策版本、分数和未选原因。授权、计划冻结和执行许可仍在相应命令中裁决。
+
+这些入口的模式为 `offline_replay`，研究调用和本次增量费用均为 0，原始供应商结算回执缺失。将来真实派发须先绑定候选、获准 Codex 账号与客户端、材料、执行与网络边界、调用/token/费用/时限和原键计量；既有 WP-04 专项授权只适用于其原范围。
+
+### 原生 Codex 派发的零研究调用验收
+
+在独立 Development 部署中，`tools/run_agenda_turn.py` 使用 `--agenda-native` 的 DARE 入口预留一次原键提交，在事务外启动实际 Codex CLI。它使用空凭证目录、只读沙箱、禁用工具和回环推理地址。合成接收器在响应前复核同一许可、精确 prompt 和请求上限。宿主按原键核对 thread、turn、模型、响应和计量，然后原子写入选择和工程结算。模式为 `codex_native_loopback`，token 由合成服务端提供。
+
+宿主从可信部署环境取得 `EUREKA_AGENDA_DOMAIN=development`、候选 `EUREKA_AGENDA_CANDIDATE`、独立审批摘要 `EUREKA_AGENDA_OWNER_PIN` 和只读挂载的 `/run/eureka-agenda-release/approval.json`。批准字段见 `eureka.dare.agenda_admission.AgendaRelease`。其中绑定精确冻结输入、候选与镜像、客户端摘要、账号、目的地、期限及资源上限。本地替身账号为 `no_credentials`。同目录出现 `withdrawn` 即阻断后续活动。没有批准时禁止派发。Windows 工程验收入口如下。
+
+```sh
+python tools/run_agenda_turn.py CONTAINER_ID PROJECT_UUID RUN_UUID request.json fixture-answer.json ORIGINAL_JOURNAL_DIR
+```
+
+`request.json` 是 goal/sources 对象，`fixture-answer.json` 是绑定原请求的合成答案。每个 run 使用专属日志目录。中断后用原参数重入，只恢复原键已有的交付记录；无法确定发送结果时保持 UNKNOWN。
+
+Codex CLI 0.174.0 在禁用工具和显式重试后，一次 exec 仍可能产生多个推理 POST。其 turn/start 接口缺少能在派发前强制实施的总 token 和推理请求上限。原有按后台请求数和 token 硬封顶的 agenda 放行记录仍返回 `codex_hard_meter_unavailable`。e1714 的普通订阅排序研究使用下方独立的时间窗口批准及正常入口。旧 WP-04 发布文件只适用于原研究。
+
+新建 Development 项目时，在 `python -m eureka.private_bootstrap --study "$OBSERVATIONS" --agenda-counter-goal "$MISSION"` 后可加 `--agenda-rounds 1`、`2` 或 `3`，默认一轮。研究包仍按每轮 300 action、9750 world_tick 配置。初始项目账户分别为 300 / 18601、600 / 28351、900 / 38101（action / world_tick）。后两档每多一轮增加该轮的实际用量，末轮沿用原单轮的峰值预留余量。每轮可产生一个主实验和一次独立复验。轮数进入初建清单摘要，重复初始化时核对该摘要；改轮数须另建项目。
+
+已完成的本地原生回执可在期限后按原请求、冻结提示、授权摘要、thread/turn 和计量身份对账。当前 grant 和材料读权仍须有效。宿主登记 `reconciled_after_deadline`、真实的回环计量及答复摘要，保留历史记录；过期交付不产生新选题或发送权。
+
+
+### 公开排序研究的普通订阅运行
+
+新建 Development 排序项目时使用 `python -m eureka.private_bootstrap --bounded-goal "$MISSION"`，启动该项目的正常事件消费者。时间窗口批准记录使用 `subscription-window@1`，绑定唯一 study UUID、project、goal、manager grant、公开使命摘要、实际候选及 runtime image、Codex 0.174.0 二进制摘要、普通订阅账号和 Orca 账号、gpt-6.2-sol/medium。只准公开整数排序条件和本次经复核的测量。批准时冻结 issued_at 和 not_after，并从独立受信配置固定 SHA-256。启动排队时间计入窗口。宿主以只读方式装载 `/run/eureka-sort-release/subscription.json`，使用 Development 域及 `EUREKA_SORT_OWNER_PIN`、`EUREKA_SORT_CANDIDATE`。原 WP-04 两轮批准与本次批准分别验证。
+
+Windows 控制器使用空 `D:/EurekaRun/<study>/workspace`；把同一批准文件放在 `%LOCALAPPDATA%/Eureka/research/subscription-<study>/subscription.json`。从空目录执行：
+
+```sh
+python /path/to/repo/tools/run_sort_study.py --subscription STUDY_UUID --account PROVIDER_ACCOUNT --project PROJECT_UUID --container FULL_CONTAINER_ID --approval-sha256 APPROVED_PIN
+```
+
+进程自动根据 DARE 已提交状态准备/预留、发出单轮原生请求、核对原 thread/turn/模型/档位/提示摘要、保存实际用量、冻结预测、运行白名单测量并独立复算。下一轮据公开测量选择新实验、停止或等待。相同入口恢复原窗口和原 journal；已发出的未知请求占用原键，禁止重发。普通订阅须禁用额外积分和 API 计费；没有合格账号、无法确认费用、签名绑定失效、撤权或到期则停止。后台推理 POST 数不可核实，记录为未知。

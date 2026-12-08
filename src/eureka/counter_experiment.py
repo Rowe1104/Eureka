@@ -14,6 +14,7 @@ from eureka.dare.counter_contracts import (
     Assignment,
     Cohort,
     CounterPanel,
+    CounterRegime,
     CounterResult,
     Observation,
 )
@@ -197,17 +198,33 @@ def plan(hypothesis: UUID, review: UUID, forecast: Forecast) -> ExperimentPlan:
 class CounterProgram:
     """ExecutorPort for the installed script. No credentials, inherited descriptors or arbitrary code."""
 
-    def __init__(self, assignments: Sequence[tuple[str, int, tuple[str, ...]]]) -> None:
+    def __init__(
+        self,
+        assignments: Sequence[tuple[str, int, tuple[str, ...]]],
+        *,
+        regime: CounterRegime | None = None,
+    ) -> None:
         self.assignments = assignments
+        self.regime = regime
 
     def execute(self, context: IssuedContext) -> bytes:
         if context.truncated or len(context.items) != 1:
             raise Rejected("counter_material_mismatch")
-        return run_panel(self.assignments)
+        if self.regime is None or self.regime.is_default:
+            return run_panel(self.assignments)
+        return run_panel(self.assignments, self.regime)
 
 
-def run_panel(assignments: Sequence[tuple[str, int, tuple[str, ...]]]) -> bytes:
-    raw = json.dumps(assignments, separators=(",", ":")).encode()
+def run_panel(
+    assignments: Sequence[tuple[str, int, tuple[str, ...]]],
+    regime: CounterRegime | None = None,
+) -> bytes:
+    payload: object = (
+        assignments
+        if regime is None or regime.is_default
+        else {"roster": assignments, "gain": regime.gain, "confound": regime.confound}
+    )
+    raw = json.dumps(payload, separators=(",", ":")).encode()
     if len(raw) > 8192:
         raise Rejected("counter_allocation_mismatch")
     try:

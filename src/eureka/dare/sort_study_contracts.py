@@ -18,6 +18,7 @@ from eureka.dare.bounded_contracts import (
     Waiting,
 )
 from eureka.dare.sort_approval import Digest
+from eureka.dare.subscription_window import SubscriptionPermission
 
 
 class ResultSource(Frozen):
@@ -66,5 +67,21 @@ class SortStudy(Frozen):
     rationale: Text | None
     detail: Annotated[
         Observed | Proposed | Judged | Waiting | OrcaTurnEvent | MeasurementIntent,
+        Field(discriminator="event"),
+    ]
+
+
+class SubscriptionStudy(Frozen):
+    schema_version: Literal["sort-subscription@1"] = "sort-subscription@1"
+    subject: Literal["integer-insertion-sort@1"] = "integer-insertion-sort@1"
+    run_ref: UUID
+    previous_version_ref: UUID
+    round_number: int = Field(strict=True, ge=1)
+    permission: SubscriptionPermission
+    turn: OrcaTurnReceipt
+    prior_result: ResultSource | None
+    rationale: Text | None
+    detail: Annotated[
+        Observed | Proposed | MeasurementIntent | Judged | Waiting | OrcaTurnEvent,
         Field(discriminator="event"),
     ]

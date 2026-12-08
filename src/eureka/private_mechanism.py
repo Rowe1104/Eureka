@@ -9,6 +9,8 @@ from os import environ
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
+from eureka.agenda_counter import PLANNER
+from eureka.agenda_host import SelectedDirection
 from eureka.counter_experiment import (
     METHOD,
     SCOPE,
@@ -22,11 +24,12 @@ from eureka.counter_experiment import (
 )
 from eureka.dare.counter_contracts import Cohort, CounterPanel, CounterResult
 from eureka.dare.counter_execution import CounterExecution
+from eureka.dare.counter_planning import counter_step
 from eureka.dare.domain.authority import CommandContext, Consent, MaterialConsent, Rejected, Scope
 from eureka.dare.domain.claims import ClaimDraft
 from eureka.dare.domain.execution import Attempt
 from eureka.dare.domain.materials import MaterialObject, Upload
-from eureka.dare.domain.research import Explanation, Proposal, Step
+from eureka.dare.domain.research import Explanation, Proposal
 from eureka.dare.foundation_refs import checked_sources, version_ancestry
 from eureka.dare.materials import MaterialStore
 from eureka.dare.postgres import _authorize, _grants, _one
@@ -121,10 +124,24 @@ class CounterStudy(PostgresResearchFoundation):
         forecast = expand_forecast(
             h, _parse(self.store.read(ctx.project, objects[0])), observed.conditions
         )
-        exp = plan(hyp, review, forecast)
+        return self._freeze_plan(context, hyp, review, h, plan(hyp, review, forecast))
+
+    def _freeze_plan(
+        self,
+        context: UUID,
+        hyp: UUID,
+        review: UUID,
+        h: MechanismHypothesis,
+        exp: ExperimentPlan,
+        *,
+        selection: SelectedDirection | None = None,
+        plan_ref: UUID | None = None,
+    ) -> tuple[UUID, UUID, UUID, UUID, CounterPanel, str]:
         if exp.counter_panel is None:
             raise Rejected("counter_plan_required")
-        key = str(review)
+        identity = uuid5(selection.selection_version, PLANNER) if selection else review
+        key = str(identity)
+        scope = "Public synthetic counter, input lengths 3 through 62" if selection else SCOPE
 
         def draft(
             label: str,
@@ -134,13 +151,13 @@ class CounterStudy(PostgresResearchFoundation):
         ) -> ResearchDraft:
             return ResearchDraft(
                 goal_ref=self.goal,
-                record_id=uuid5(review, label),
+                record_id=uuid5(identity, label),
                 source_refs=(self.source, *extra),
                 links=links,
                 payload=body,
             )
 
-        plan_ref = self.record_research_version(
+        plan_ref = plan_ref or self.record_research_version(
             self.ctx("researcher", key + "/plan"),
             draft(
                 "plan",
@@ -159,7 +176,7 @@ class CounterStudy(PostgresResearchFoundation):
                 hyp,
                 h.mechanism,
                 h.prediction,
-                SCOPE,
+                scope,
                 h.alternatives[0].prediction,
                 h.falsifier,
                 "privately test independently reviewed counter forecast",
@@ -169,7 +186,7 @@ class CounterStudy(PostgresResearchFoundation):
         profile = EvidenceProfile(
             claim_ref=claim,
             claim_class="constructible",
-            scope=SCOPE,
+            scope=scope,
             required=("E4", "E5"),
             independence=exp.independent_unit,
             held_conditions=exp.held_conditions,
@@ -184,17 +201,19 @@ class CounterStudy(PostgresResearchFoundation):
             self.ctx("researcher", key + "/profile"), draft("profile", profile, (pl,))
         )
         code_sha = digest(code_archive())
-        code = self.code_snapshot(ctx, self.config.ref("wp03/code/sha256/" + code_sha))
+        code = self.code_snapshot(
+            self.ctx("researcher", key + "/code"), self.config.ref("wp03/code/sha256/" + code_sha)
+        )
         manifest = ResearchManifest(
             code=code,
             environment=platform.python_implementation() + "@" + platform.python_version(),
             dependencies="Python standard library for the fixed counter",
-            model_version="none",
-            prompt_version="none",
+            model_version="offline replay; provider model unverified" if selection else "none",
+            prompt_version=f"agenda@1/context/{context}" if selection else "none",
             data_versions=(self.source,),
             seeds=("deterministic fixed finite roster",),
             method_version=METHOD,
-            protocol_version=METHOD,
+            protocol_version=PLANNER if selection else METHOD,
             scoring_version=signed_plan("behavior")["manifest"]["image_sha256"],
             resources=exp.resources,
             snapshot_ref=None,
@@ -210,7 +229,9 @@ class CounterStudy(PostgresResearchFoundation):
         )
         return context, hyp, plan_ref, manifest_ref, exp.counter_panel, code_sha
 
-    def propose(self, manifest: UUID, panel: CounterPanel) -> dict[str, UUID]:
+    def propose(
+        self, manifest: UUID, panel: CounterPanel, selection: SelectedDirection | None = None
+    ) -> dict[str, UUID]:
         ctx = self.ctx("researcher", str(manifest) + "/propose")
         with self._authorized(ctx, Scope.ADMIN) as (db, _, _):
             prior = db.execute(
@@ -231,26 +252,15 @@ class CounterStudy(PostgresResearchFoundation):
                 )[0]
             )
         first = panel.assignments[0]
-        steps = tuple(
-            Step(
-                name,
-                name,
-                "obs@1",
-                60,
-                {
-                    "action": 150,
-                    "world_tick": sum(
-                        a.length * len(a.order) for a in panel.assignments if a.cohort == cohort
-                    ),
-                },
-                depends_on=(TASKS["primary"],) if cohort == "replication" else (),
-            )
-            for cohort, name in TASKS.items()
-        )
+        steps = tuple(counter_step(panel, cohort) for cohort in TASKS)
         body = Proposal(
-            SCOPE,
+            selection.proposal.question if selection else SCOPE,
             (self.source,),
-            (
+            tuple(
+                Explanation(h.mechanism, str(h.prediction)) for h in selection.proposal.hypotheses
+            )
+            if selection
+            else (
                 Explanation("retained candidate", str(first.primary_prediction)),
                 Explanation("competing prediction", str(first.competing_predictions[-1])),
             ),
@@ -376,15 +386,19 @@ class CounterStudy(PostgresResearchFoundation):
                 != [self.config.ref("program"), self.config.ref("replicator")]
             ):
                 raise Rejected("independence_unmet")
-            unit, claim_version = _one(
+            unit, claim_version, scope = _one(
                 db.execute(
-                    """SELECT (u->>'version_ref')::uuid,(p.payload->>'claim_version_ref')::uuid
+                    """SELECT (u->>'version_ref')::uuid,(p.payload->>'claim_version_ref')::uuid,p.payload->>'scope'
                 FROM research_version h CROSS JOIN LATERAL jsonb_array_elements(h.links) u
                 JOIN research_version m ON (m.project_id,m.version_ref)=(h.project_id,%s)
                 CROSS JOIN LATERAL jsonb_array_elements(m.links) prof JOIN research_version p
                   ON (p.project_id,p.version_ref)=(m.project_id,(prof->>'version_ref')::uuid)
                 WHERE (h.project_id,h.version_ref,h.kind)=(%s,%s,'mechanism_hypothesis')
-                AND u->>'role'='research_unit' AND p.kind='evidence_profile'""",
+                AND u->>'role'='research_unit' AND p.kind='evidence_profile'
+                AND EXISTS (SELECT FROM jsonb_array_elements(m.links) plan_link
+                    JOIN research_version plan ON (plan.project_id,plan.version_ref)=
+                    (m.project_id,(plan_link->>'version_ref')::uuid)
+                    WHERE plan.kind='experiment_plan' AND plan.payload->'counter_panel'->>'hypothesis_ref'=h.version_ref::text)""",
                     (manifest, judge.project, hypothesis),
                 )
             )
@@ -395,7 +409,7 @@ class CounterStudy(PostgresResearchFoundation):
                 else "negative"
                 if direction == "challenge"
                 else "undetermined",
-                summary=f"{direction}: {SCOPE}; primary {results[0].verdict}, replication {results[1].verdict}.",
+                summary=f"{direction}: {scope}; primary {results[0].verdict}, replication {results[1].verdict}.",
                 claim_version_ref=claim_version,
                 knowledge_version_ref=None,
                 analysis_ref=None,
@@ -425,8 +439,15 @@ class CounterStudy(PostgresResearchFoundation):
             return ref, direction
 
     def run(self, context: UUID | None = None) -> dict[str, object]:
-        context, hyp, plan_ref, manifest, panel, code_sha = self.freeze(context)
-        intents = self.propose(manifest, panel)
+        return self._run_frozen(self.freeze(context))
+
+    def _run_frozen(
+        self,
+        frozen: tuple[UUID, UUID, UUID, UUID, CounterPanel, str],
+        selection: SelectedDirection | None = None,
+    ) -> dict[str, object]:
+        context, hyp, plan_ref, manifest, panel, code_sha = frozen
+        intents = self.propose(manifest, panel, selection)
         results: dict[Cohort, CounterResult] = {}
         for index, (cohort, name) in enumerate(TASKS.items()):
             if cohort == "replication" and results["primary"].reason.startswith("terminal_task_"):
@@ -452,9 +473,10 @@ class CounterStudy(PostgresResearchFoundation):
             else:
                 result = self.cohort(manifest, panel, code_sha, cohort, intents[name], index)
             results[cohort] = result
-        self.material_grant("staff", manifest, None)
+        if selection is None:
+            self.material_grant("staff", manifest, None)
         finding, direction = self.decision(manifest, hyp)
-        return dict(
+        result_view: dict[str, object] = dict(
             project_id=str(self.config.ref("project")),
             goal_ref=str(self.goal),
             context_ref=str(context),
@@ -467,6 +489,30 @@ class CounterStudy(PostgresResearchFoundation):
                 k: v.model_dump(mode="json", exclude={"observations"}) for k, v in results.items()
             },
         )
+        if selection:
+            base = self.ctx("counter-reviewer", str(manifest) + "/read-verification")
+            viewer = replace(base, grant=uuid5(manifest, "counter-reviewer/None"))
+            with self._authorized(viewer, Scope.RESEARCH_READ) as (db, _, grant):
+                _authorize(db, base, _grants(db, base)[base.grant], Scope.RESEARCH_READ)
+                withdrawn, sources = version_ancestry(db, viewer, finding)
+                checked_sources(db, viewer, sources)
+                if withdrawn:
+                    raise Rejected("withdrawn_reference")
+                result_view["receipt_refs"] = {
+                    cohort: str(ref)
+                    for cohort, ref in db.execute(
+                        """SELECT payload->'counter_result'->>'cohort',receipt_ref FROM research_append
+                        WHERE (project_id,version_ref,operation)=(%s,%s,'receipt') ORDER BY sequence""",
+                        (viewer.project, manifest),
+                    )
+                }
+                _authorize(db, viewer, grant, Scope.RESEARCH_READ)
+            result_view["status"] = (
+                "verified"
+                if all(r.run_ref and r.received_slots == r.planned_slots for r in results.values())
+                else "incomplete"
+            )
+        return result_view
 
     def cohort(
         self,
@@ -561,7 +607,6 @@ class CounterStudy(PostgresResearchFoundation):
                     "counter_invalid_output",
                     "counter_invalid_meter",
                     "counter_executor_limit",
-                    "counter_unresolved_prior_run",
                 }:
                     raise
                 failure = str(error)
@@ -656,7 +701,9 @@ class CounterStudy(PostgresResearchFoundation):
                 permit_ref=permit,
                 executor_ref=owner,
                 validator_ref=judge.actor,
-                method_ref=self.config.ref("study/method/" + TASKS[cohort]),
+                method_ref=panel.methods[cohort].method_ref
+                if panel.methods
+                else self.config.ref("study/method/" + TASKS[cohort]),
                 artifact_ref=artifact,
             )
         )
@@ -678,12 +725,32 @@ class CounterStudy(PostgresResearchFoundation):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=UUID)
-    parser.add_argument("candidate")
+    parser.add_argument("candidate", nargs="?")
+    parser.add_argument("--selection", type=UUID, help="Exact Development agenda selection version")
     parser.add_argument(
         "--context", type=UUID, help="existing retained WP-02 discovery context version"
     )
     args = parser.parse_args()
     host = Deployment.load()
+    if args.selection is not None:
+        from eureka.private_agenda_counter import AgendaCounterStudy
+
+        if (
+            args.context
+            or args.candidate
+            or args.project != host.config.ref("project")
+            or environ.get("EUREKA_PRIVATE_PREVIEW") == "1"
+        ):
+            raise Rejected("private_development_only")
+        host.check()
+        print(
+            json.dumps(
+                AgendaCounterStudy(host.connections.pg, host.store, host.config).run_selected(
+                    args.selection
+                )
+            )
+        )
+        return
     if args.project != host.config.ref("project") or environ.get("EUREKA_PRIVATE_PREVIEW") != "1":
         raise Rejected("synthetic_preview_required")
     stamp = PreviewBuild.model_validate_json(Path("/run/eureka-preview/build.json").read_bytes())

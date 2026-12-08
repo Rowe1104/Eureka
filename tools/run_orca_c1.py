@@ -10,7 +10,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Timer
+from threading import Lock, Timer
 from typing import Any
 from uuid import UUID
 
@@ -175,7 +175,21 @@ def single_process(
             proc.kill()
             raise
         # This guard runs even when the host's independent authorization check is slow.
-        watchdog = Timer(remaining, proc.kill)
+        guard_lock = Lock()
+        closed = False
+
+        def stop_tree() -> None:
+            nonlocal closed
+            with guard_lock:
+                if not closed:
+                    close()
+                    closed = True
+
+        remaining = (deadline - utc()).total_seconds()
+        if remaining <= 0:
+            stop_tree()
+            raise TimeoutError
+        watchdog = Timer(remaining, stop_tree)
         watchdog.start()
         try:
             while True:
@@ -193,24 +207,46 @@ def single_process(
                     check()
         finally:
             watchdog.cancel()
-            close()
+            stop_tree()
             proc.wait(timeout=5)
 
 
 def result(
-    raw: bytes, workspace: Path, *, env: dict[str, str] | None = None
+    raw: bytes,
+    workspace: Path,
+    *,
+    env: dict[str, str] | None = None,
+    expected_model: str = MODEL,
+    expected_effort: str | None = None,
+    prompt_sha256: str | None = None,
 ) -> tuple[str, str, str, dict[str, Any], str]:
     rows = [json.loads(s) for s in raw.splitlines() if s.strip()]
     threads = [r["thread_id"] for r in rows if r["type"] == "thread.started"]
     usages = [r["usage"] for r in rows if r["type"] == "turn.completed"]
     if len(threads) != 1 or len(usages) != 1 or sum(r["type"] == "turn.started" for r in rows) != 1:
         raise ValueError("unexpected_turn_count")
-    thread, turn, answer = completed_thread(workspace, threads[0], env=env)
+    if expected_effort is None and prompt_sha256 is None and expected_model == MODEL:
+        thread, turn, answer = completed_thread(workspace, threads[0], env=env)
+    else:
+        thread, turn, answer = completed_thread(
+            workspace,
+            threads[0],
+            env=env,
+            expected_model=expected_model,
+            expected_effort=expected_effort,
+            prompt_sha256=prompt_sha256,
+        )
     return thread["id"], turn["id"], thread["model"], usages[0], answer
 
 
 def completed_thread(
-    workspace: Path, thread_id: str, *, env: dict[str, str] | None = None
+    workspace: Path,
+    thread_id: str,
+    *,
+    env: dict[str, str] | None = None,
+    expected_model: str = MODEL,
+    expected_effort: str | None = None,
+    prompt_sha256: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     summary, page = metadata(
         workspace,
@@ -226,10 +262,10 @@ def completed_thread(
         or page.get("nextCursor")
         or len(page["data"]) > 1
         or Path(thread["cwd"]).resolve() != workspace.resolve()
-        or thread.get("model") != MODEL
+        or thread.get("model") != expected_model
     ):
         raise ValueError("provider_thread_mismatch")
-    if not page["data"]:
+    if not page["data"] or prompt_sha256 is not None:
         # 0.174 can return an empty paginated projection for a completed exec.
         # Its official exact-thread metadata also supplies the file of this research thread.
         path = Path(thread["path"])
@@ -241,6 +277,7 @@ def completed_thread(
         ):
             raise ValueError("research_transcript_not_bound")
         starts, contexts, ends = [], [], []
+        user_inputs: list[str] = []
         token_usage = {}
         with path.open(encoding="utf-8") as f:
             header = json.loads(next(f))
@@ -255,6 +292,15 @@ def completed_thread(
                 data = row["payload"]
                 if row["type"] == "turn_context":
                     contexts.append((data.get("turn_id"), data.get("model")))
+                    if expected_effort is not None and data.get("effort") != expected_effort:
+                        raise ValueError("research_turn_effort_mismatch")
+                elif row["type"] == "response_item" and data.get("role") == "user":
+                    for block in data.get("content", []):
+                        if block.get("type") != "input_text" or not isinstance(
+                            block.get("text"), str
+                        ):
+                            raise ValueError("unexpected_research_input")
+                        user_inputs.append(block["text"])
                 elif row["type"] == "event_msg" and data.get("type") == "task_started":
                     starts.append(data["turn_id"])
                 elif row["type"] == "event_msg" and data.get("type") == "task_complete":
@@ -265,9 +311,15 @@ def completed_thread(
             len(starts) != 1
             or len(ends) != 1
             or starts[0] != ends[0][0]
-            or set(contexts) != {(starts[0], MODEL)}
+            or set(contexts) != {(starts[0], expected_model)}
         ):
             raise ValueError("unverified_research_turn")
+        if prompt_sha256 is not None and (
+            not user_inputs
+            or digest(user_inputs[-1].encode()) != prompt_sha256
+            or any(not line.startswith("<environment_context>") for line in user_inputs[:-1])
+        ):
+            raise ValueError("research_prompt_mismatch")
         turn_id, ended, answer = ends[0]
         if not isinstance(answer, str) or not 0 < len(answer.encode()) <= 16384:
             raise ValueError("missing_final_answer")

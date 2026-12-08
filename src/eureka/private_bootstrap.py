@@ -23,6 +23,8 @@ from cryptography.x509.oid import NameOID
 from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
+from eureka.agenda_counter import PLANNER, TOTAL_RESOURCES
+from eureka.dare.counter_contracts import CounterEnvironment
 from eureka.dare.domain.authority import Consent, Manifest, Rejected, Scope
 from eureka.dare.domain.research import Coverage, Goal
 from eureka.dare.postgres import _digest, _one
@@ -234,9 +236,20 @@ def manifest_digest(
     failure_visibility: bool = False,
     method_trial: bool = False,
     mechanism: bool = False,
+    agenda_goal: str | None = None,
+    agenda_rounds: int = 1,
+    counter_environment: CounterEnvironment | None = None,
 ) -> str:
     if mechanism and study is not None:
-        return _digest(["counter-intervention@1", study.model_dump(), action_limit, RULES])
+        inputs: list[object] = ["counter-intervention@1", study.model_dump(), action_limit, RULES]
+        if agenda_goal:
+            inputs.extend([PLANNER, agenda_goal, TOTAL_RESOURCES])
+            # Preserve the original one-round manifest digest on existing installations.
+            if agenda_rounds != 1:
+                inputs.append({"agenda_rounds": agenda_rounds})
+            if counter_environment is not None and not counter_environment.is_default:
+                inputs.append({"counter_environment": counter_environment.model_dump(mode="json")})
+        return _digest(inputs)
     if failure_visibility:
         return _digest([visibility.PROTOCOL, visibility.source(), action_limit, RULES])
     if study is None:
@@ -259,7 +272,13 @@ def install_project(
     bounded_goal: str | None = None,
     *,
     bounded_practice: bool = False,
+    agenda_goal: str | None = None,
+    agenda_rounds: int = 1,
+    counter_environment: CounterEnvironment | None = None,
 ) -> UUID:
+    if counter_environment is not None and not counter_environment.is_default:
+        if not (mechanism and agenda_goal) or environ.get("EUREKA_PRIVATE_PREVIEW") == "1":
+            raise Rejected("invalid_counter_environment")
     manager = config.context("manager", "create project")
     project = manager.project
     db.execute(
@@ -291,6 +310,9 @@ def install_project(
                 failure_visibility=failure_visibility,
                 method_trial=method_trial,
                 mechanism=mechanism,
+                agenda_goal=agenda_goal,
+                agenda_rounds=agenda_rounds,
+                counter_environment=counter_environment,
             ),
             _digest({"count": "integer"}),
             config.ref("bootstrap/approval"),
@@ -340,6 +362,9 @@ def install_project(
             source_version,
             method_trial=method_trial,
             mechanism=mechanism,
+            agenda_goal=agenda_goal,
+            agenda_rounds=agenda_rounds,
+            counter_environment=counter_environment,
         )
     if bounded_goal is not None:
         from eureka.private_bounded_setup import install
@@ -455,7 +480,33 @@ def bootstrap(
     wp03_preview: bool = False,
     bounded_goal: str | None = None,
     bounded_practice: bool = False,
+    agenda_goal: str | None = None,
+    agenda_rounds: int | None = None,
+    counter_environment: CounterEnvironment | None = None,
 ) -> UUID:
+    if (
+        counter_environment is not None
+        and not counter_environment.is_default
+        and (not agenda_goal or environ.get("EUREKA_PRIVATE_PREVIEW") == "1")
+    ):
+        raise Rejected("invalid_counter_environment")
+    if agenda_rounds is not None and (
+        not agenda_goal or type(agenda_rounds) is not int or agenda_rounds not in (1, 2, 3)
+    ):
+        raise Rejected("invalid_agenda_rounds")
+    rounds = agenda_rounds or 1
+    if agenda_goal is not None and (
+        not 1 <= len(agenda_goal.strip()) <= 512
+        or study is None
+        or bounded_goal is not None
+        or wp01_preview
+        or wp03_preview
+        or method_trial
+        or failure_visibility
+        or action_limit != 2
+        or environ.get("EUREKA_PRIVATE_PREVIEW") == "1"
+    ):
+        raise Rejected("invalid_agenda_counter_goal")
     if bounded_practice and (bounded_goal is None or environ.get("EUREKA_PRIVATE_PREVIEW") == "1"):
         raise Rejected("development_practice_required")
     if bounded_goal is not None and (
@@ -488,6 +539,8 @@ def bootstrap(
         if method_trial or failure_visibility or wp01_preview or action_limit != 2:
             raise Rejected("counter_preview_conflict")
         action_limit = 300
+    if agenda_goal:
+        action_limit = TOTAL_RESOURCES["action"]
     if method_trial and (study is None or study.comparable or failure_visibility):
         raise Rejected("configuration_lab_requires_synthetic_gap")
     if failure_visibility:
@@ -517,6 +570,11 @@ def bootstrap(
             }
             write_private(manifest, json.dumps(values).encode())
         if existing:
+            if agenda_goal and db.execute(
+                "SELECT question FROM research_goal WHERE (project_id,id)=(%s,%s)",
+                (project, config.ref("goal")),
+            ).fetchone() != (agenda_goal,):
+                raise Rejected("study_bootstrap_conflict")
             if bounded_goal is not None and db.execute(
                 """SELECT g.question,p.profile->>'window_policy_ref' FROM research_goal g JOIN research_pack p
                 ON (p.project_id,p.id)=(g.project_id,g.pack_id)
@@ -536,6 +594,10 @@ def bootstrap(
                     action_limit,
                     failure_visibility=failure_visibility,
                     method_trial=method_trial,
+                    mechanism=bool(agenda_goal),
+                    agenda_goal=agenda_goal,
+                    agenda_rounds=rounds,
+                    counter_environment=counter_environment,
                 ),
             ):
                 raise Rejected("study_bootstrap_conflict")
@@ -578,14 +640,21 @@ def bootstrap(
             action_limit,
             failure_visibility,
             method_trial,
-            mechanism=wp03_preview,
+            mechanism=wp03_preview or bool(agenda_goal),
             bounded_goal=bounded_goal,
             bounded_practice=bounded_practice,
+            agenda_goal=agenda_goal,
+            agenda_rounds=rounds,
+            counter_environment=counter_environment,
         )
         if wp01_preview or wp03_preview:
             from eureka.private_foundation_assets import install_preview_code
 
             install_preview_code(db, config, mechanism=wp03_preview)
+        if agenda_goal:
+            from eureka.private_foundation_assets import install_agenda_code
+
+            install_agenda_code(db, config)
         return installed
 
 
@@ -607,7 +676,22 @@ def main() -> None:
         mode.add_argument(
             "--study", type=StudyInput.model_validate_json, help="public synthetic observation JSON"
         )
+        parser.add_argument(
+            "--agenda-rounds",
+            type=int,
+            choices=(1, 2, 3),
+            help="Freeze the number of offline counter panels at Development creation (default 1)",
+        )
+        parser.add_argument(
+            "--counter-environment",
+            type=CounterEnvironment.model_validate_json,
+            help="Freeze a public Development counter environment JSON at project creation",
+        )
         parser.add_argument("--action-limit", type=int, choices=(1, 2), default=2)
+        parser.add_argument(
+            "--agenda-counter-goal",
+            help="Development mission using the public --study observations and one offline primary/replication panel",
+        )
         parser.add_argument(
             "--wp03-preview", action="store_true", help="seed a fresh WP-03 Preview"
         )
@@ -635,6 +719,9 @@ def main() -> None:
             wp03_preview=args.wp03_preview,
             bounded_goal=args.bounded_goal,
             bounded_practice=args.bounded_practice,
+            agenda_goal=args.agenda_counter_goal,
+            agenda_rounds=args.agenda_rounds,
+            counter_environment=args.counter_environment,
         )
         print(f"private_project={project}")
     except psycopg.Error as exc:

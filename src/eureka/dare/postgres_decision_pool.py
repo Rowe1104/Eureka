@@ -203,7 +203,7 @@ def _window_facts(db: Connection, project: UUID) -> dict[str, dict[str, Any]]:
     return {str(event): facts for event, facts in rows}
 
 
-def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
+def policy_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
     query = """SELECT id,rotation,primary_unit,low_max,middle_max,ttl_seconds,cooldown_seconds,ranker
         FROM active_decision_policy WHERE project_id=%s AND policy_id=%s"""
     if _one(db.execute("SELECT to_regclass('active_decision_policy')"))[0] is None:
@@ -222,6 +222,31 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
             (ctx.project,),
         )
     )
+    snapshot = Snapshot(
+        policy=str(policy),
+        global_generation=ctx.global_generation,
+        project_generation=ctx.project_generation,
+        strategy=str(strategy_id),
+        primary_unit=unit,
+        ttl_seconds=ttl,
+        cooldown_seconds=cooldown,
+        rotation=rotation,
+        low_max=low,
+        middle_max=middle,
+        cursor=cursor,
+        watermarks=[],
+        candidates=[],
+    )
+    # Preserve the exact guard digest of already-issued DEV-013 permits.
+    if ranker != "score@1":
+        snapshot["ranker"] = ranker
+    return Pool(snapshot, version, ttl)
+
+
+def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
+    pool = policy_pool(db, ctx, policy)
+    unit = pool.snapshot["primary_unit"]
+    cooldown = pool.snapshot["cooldown_seconds"]
     rows = db.execute(
         """SELECT i.id,i.signature,i.status,i.package,i.recorded_at,
         COALESCE(gap.proposal_id,i.proposal_id),g.workflow_id,w.state,
@@ -355,22 +380,6 @@ def read_pool(db: Connection, ctx: CommandContext, policy: UUID) -> Pool:
         AND event_type=ANY(%s) GROUP BY aggregate_type,aggregate_id ORDER BY aggregate_type,aggregate_id""",
         (ctx.project, REGISTRY["consumers"]["Decision"]),
     ).fetchall()
-    snapshot = Snapshot(
-        policy=str(policy),
-        global_generation=ctx.global_generation,
-        project_generation=ctx.project_generation,
-        strategy=str(strategy_id),
-        primary_unit=unit,
-        ttl_seconds=ttl,
-        cooldown_seconds=cooldown,
-        rotation=rotation,
-        low_max=low,
-        middle_max=middle,
-        cursor=cursor,
-        watermarks=[[kind, str(key), ver] for kind, key, ver in marks],
-        candidates=candidates,
-    )
-    # Preserve the exact guard digest of already-issued DEV-013 permits.
-    if ranker != "score@1":
-        snapshot["ranker"] = ranker
-    return Pool(snapshot, version, ttl)
+    pool.snapshot["watermarks"] = [[kind, str(key), ver] for kind, key, ver in marks]
+    pool.snapshot["candidates"] = candidates
+    return pool

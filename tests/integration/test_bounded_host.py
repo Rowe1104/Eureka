@@ -757,3 +757,268 @@ def test_bounded_host(database: str, objects: tuple[S3Client, S3Client], scenari
     assert final.detail.reason == "shared_budget_exhausted"
     with pytest.raises(DBAPIError, match="Bounded study history exists"):
         command.downgrade(Config("alembic.ini"), "m021_counter_runs")
+
+
+@pytest.mark.parametrize(
+    "scenario", ["auto", "late", "unverified", "revoked_grant", "unknown_usage"]
+)
+def test_time_window_subscription(
+    database: str,
+    objects: tuple[S3Client, S3Client],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    import importlib
+    import json
+    from argparse import Namespace
+
+    from eureka.dare.subscription_window import SubscriptionApproval
+    from eureka.sort_study import Command, Operation, SortStudyHost
+
+    project = enroll(database, "Investigate the work of the public sorting process.")
+    goal, ctx = project.ref("goal"), project.context("manager")
+    drain(EventWorker(database))
+    host = SortStudyHost(database, MaterialStore(objects[1], QUARANTINE, MATERIALS))
+    start = datetime.now(UTC)
+    seconds = 1800
+    release = SubscriptionApproval.model_validate(
+        dict(
+            schema_version="subscription-window@1",
+            decision="owner_released_local_subscription",
+            owner_event="synthetic_release",
+            study=uuid4(),
+            project=ctx.project,
+            goal=goal,
+            grant=ctx.grant,
+            goal_sha256=sha256_text("Investigate the work of the public sorting process."),
+            candidate="a" * 40,
+            runtime_image="sha256:" + "c" * 64,
+            client="local_orca_codex_cli",
+            client_version="0.174.0",
+            client_sha256="d" * 64,
+            account_ref="test",
+            orca_account=uuid4(),
+            model="gpt-6.2-sol",
+            effort="medium",
+            destination="existing_chatgpt_subscription",
+            inputs="public_synthetic_sort_counts_and_verified_results",
+            incremental_cost_limit=0,
+            issued_at=start,
+            not_after=start + timedelta(seconds=seconds),
+            window_seconds=seconds,
+        )
+    )
+    pin = sha256_text(release.model_dump_json())
+    monkeypatch.syspath_prepend(str(Path("tools").resolve()))
+    bridge = importlib.import_module("run_sort_study")
+    runner = bridge.Transport(
+        tmp_path,
+        Namespace(
+            subscription=release.study,
+            container="0" * 64,
+            project=str(ctx.project),
+            account="test",
+            approval_sha256=pin,
+        ),
+    )
+
+    def request(
+        op: Operation, version: str | None = None, evidence: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        command = Command.model_validate(dict(expected_version=version, evidence=evidence))
+        return host.command(ctx, goal, release, pin, op, command).model_dump(mode="json")
+
+    monkeypatch.setattr(runner, "host", request)
+
+    def admission() -> dict[str, str]:
+        if scenario == "unverified":
+            raise RuntimeError("subscription_scope_unverified")
+        return {"source": "offline"}
+
+    monkeypatch.setattr(runner, "coverage", admission)
+    if scenario == "revoked_grant":
+        opened = request("open")
+        hint = opened["study"]["turn"]
+        held = request(
+            "reserve",
+            opened["version_ref"],
+            dict(
+                request_sha256=hint["request_sha256"],
+                account_ref=release.account_ref,
+                coverage_ref="e" * 64,
+            ),
+        )
+        with psycopg.connect(database) as db:
+            db.execute(
+                "UPDATE grant_record SET revoked_at=clock_timestamp() WHERE id=%s", (ctx.grant,)
+            )
+        for op in ("open", "check", "advance"):
+            with pytest.raises(Rejected):
+                request(op, held["version_ref"])
+        with psycopg.connect(database) as db:
+            row = db.execute(
+                """SELECT payload->'bounded_study'->'turn'->>'state' FROM research_version
+                WHERE project_id=%s AND record_id=%s ORDER BY revision DESC LIMIT 1""",
+                (ctx.project, release.study),
+            ).fetchone()
+            assert row == ("reserved",)
+        return
+    if scenario == "unknown_usage":
+        opened = request("open")
+        proof = dict(
+            request_sha256=opened["study"]["turn"]["request_sha256"],
+            account_ref=release.account_ref,
+            coverage_ref="e" * 64,
+        )
+        held = request("reserve", opened["version_ref"], proof)
+        raw_answer = json.dumps(
+            dict(
+                action="stop",
+                reason="Synthetic natural completion",
+                proposal=None,
+                measured_version=None,
+                observed_comparisons=None,
+            )
+        )
+        receipt = {
+            **held["study"]["turn"],
+            "state": "answered",
+            "confirmed_submissions": 1,
+            "ended_at": datetime.now(UTC).isoformat(),
+            "thread_ref": "test-thread",
+            "turn_ref": "test-turn",
+            "actual_model": release.model,
+            "stop_outcome": "not_needed",
+            "response_sha256": sha256_text(raw_answer),
+        }
+        evidence = {**proof, "receipt": receipt, "answer": raw_answer}
+        unresolved = request("finish", held["version_ref"], evidence)
+        assert unresolved["study"]["detail"]["reason"] == "orca_outcome_unresolved"
+        other = release.model_copy(update={"study": uuid4()})
+        other_pin = sha256_text(other.model_dump_json())
+        with pytest.raises(Rejected, match="subscription_run_unsettled"):
+            host.command(ctx, goal, other, other_pin, "open", Command())
+        wrong = {
+            **receipt,
+            "turn_ref": "different",
+            "usage": {
+                **receipt["usage"],
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "incremental_cost": 0,
+            },
+        }
+        with pytest.raises(Rejected):
+            request("finish", unresolved["version_ref"], {**evidence, "receipt": wrong})
+        known = {**receipt, "usage": wrong["usage"]}
+        done = request("finish", unresolved["version_ref"], {**evidence, "receipt": known})
+        assert done["study"]["detail"]["reason"] == "model_stop"
+        assert host.command(ctx, goal, other, other_pin, "open", Command()).study.round_number == 1
+        return
+    turns = []
+
+    def submit(view: dict[str, Any], journal: Any) -> None:
+        study = view["study"]
+        turn = study["turn"]
+        journal.send_once(turn["request_sha256"])
+        turns.append(turn["request_ref"])
+        n = study["round_number"]
+        prior = study["prior_result"]
+        assert study["permission"]["deadline"] == release.model_dump(mode="json")["not_after"]
+        data = json.loads(view["prompt"].split("\n")[-1])
+        assert data["verified_result"] == prior
+        if prior:
+            assert prior["actual"] in data["previous_public_readings"]
+        length = n + 4
+        count = length * (length - 1) // 2
+        choice = dict(
+            action="stop" if n == 5 else "experiment",
+            reason="Sufficient public comparison evidence"
+            if n == 5
+            else "Distinguish the remaining explanations.",
+            measured_version=prior["measured_version"] if prior else None,
+            observed_comparisons=prior["actual"]["comparisons"] if prior else None,
+            proposal=None
+            if n == 5
+            else dict(
+                question="Does descending input show quadratic comparison work?",
+                explanation="Scan the sorted prefix",
+                rival="One comparison per item",
+                trial=dict(length=length, order="descending"),
+                predicted=count,
+                rival_predicted=length - 1,
+                falsifier="A count different from the forecast",
+            ),
+        )
+        answer = json.dumps(choice)
+        end = datetime.now(UTC)
+        receipt = {
+            **turn,
+            "state": "answered",
+            "confirmed_submissions": 1,
+            "ended_at": end.isoformat(),
+            "thread_ref": f"synthetic-{n}",
+            "turn_ref": f"synthetic-turn-{n}",
+            "actual_model": release.model,
+            "stop_outcome": "not_needed",
+            "response_sha256": sha256_text(answer),
+            "usage": {
+                **turn["usage"],
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "incremental_cost": 0,
+            },
+        }
+        journal.fact("delivery", {**runner.proof(view), "answer": answer, "receipt": receipt})
+        if scenario == "late":
+            raise OSError("simulated lost controller after durable native receipt")
+
+    monkeypatch.setattr(runner, "submit", submit)
+    if scenario == "late":
+        with pytest.raises(OSError, match="lost controller"):
+            runner._drive()
+        frozen = request("open")
+        assert frozen["study"]["turn"]["state"] == "reserved"
+        with pytest.raises(Rejected, match="unsettled"):
+            host.command(
+                ctx,
+                goal,
+                release.model_copy(update={"study": uuid4()}),
+                "b" * 64,
+                "open",
+                Command(),
+            )
+        monkeypatch.setattr("eureka.sort_study._clock", lambda db: release.not_after)
+        with pytest.raises(Rejected, match="closed"):
+            request("check", frozen["version_ref"])
+        finished = runner._drive()
+        assert finished["detail"]["reason"] == "sort_window_expired" and len(turns) == 1
+        settled = request("open")
+        assert (
+            settled["study"]["turn"]["state"] == "answered"
+            and settled["study"]["turn"]["usage"]["backend_requests"] is None
+        )
+        with pytest.raises(Rejected):
+            request("reserve", settled["version_ref"])
+    else:
+        finished = runner._drive()
+        if scenario == "unverified":
+            assert finished["detail"]["reason"] == "subscription_coverage_unverified" and not turns
+        else:
+            assert len(set(turns)) == 5 and finished["detail"]["reason"] == "model_stop"
+            assert finished["round"] == 5
+    assert runner._drive() == finished
+    with psycopg.connect(database) as db:
+        entries = db.execute(
+            """SELECT payload->'bounded_study',links FROM research_version WHERE (project_id,record_id)=(%s,%s) ORDER BY revision""",
+            (ctx.project, release.study),
+        ).fetchall()
+        assert len({entry["permission"]["deadline"] for entry, _ in entries}) == 1
+        assert all(
+            entry["previous_version_ref"] in [edge["version_ref"] for edge in links]
+            for entry, links in entries
+        )
+        assert sum(entry["detail"]["event"] == "judged" for entry, _ in entries) == (
+            4 if scenario == "auto" else 0
+        )
