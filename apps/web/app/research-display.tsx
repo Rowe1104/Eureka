@@ -434,7 +434,6 @@ export function LiveResearch() {
           }}
           kind={kind}
           state={state}
-          time={time}
           renderDetails={(node) => <EntryDetail row={node} />}
         />
       )}

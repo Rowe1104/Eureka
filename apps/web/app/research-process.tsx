@@ -10,6 +10,7 @@ import {
 } from "react";
 import type { ProcessEdge, ProcessNode, ResearchProcess } from "./display-data";
 import { useEssence } from "./essence";
+import { ResearchPathView } from "./research-path-view";
 import "./research-process.css";
 
 const phases = [
@@ -112,7 +113,6 @@ export function ResearchProcessGraph({
   nodeTitle,
   kind,
   state,
-  time,
   renderDetails,
 }: {
   graph: ResearchProcess;
@@ -121,16 +121,16 @@ export function ResearchProcessGraph({
   nodeTitle: (node: ProcessNode) => string;
   kind: (value: string) => string;
   state: (value: string) => string;
-  time: (value: string) => string;
   renderDetails: (node: ProcessNode) => ReactNode;
 }) {
   const { t } = useEssence();
   const id = useId();
   const drawing = useRef<HTMLDivElement>(null);
+  const lastTrigger = useRef<HTMLButtonElement>(null);
   const [selectedKey, setSelectedKey] = useState<string>();
+  const [expanded, setExpanded] = useState(false);
   const [paths, setPaths] = useState<Wire[]>([]);
   const byKey = new Map(graph.nodes.map((node) => [node.key, node]));
-  const current = graph.latest_key ? byKey.get(graph.latest_key) : undefined;
   const selected = selectedKey ? byKey.get(selectedKey) : undefined;
   const related = selected
     ? graph.edges.filter(
@@ -164,7 +164,13 @@ export function ResearchProcessGraph({
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [graph, selectedKey]);
+  }, [graph, selectedKey, expanded]);
+
+  function pick(node: ProcessNode, trigger: HTMLButtonElement) {
+    lastTrigger.current = trigger;
+    pinNode(node.ref);
+    setSelectedKey(node.key);
+  }
 
   function relationTitle(edge: ProcessEdge) {
     const label = relationshipLabels[edge.kind];
@@ -185,8 +191,8 @@ export function ResearchProcessGraph({
 
   return (
     <div className="research-process">
-      <div className="process-toolbar">
-        {graph.goals.length > 1 && (
+      {graph.goals.length > 1 && (
+        <div className="process-toolbar">
           <label>
             {t("Research goal", "研究目标")}
             <select
@@ -200,145 +206,150 @@ export function ResearchProcessGraph({
               ))}
             </select>
           </label>
-        )}
-        {current ? (
-          <p className="process-current">
-            <span>{t("Latest stage", "最近环节")}</span>{" "}
-            <button
-              type="button"
-              className="process-latest"
-              onClick={() => {
-                pinNode(current.ref);
-                setSelectedKey(current.key);
-              }}
-            >
-              {kind(current.kind)}
-            </button>{" "}
-            <span>{state(outcome(current))}</span>{" "}
-            {current.at && (
-              <time dateTime={current.at}>{time(current.at)}</time>
-            )}
-          </p>
-        ) : (
-          <p className="process-current">
-            {t("No research stages recorded yet.", "暂无已记录的研究环节。")}
-          </p>
-        )}
-      </div>
+        </div>
+      )}
+      <ResearchPathView
+        graph={graph}
+        controls={id + "-detail"}
+        selectedKey={selectedKey}
+        pick={pick}
+        pin={pinNode}
+        title={nodeTitle}
+        state={state}
+      />
       {graph.nodes.length > 0 && (
         <>
-          <div
-            className="process-legend"
-            aria-label={t("Relationship legend", "关系图例")}
+          <button
+            type="button"
+            className="process-expand"
+            aria-expanded={expanded}
+            aria-controls={id + "-full"}
+            onClick={() => setExpanded(!expanded)}
           >
-            <span>{t("Recorded reference", "已记录引用")}</span>
-            <span>{t("Recorded trigger", "已记录触发")}</span>
-          </div>
-          <div
-            className="process-drawing"
-            ref={drawing}
-            style={{ "--process-columns": lanes.length } as CSSProperties}
-          >
-            <svg aria-hidden="true" className="process-wires">
-              <defs>
-                <marker
-                  id={id}
-                  markerWidth="6"
-                  markerHeight="6"
-                  refX="6"
-                  refY="3"
-                  orient="auto"
+            {expanded
+              ? t("Hide full graph", "收起完整过程图")
+              : t("Branches and full graph", "查看分支和完整过程图")}
+            <span aria-hidden="true">{expanded ? " −" : " ↗"}</span>
+          </button>
+          <div id={id + "-full"} hidden={!expanded}>
+            {expanded && (
+              <>
+                <div
+                  className="process-legend"
+                  aria-label={t("Relationship legend", "关系图例")}
                 >
-                  <path d="M0 0L6 3L0 6Z" fill="context-stroke" />
-                </marker>
-              </defs>
-              {paths.map((edge) => (
-                <path
-                  key={`${edge.source}:${edge.target}:${edge.kind}`}
-                  d={edge.path}
-                  data-relation={edge.relation}
-                  data-active={
-                    selectedKey === edge.source || selectedKey === edge.target
-                  }
-                  markerEnd={`url(#${id})`}
-                />
-              ))}
-            </svg>
-            {lanes.map(({ phase, nodes }) => (
-              <section key={phase.label[0]} className="process-lane">
-                <h3>{t(phase.label[0], phase.label[1])}</h3>
-                {nodes.map((node) => (
-                  <div className="process-node-block" key={node.key}>
-                    <button
-                      type="button"
-                      className="process-node"
-                      data-node-key={node.key}
-                      data-node-kind={node.kind}
-                      data-current={node.key === graph.latest_key}
-                      aria-pressed={selectedKey === node.key}
-                      aria-controls={id + "-detail"}
-                      onFocus={() => pinNode(node.ref)}
-                      onClick={() => setSelectedKey(node.key)}
-                    >
-                      <span className="process-node-kind">
-                        {kind(node.kind)}
-                        {node.round !== null && (
-                          <>
-                            {" "}
-                            · {t("Round", "轮次")} {node.round}
-                          </>
-                        )}
-                      </span>
-                      <strong>{nodeTitle(node)}</strong>
-                      <span
-                        className="process-node-state"
-                        data-state={outcome(node)}
+                  <span>{t("Recorded reference", "已记录引用")}</span>
+                  <span>{t("Recorded trigger", "已记录触发")}</span>
+                </div>
+                <div
+                  className="process-drawing"
+                  ref={drawing}
+                  style={{ "--process-columns": lanes.length } as CSSProperties}
+                >
+                  <svg aria-hidden="true" className="process-wires">
+                    <defs>
+                      <marker
+                        id={id}
+                        markerWidth="6"
+                        markerHeight="6"
+                        refX="6"
+                        refY="3"
+                        orient="auto"
                       >
-                        {state(outcome(node))}
-                        {node.agents > 0 && (
-                          <span className="process-agent">
-                            {" "}
-                            · {t("Working Agents", "工作中 Agent")}{" "}
-                            {node.agents}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                    {incoming.has(node.key) && (
-                      <ul className="process-mobile-relations">
-                        {incoming.get(node.key)?.map((edge) => {
-                          const source = byKey.get(edge.source);
-                          if (!source) return null;
-                          return (
-                            <li
-                              key={edge.source + ":" + edge.kind}
-                              title={nodeTitle(source)}
+                        <path d="M0 0L6 3L0 6Z" fill="context-stroke" />
+                      </marker>
+                    </defs>
+                    {paths.map((edge) => (
+                      <path
+                        key={`${edge.source}:${edge.target}:${edge.kind}`}
+                        d={edge.path}
+                        data-relation={edge.relation}
+                        data-active={
+                          selectedKey === edge.source ||
+                          selectedKey === edge.target
+                        }
+                        markerEnd={`url(#${id})`}
+                      />
+                    ))}
+                  </svg>
+                  {lanes.map(({ phase, nodes }) => (
+                    <section key={phase.label[0]} className="process-lane">
+                      <h3>{t(phase.label[0], phase.label[1])}</h3>
+                      {nodes.map((node) => (
+                        <div className="process-node-block" key={node.key}>
+                          <button
+                            type="button"
+                            className="process-node"
+                            data-node-key={node.key}
+                            data-node-kind={node.kind}
+                            data-current={node.key === graph.latest_key}
+                            aria-pressed={selectedKey === node.key}
+                            aria-controls={id + "-detail"}
+                            onFocus={() => pinNode(node.ref)}
+                            onClick={(event) => pick(node, event.currentTarget)}
+                          >
+                            <span className="process-node-kind">
+                              {kind(node.kind)}
+                              {node.round !== null && (
+                                <>
+                                  {" "}
+                                  · {t("Round", "轮次")} {node.round}
+                                </>
+                              )}
+                            </span>
+                            <strong>{nodeTitle(node)}</strong>
+                            <span
+                              className="process-node-state"
+                              data-state={outcome(node)}
                             >
-                              {edge.relation === "causation"
-                                ? t("Triggered by", "触发自")
-                                : t("Linked to", "关联")}{" "}
-                              · {nodeTitle(source)}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                ))}
-              </section>
-            ))}
+                              {state(outcome(node))}
+                              {node.agents > 0 && (
+                                <span className="process-agent">
+                                  {" "}
+                                  · {t("Working Agents", "工作中 Agent")}{" "}
+                                  {node.agents}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                          {incoming.has(node.key) && (
+                            <ul className="process-mobile-relations">
+                              {incoming.get(node.key)?.map((edge) => {
+                                const source = byKey.get(edge.source);
+                                if (!source) return null;
+                                return (
+                                  <li
+                                    key={edge.source + ":" + edge.kind}
+                                    title={nodeTitle(source)}
+                                  >
+                                    {edge.relation === "causation"
+                                      ? t("Triggered by", "触发自")
+                                      : t("Linked to", "关联")}{" "}
+                                    · {nodeTitle(source)}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </section>
+                  ))}
+                </div>
+                {graph.truncated && (
+                  <p className="process-limit">
+                    <Link href="/research/timeline">
+                      {t(
+                        "More versions in the research timeline",
+                        "在研究时间线查看更多版本",
+                      )}{" "}
+                      →
+                    </Link>
+                  </p>
+                )}
+              </>
+            )}
           </div>
-          {graph.truncated && (
-            <p className="process-limit">
-              <Link href="/research/timeline">
-                {t(
-                  "More versions in the research timeline",
-                  "在研究时间线查看更多版本",
-                )}{" "}
-                →
-              </Link>
-            </p>
-          )}
           <aside
             id={id + "-detail"}
             className="process-inspector"
@@ -352,11 +363,7 @@ export function ResearchProcessGraph({
                     type="button"
                     onClick={() => {
                       setSelectedKey(undefined);
-                      drawing.current
-                        ?.querySelector<HTMLElement>(
-                          `[data-node-key="${CSS.escape(selected.key)}"]`,
-                        )
-                        ?.focus();
+                      lastTrigger.current?.focus();
                     }}
                   >
                     {t("Close details", "关闭详情")}
