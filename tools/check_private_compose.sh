@@ -89,7 +89,7 @@ snapshot() {
 }
 
 if [[ -n ${EUREKA_CI_DIAGNOSTICS:-} ]]; then
-  node tools/check_studio_browser.mjs "$EUREKA_WEB_ORIGIN/studio" "$EUREKA_CI_DIAGNOSTICS/browser" < "$state/browser"
+  node tools/check_observatory_browser.mjs "$EUREKA_WEB_ORIGIN" "$EUREKA_CI_DIAGNOSTICS/browser"
 fi
 
 echo 'M1 Phase 2: protected Web login, authorized counter claim and S3 submit, durable revocation'

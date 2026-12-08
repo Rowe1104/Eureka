@@ -267,10 +267,13 @@ async def test_arp_history_survives_session_merge(database: str, participant: Pa
     command.upgrade(Config("alembic.ini"), "head")
     with psycopg.connect(database) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("m023_orca_turn",)
+            ("m024_arp_activity",)
         ]
         assert db.execute("SELECT to_regclass('session_plan') IS NOT NULL").fetchone() == (True,)
-        assert snapshot(db, tables) == before
+        upgraded = snapshot(db, tables)
+        assert all(row[-1] is None for row in upgraded["arp_consent"])
+        upgraded["arp_consent"] = [row[:-1] for row in upgraded["arp_consent"]]
+        assert upgraded == before
     assert check(await p.post(route, token, body, key), 201, "Lease") == lease
     # Remove only the empty session branch. Its downgrade must keep Task.Started.
     command.downgrade(Config("alembic.ini"), "m008_sessions@m007_decisions")

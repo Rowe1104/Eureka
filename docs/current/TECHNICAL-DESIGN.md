@@ -28,7 +28,7 @@
 | 多轮研究 | private_study.py、bounded_host.py、sort_study.py、private_bounded.py | 复用状态机，将固定双轮扩展为受控结果驱动循环 |
 | Worker/恢复 | worker.py、dare/postgres_events.py、recovery.py | 复用事件消费者、租约、重放和等待 |
 | 验证 | research_sdk/evp.py、analyzer_v1.py、现有 verifier/confirmation | 生成和验证隔离，隐藏真值不进入模型上下文 |
-| 工作台 | apps/web、现有 Studio workspace/read models | 只补闭环必需展示 |
+| 科研展示 | apps/web、现有私有宿主的 Observatory projection | 主站免登录读取明确的展示字段；保留授权命令和通用工作区接口的权限 |
 
 ## 3. 最小端到端数据流
 
@@ -122,9 +122,9 @@ MISSION → DISCOVER → REVIEW → SELECT → PLAN → AUTHORIZE → EXECUTE �
 
 可继续、转向、暂停、等待、终止或恢复。无可执行候选时持久等待，不空转、不无限派生；每轮设置预算、时限、候选数和派生深度硬上限。
 
-## 8. Studio 最少展示
+## 8. Observatory 展示
 
-复用现有 Studio，展示使命与权限边界、候选问题及来源、假设和竞争预测、选择理由/未选原因、实验计划和冻结版本、执行状态/结果、独立验证、知识更新、下一轮决策、费用/用量/等待/人工干预。标记 synthetic/real、pilot/holdout、known/unknown。禁止静态数据或假按钮冒充真实后端状态。
+主站提供项目、目标、科研基础与回执、决策、证据、任务、方法和治理的匿名只读展示。首页按服务端发生时间更新直播，显示等待、失败和可披露结果；Agent 状态使用经过认证的请求活动及有效租约。字段、安全边界与旧→新入口见 [Observatory 展示契约](../standards/contracts/observatory-display.md)。
 
 ## 9. 安全与授权
 

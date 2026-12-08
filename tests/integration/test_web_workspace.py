@@ -15,22 +15,32 @@ from fastapi import FastAPI
 from eureka.arp_evidence import OfflineEvidence, StaffCredential
 from eureka.dare.arp import OfflineARP, PreparedObjects
 from eureka.dare.arp_access import Enrollment, Fields, digest
+from eureka.dare.display import Observatory
 from eureka.dare.domain.authority import CommandContext, Consent, Scope
-from eureka.dare.domain.claims import AnalysisMode, Assessment, JudgmentDisposition, JudgmentSpec
+from eureka.dare.domain.claims import (
+    AnalysisMode,
+    Assessment,
+    ClaimDraft,
+    JudgmentDisposition,
+    JudgmentSpec,
+    KnowledgeSpec,
+)
 from eureka.dare.postgres_claims import PostgresClaims
 from eureka.dare.postgres_decisions import PostgresDecisions
+from eureka.dare.postgres_research import PostgresResearch
 from eureka.dare.postgres_strategies import PostgresStrategies
 from eureka.governance import Governance
 from eureka.research_reads import ResearchReads
 from eureka.web_workspace import BrowserIdentity, create_workspace
 
 from .authority_support import actor, create, next_command
-from .test_arp import OfflineLedger, Participant
+from .test_arp import OfflineLedger, Participant, check
 from .test_arp import anyio_backend as anyio_backend
 from .test_arp import participant as participant
 from .test_claims import _seed_artifact
 from .test_confirmation import run_confirmation
 from .test_decisions import trial
+from .test_research import setup_case
 from .test_research_reads import credential
 from .test_strategy_versioning import grant
 
@@ -55,6 +65,16 @@ class WebCase:
             result: Fields = r.json()
             return result
 
+    async def display(self, view: str, status: int = 200, **query: str) -> Fields:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://fixture"
+        ) as client:
+            response = await client.get("/display", params={"view": view, **query})
+        assert response.status_code == status, response.text
+        assert response.headers["cache-control"] == "no-store"
+        result: Fields = response.json()
+        return result
+
 
 def compose_case(
     database: str,
@@ -76,8 +96,196 @@ def compose_case(
         Governance(database, project, key, creds),
         tuple(BrowserIdentity(name, digest(codes[name]), token) for name, token in tokens.items()),
         synthetic_preview=synthetic_preview,
+        observatory=Observatory(database),
     )
     return WebCase(app, codes, refs)
+
+
+@pytest.mark.anyio
+async def test_observatory_projects_only_closed_fields_and_tracks_accepted_activity(
+    database: str, participant: Participant
+) -> None:
+    p = participant
+    p.host.record_activity = True
+    project = p.trial.ctx.project
+    case = compose_case(database, p.host, (), {}, {})
+    initial = (await case.display("live"))["agents"]
+    assert initial == dict(registered=0, online=0, working=0, expired=0, disconnected=0)
+    token, grant_ref = await p.join()
+    PostgresDecisions(database).decide(next_command(p.trial.ctx, 0))
+    assert (await case.display("agents"))["agents"]["registered"] == 1
+    unrelated = create(database)
+    tasks = check(
+        await p.client.get("/v1/tasks", headers={"Authorization": "Bearer " + token}),
+        200,
+        "TaskPage",
+    )["items"]
+    assert (await case.display("live"))["agents"]["online"] == 1
+    task = tasks[0]
+    lease = check(
+        await p.post(
+            "/v1/tasks/" + task["task_id"] + "/claim",
+            token,
+            {"expected_version": task["row_version"], "policy_version": task["policy_version"]},
+        ),
+        201,
+        "Lease",
+    )
+    check(
+        await p.post(
+            "/v1/leases/" + lease["binding"]["lease_id"] + "/heartbeat",
+            token,
+            lease["binding"],
+            proof=lease["lease_token"],
+        ),
+        200,
+        "Lease",
+    )
+    current = await case.display("live")
+    assert current["agents"]["working"] == 1
+    assert {"Task.Ready", "Task.Started"} <= {row["kind"] for row in current["items"]}
+    process = current["process"]
+    graph_task = next(node for node in process["nodes"] if node["ref"] == task["task_id"])
+    assert graph_task["agents"] == 1 and graph_task["state"] == "running"
+    keys = {node["key"] for node in process["nodes"]}
+    assert len(keys) == len(process["nodes"])
+    assert any(
+        edge["target"] == graph_task["key"] and edge["kind"] == "compiled_task"
+        for edge in process["edges"]
+    )
+    assert all(
+        edge["source"] in keys
+        and edge["target"] in keys
+        and edge["relation"] in ("reference", "causation")
+        for edge in process["edges"]
+    )
+    assert all(
+        value not in json.dumps(process) for value in (grant_ref, token, lease["lease_token"])
+    )
+    allowed = {
+        "ref",
+        "kind",
+        "state",
+        "at",
+        "revision",
+        "related_ref",
+        "related_view",
+        "goal_ref",
+        "result",
+        "details",
+        "links",
+    }
+    for view in (
+        "projects",
+        "goals",
+        "foundation",
+        "receipts",
+        "timeline",
+        "events",
+        "decisions",
+        "rounds",
+        "evidence",
+        "coverage",
+        "knowledge",
+        "tasks",
+        "operations",
+        "diagnostics",
+        "budget",
+        "executors",
+        "publications",
+        "methods",
+        "agents",
+    ):
+        snapshot = await case.display(view)
+        assert snapshot["project_ref"] == str(project)
+        assert all(row.keys() == allowed for row in snapshot["items"])
+        encoded = json.dumps(snapshot)
+        assert all(
+            value not in encoded
+            for value in (token, grant_ref, lease["lease_token"], str(unrelated.ctx.project))
+        )
+    await case.display("tasks", 404, ref=str(uuid4()))
+    await case.display("live", 400, project=str(unrelated.ctx.project))
+    await case.display("live", 400, view_ref="raw")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=case.app), base_url="http://fixture"
+    ) as client:
+        assert (await client.post("/display", json={"view": "publish"})).status_code == 405
+        assert (await client.post("/workspace", json={"view": "publish"})).status_code == 401
+        assert (await client.get("/display?view=live&view=agents")).status_code == 400
+    with psycopg.connect(database) as db:
+        db.execute(
+            """UPDATE arp_consent SET last_activity_at=clock_timestamp()-interval '31 seconds'
+               WHERE id=%s""",
+            (grant_ref,),
+        )
+    assert (await case.display("live"))["agents"]["expired"] == 1
+    assert not any(node["agents"] for node in (await case.display("live"))["process"]["nodes"])
+    with psycopg.connect(database) as db:
+        db.execute("UPDATE arp_consent SET last_activity_at=last_activity_at-interval '61 seconds'")
+    assert (await case.display("live"))["agents"]["disconnected"] == 1
+    check(
+        await p.client.get("/v1/tasks", headers={"Authorization": "Bearer " + token}),
+        200,
+        "TaskPage",
+    )
+    assert (await case.display("live"))["agents"]["working"] == 1
+
+
+def test_observatory_graph_links_the_recorded_observation_trigger(database: str) -> None:
+    case = setup_case(database)
+    research = PostgresResearch(database)
+    goal = case.goal
+    cell = goal.coverage[0]
+    created = research.create_goal(next_command(case.ctx, 0), goal)
+    due = research.mark_window_due(
+        next_command(case.ctx, 1), goal.id, cell.subject_config, cell.window, created
+    )
+    with psycopg.connect(database) as db:
+        assert db.execute(
+            """SELECT event_type,causation_id FROM domain_event WHERE (project_id,id)=(%s,%s)""",
+            (case.ctx.project, due),
+        ).fetchone() == ("ObservationWindow.Due", created)
+        db.execute(
+            """INSERT INTO decision_template VALUES (%s,%s,false,'{}','{}',ARRAY['observe'],
+            false,'material@1','store@1',%s,NULL)""",
+            (case.ctx.project, case.template, case.policy),
+        )
+        intent = db.execute(
+            "SELECT id FROM research_intent WHERE project_id=%s AND package->>'window_event'=%s",
+            (case.ctx.project, str(due)),
+        ).fetchall()[0][0]
+    display = Observatory(database)
+    result = display.read(case.ctx.project, "live", None, goal.id, 0)
+    nodes = {row["ref"]: row for row in result["process"]["nodes"]}
+    assert nodes[due]["kind"] == "observation_window"
+    assert (
+        dict(
+            source=str(goal.id),
+            target=str(due),
+            kind="event_cause",
+            relation="causation",
+            evidence_ref=due,
+        )
+        in result["process"]["edges"]
+    )
+    decisions = PostgresDecisions(database)
+    for revision, duplicate in enumerate((False, False, True)):
+        decisions.record_observation(
+            next_command(case.ctx, revision),
+            intent,
+            cell.source,
+            (),
+            "coverage",
+            "unknown",
+            duplicate=duplicate,
+        )
+        expected = (0, "waiting") if duplicate else (1, "observed")
+        coverage = display.read(case.ctx.project, "coverage", due, None, 0)["items"][0]
+        graph = display.read(case.ctx.project, "live", None, goal.id, 0)["process"]
+        window = next(node for node in graph["nodes"] if node["ref"] == due)
+        assert (coverage["details"]["observations"], coverage["state"]) == expected
+        assert (window["details"]["observations"], window["state"]) == expected
 
 
 @pytest.fixture
@@ -158,7 +366,11 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     assert (await case.call("operator", "entry"))["event_authorization"] == events[
         "event_authorization"
     ]
-    assert (await case.call("operator", "goals"))["items"]
+    goals = (await case.call("operator", "goals"))["items"]
+    assert goals
+    goal = goals[0]
+    anonymous_goal = (await case.display("goals", ref=goal["goal_id"]))["items"][0]
+    assert anonymous_goal["details"]["question"] == goal["question"]
     await case.call("operator", "decisions", 400, project_id=str(uuid4()))
     await case.call("participant", "budget", 403)
     await case.call("participant", "record", 404, ref=case.refs["restricted"])
@@ -176,10 +388,22 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     assert {(a["limit"], a["spent"], a["held"], a["unknown_held"]) for a in accounts} == {
         ("9007199254740993", 7, 6, 2)
     }
+    anonymous_budget = (await case.display("budget", ref=accounts[0]["account_ref"]))["items"][0]
+    balance = anonymous_budget["details"]
+    assert (balance["limit"], balance["spent"], balance["held"], balance["unknown_held"]) == (
+        "9007199254740993",
+        "7",
+        "6",
+        "2",
+    )
+    assert balance["available"] == "9007199254740980" and "scope_ref" not in balance
     assert (await case.call("scoped-operator", "entry"))["landing"] == "operations"
     assert (await case.call("scoped-operator", "budget"))["accounts"] == []
     await case.call("scoped-operator", "budget", 400, cursor=first["next_cursor"])
     task = (await case.call("participant", "tasks"))["items"][0]
+    anonymous_task = (await case.display("tasks", ref=task["task_id"]))["items"][0]
+    assert anonymous_task["details"]["question"] == task["question"]
+    assert anonymous_task["state"] == task["state"].lower()
     detail = await case.call("participant", "task", ref=task["task_id"])
     assert (detail["task_id"], detail["question"], detail["row_version"]) == (
         task["task_id"],
@@ -203,6 +427,61 @@ async def test_research_workspace(research_case: WebCase, database: str) -> None
     await case.call("operator", "budget", 403, cursor=first["next_cursor"])
     await case.call("operator", "methods", 403)
     await case.call("operator", "events", 403, cursor=events["cursor"])
+
+
+@pytest.mark.anyio
+async def test_observatory_knowledge_text_and_stable_history(
+    database: str, participant: Participant
+) -> None:
+    case = compose_case(database, participant.host, (), {}, {})
+    ctx = participant.trial.ctx
+    with psycopg.connect(database) as db:
+        row = db.execute(
+            "SELECT goal_id,source_id FROM planned_window WHERE project_id=%s LIMIT 1",
+            (ctx.project,),
+        ).fetchone()
+        assert row is not None
+        goal, source = row
+    claims = PostgresClaims(database)
+    claim, _ = claims.register_claim(
+        next_command(ctx, 0),
+        ClaimDraft(
+            goal,
+            uuid4(),
+            "The synthetic count changes with input size",
+            "Output count changes",
+            "Synthetic counter",
+            "Constant count",
+            "Vary input size",
+            "Calibration observation",
+            (source,),
+        ),
+    )
+    summary = "Synthetic counter: repeated observations use the same input scope."
+    first = claims.record_knowledge(
+        next_command(ctx, 0), KnowledgeSpec(claim, summary, "Visible counter inputs", (source,))
+    )
+    canary = "api_key=OBSERVATORY_PROTECTED_CANARY"
+    second = claims.record_knowledge(
+        next_command(ctx, 0),
+        KnowledgeSpec(
+            claim,
+            "Revised counter calibration",
+            canary,
+            (source,),
+            knowledge_id=first.knowledge_id,
+            expected_rev=1,
+        ),
+    )
+    history = (await case.display("knowledge"))["items"]
+    assert {row["ref"] for row in history} >= {str(first.revision_ref), str(second.revision_ref)}
+    item = (await case.display("knowledge", ref=str(first.revision_ref)))["items"][0]
+    assert item["details"]["summary"] == summary
+    assert item["details"]["scope"] == "Visible counter inputs"
+    assert any(link["view"] == "evidence" for link in item["links"])
+    assert "OBSERVATORY_PROTECTED_CANARY" not in json.dumps(history)
+    protected = (await case.display("knowledge", ref=str(second.revision_ref)))["items"][0]
+    assert "scope" not in protected["details"]
 
 
 @pytest.mark.anyio
@@ -311,6 +590,11 @@ async def test_decision_round_comparison(
             assert row["estimated_cost"] == 1
         recorded.append(candidates)
     assert recorded[0][str(target)]["score"] != recorded[1][str(target)]["score"]
+    visible_round = await case.display("rounds", ref=head["decision_ref"])
+    assert len(visible_round["items"][0]["details"]["comparisons"]) == 2
+    assert head["decision_ref"] in {
+        node["ref"] for node in (await case.display("live"))["process"]["nodes"]
+    }
 
     foreign = trial(database, (1,))
     decisions.decide(next_command(foreign.ctx, 0))
@@ -323,6 +607,15 @@ async def test_decision_round_comparison(
     # participate in the older round, whose comparison must still be readable.
     with psycopg.connect(database) as db:
         db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (basis,))
+    await case.display("rounds", 404, ref=head["decision_ref"])
+    anonymous = await case.display("rounds", ref=old_ref)
+    assert len(anonymous["items"][0]["details"]["comparisons"]) == 2
+    graph = (await case.display("live"))["process"]
+    assert head["decision_ref"] not in json.dumps(graph)
+    assert str(basis) not in json.dumps(graph)
+    assert old_ref in {node["ref"] for node in graph["nodes"]}
+    candidate = await case.display("decisions", ref=str(target))
+    assert head["decision_ref"] not in json.dumps(candidate)
     detail = await case.call("operator", "decision_rounds", ref=head["decision_ref"])
     assert detail["candidates"] == [recorded[1][str(t.ids["p1"])]]
     assert str(target) not in json.dumps(detail)
@@ -330,6 +623,20 @@ async def test_decision_round_comparison(
     assert "winner" not in detail and "total" not in detail
     detail = await case.call("operator", "decision_rounds", ref=old_ref)
     assert {row["intent_ref"] for row in detail["candidates"]} == expected_ids
+    # The proposal's stored visibility has not changed. Its presentation must
+    # still follow the current visibility of the material it was derived from.
+    proposal = str(t.proposal)
+    for view in ("evidence", "timeline"):
+        assert (await case.display(view, ref=proposal))["items"][0]["details"]["summary"]
+    with psycopg.connect(database) as db:
+        db.execute(
+            "UPDATE entity_version SET visibility='hidden' WHERE id=%s", (t.research.source,)
+        )
+    for view in ("evidence", "timeline"):
+        await case.display(view, 404, ref=proposal)
+        assert proposal not in json.dumps(await case.display(view))
+    await case.display("decisions", 404, ref=str(target))
+    assert proposal not in json.dumps((await case.display("live"))["process"])
     with psycopg.connect(database) as db:
         db.execute("UPDATE entity_version SET visibility='hidden' WHERE id=%s", (t.proposal,))
     assert (await case.call("operator", "decision_rounds"))["total"] == 0
@@ -466,6 +773,8 @@ async def test_governance_workspace(governance_case: WebCase) -> None:
     assert (await case.call("reviewer", "entry"))["can_review"] is True
     assert (await case.call("approver", "entry"))["can_publish"] is True
     ref = case.refs["judgment"]
+    pending = (await case.display("publications", ref=ref))["items"][0]
+    assert pending["state"] == "pending_review" and pending["result"] is None
     preview = await case.call("reviewer", "preview", ref=ref)
     assert "synthetic restricted reason" not in str(preview)
     body = dict(ref=ref, projection=preview["public_projection_ref"], reason="synthetic review")
@@ -476,6 +785,10 @@ async def test_governance_workspace(governance_case: WebCase) -> None:
     result = await case.call("approver", "publish", **pub)
     assert result["judgment_ref"] == ref and result["publication_ref"]
     assert await case.call("approver", "publish", **pub) == result
+    released = (await case.display("publications", ref=ref))["items"][0]
+    assert released["state"] == "published" and released["result"] == "inconclusive"
+    assert "synthetic restricted reason" not in str(released)
+    assert result["publication_ref"] not in str(released)
 
 
 @pytest.mark.anyio

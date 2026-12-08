@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { sections, useEssence, type Section } from "./essence";
+import { LiveResearch } from "./research-display";
 import "./observatory.css";
 
 function Curve({ paused }: { paused: boolean }) {
@@ -166,8 +167,8 @@ const notes = {
     [
       "Controlled execution",
       "受控执行",
-      "Executors work under scoped leases and resource limits. Public network statistics are unavailable in this preview.",
-      "执行器受租约、材料范围与资源限额约束。当前预览尚无公开网络统计。",
+      "Executors work under scoped leases and resource limits.",
+      "执行器受租约、材料范围与资源限额约束。",
     ],
   ],
   participate: [
@@ -205,21 +206,11 @@ const notes = {
     ],
   ],
 } as const;
-function Empty() {
-  const { t } = useEssence();
-  return (
-    <div className="empty" role="status">
-      {t(
-        "Public research data is not connected in this private preview.",
-        "当前私有预览尚未接入公开研究数据。",
-      )}
-    </div>
-  );
-}
 export function Home() {
   const { t, paused, pause } = useEssence();
   return (
     <>
+      <LiveResearch />
       <section className="hero">
         <div className="hero-copy">
           <p className="eyebrow">
@@ -265,7 +256,6 @@ export function Home() {
               </div>
               <div>
                 <p>{t(copy[id][2], copy[id][3])}</p>
-                {id === "discoveries" && <Empty />}
               </div>
             </section>
           ),
@@ -274,7 +264,7 @@ export function Home() {
     </>
   );
 }
-export function PublicPage({ id }: { id: Section }) {
+export function PublicPage({ id }: { id: Exclude<Section, "research"> }) {
   const { t } = useEssence();
   const page = copy[id];
   return (
@@ -284,16 +274,19 @@ export function PublicPage({ id }: { id: Section }) {
       </p>
       <h1>{t(page[0], page[1])}</h1>
       <p className="lede">{t(page[2], page[3])}</p>
-      {id === "explore" ? (
-        <section
-          className="public-empty"
-          aria-label={t("Published records", "公开记录")}
-        >
-          <Empty />
-        </section>
-      ) : id === "discoveries" || id === "research" ? (
+      {id === "explore" || id === "discoveries" ? (
         <div className="rule">
-          <Empty />
+          <Link
+            className="text-link"
+            href={
+              id === "explore" ? "/research/evidence" : "/research/publications"
+            }
+          >
+            {id === "explore"
+              ? t("Claims and evidence", "主张与证据")
+              : t("Review and publication status", "审查与发布状态")}{" "}
+            →
+          </Link>
         </div>
       ) : (
         <div className="reading rows">
@@ -307,22 +300,24 @@ export function PublicPage({ id }: { id: Section }) {
       )}
       <div className="hero-actions further">
         {id === "participate" ? (
-          <Link className="primary" href="/studio">
-            {t("Enter private Studio", "进入私有科研空间")} →
+          <Link className="primary" href="/research/tasks">
+            {t("View research tasks", "查看科研任务")} →
           </Link>
         ) : (
           <Link
             className="text-link"
-            href={id === "methods" ? "/research" : "/methods"}
+            href={id === "methods" ? "/research/methods" : "/methods"}
           >
             {id === "methods"
-              ? t(...sections.research)
+              ? t("Protocols, methods & strategies", "协议、方法与策略")
               : t(...sections.methods)}{" "}
             →
           </Link>
         )}
         {id === "network" && (
-          <Link href="/participate">{t(...sections.participate)} →</Link>
+          <Link href="/research/agents">
+            {t("Agent status", "Agent 状态")} →
+          </Link>
         )}
       </div>
     </article>

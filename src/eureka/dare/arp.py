@@ -73,6 +73,8 @@ class OfflineARP(PostgresAuthority):
         ledger: DenyLedger,
         receipt_key: str,
         provenance_refs: frozenset[str],
+        *,
+        record_activity: bool = False,
     ) -> None:
         super().__init__(conninfo, runtime_key=("arp", receipt_key.encode()))
         if len(receipt_key) < 32 or len(member.owner_token_digest) != 32:
@@ -82,6 +84,7 @@ class OfflineARP(PostgresAuthority):
         self.ledger = ledger
         self.key = receipt_key
         self.refs = provenance_refs
+        self.record_activity = record_activity
 
     def _access(self, db: "Connection", call: Call) -> tuple[Identity, UUID, bytes, Fields | None]:
         member = self.member
@@ -258,6 +261,13 @@ class OfflineARP(PostgresAuthority):
                         if call.op == "registerAgent":
                             expiry = min(expiry, _clock(db) + timedelta(seconds=30))
                     record(db, ctx, subject, call.key, fingerprint, self.key, result, expiry)
+                if self.record_activity and who.kind == "agent":
+                    db.execute(
+                        """UPDATE arp_consent SET last_activity_at=clock_timestamp()
+                           WHERE (project_id,id)=(%s,%s) AND
+                           (last_activity_at IS NULL OR last_activity_at <= clock_timestamp()-interval '1 second')""",
+                        (ctx.project, ctx.grant),
+                    )
                 return result
         return self._finish_denial(fact)
 

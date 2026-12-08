@@ -3,7 +3,6 @@ import { PublicPage } from "../observatory";
 const pages = [
   "explore",
   "discoveries",
-  "research",
   "methods",
   "network",
   "participate",
