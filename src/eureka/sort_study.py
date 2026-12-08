@@ -19,6 +19,7 @@ from eureka.dare.bounded_contracts import (
     OrcaTurnReceipt,
     Proposal,
     Proposed,
+    Reading,
     TurnUsage,
     UsageReceipt,
     Waiting,
@@ -34,6 +35,12 @@ from eureka.dare.sort_study_contracts import (
     ResultSource,
     SortPermission,
     SortStudy,
+    SubscriptionStudy,
+)
+from eureka.dare.subscription_window import (
+    ResearchChoice,
+    SubscriptionApproval,
+    SubscriptionPermission,
 )
 from eureka.discovery_host import _VersionCommands
 from eureka.orca_study import BridgeEvidence, research_prompt, sha256_text
@@ -49,7 +56,7 @@ class Command(Frozen):
 
 class View(Frozen):
     version_ref: UUID
-    study: SortStudy
+    study: SortStudy | SubscriptionStudy
     prompt: str
     response_schema: dict[str, Any]
 
@@ -81,9 +88,75 @@ def followup_prompt(initial: ModelInput, plan: Proposed, source: ResultSource) -
     )
 
 
-def fresh_turn(round_number: int, prompt: str) -> OrcaTurnReceipt:
+def recompute(length: int, order: Literal["ascending", "descending", "adjacent_swap"]) -> int:
+    # Algebraic independent check: one shift per inversion, plus a final failed
+    # comparison unless the inserted key is a new prefix minimum.
+    ranks = list(range(length))
+    if order == "descending":
+        ranks.reverse()
+    elif order == "adjacent_swap":
+        ranks[-1], ranks[-2] = ranks[-2], ranks[-1]
+    return sum(
+        sum(old > key for old in ranks[:i]) + int(any(old < key for old in ranks[:i]))
+        for i, key in enumerate(ranks)
+    )
+
+
+def subscription_prompt(
+    initial: ModelInput,
+    plan: Proposed | None,
+    source: ResultSource | None,
+    judged: Judged | None,
+    previous_readings: tuple[dict[str, Any], ...] = (),
+) -> str:
+    data = dict(
+        mission=initial.goal,
+        observations=[r.model_dump() for r in initial.observations],
+        previous_proposal=plan.proposal.model_dump() if plan else None,
+        verified_result=source.model_dump(mode="json") if source else None,
+        verdict=judged.judgment.verdict if judged else None,
+        previous_public_readings=previous_readings,
+    )
+    return (
+        "Investigate the public synthetic sorting process. Independently choose an experiment, "
+        "stop when the evidence answers the bounded question, or wait if evidence or method is insufficient. "
+        "For an experiment propose one unmeasured length 2..16 and ordering (ascending, descending, "
+        "or ascending with its last pair swapped), two explanations with distinct integer predictions "
+        "for key comparisons, and a falsifier. For a follow-up cite the exact measured_version and "
+        "observed_comparisons from the verified_result; use null for both on the first turn. "
+        "Use only these public observations; no tools. Return only a JSON object matching this schema.\n"
+        + json.dumps(ResearchChoice.model_json_schema(), sort_keys=True)
+        + "\n"
+        + json.dumps(data, sort_keys=True)
+    )
+
+
+def prompt_for_result(
+    initial: ModelInput,
+    history: list[tuple[UUID, SortStudy | SubscriptionStudy]],
+    source: ResultSource,
+) -> str:
+    plan = next(e.detail for ref, e in history if ref == source.frozen_version)
+    judged = next(
+        e.detail
+        for _, e in history
+        if isinstance(e.detail, Judged) and e.detail.judgment.actual == source.actual
+    )
+    if not isinstance(plan, Proposed) or judged.judgment.proposal != plan.proposal:
+        raise Rejected("sort_committed_prediction_required")
+    # Only readings committed before this prompt was frozen belong to it.
+    readings: list[dict[str, Any]] = []
+    for ref, event in history:
+        if isinstance(event.detail, Observed):
+            readings.extend(row.model_dump() for row in event.detail.observations)
+        if ref == source.measured_version:
+            break
+    return subscription_prompt(initial, plan, source, judged, tuple(readings))
+
+
+def fresh_turn(round_number: int, prompt: str, study: UUID = STUDY_ID) -> OrcaTurnReceipt:
     return OrcaTurnReceipt(
-        request_ref=uuid5(STUDY_ID, f"submission-{round_number}"),
+        request_ref=uuid5(study, f"submission-{round_number}"),
         request_sha256=sha256_text(prompt),
         state="not_submitted",
         slots_consumed=0,
@@ -111,7 +184,9 @@ def fresh_turn(round_number: int, prompt: str) -> OrcaTurnReceipt:
 
 
 def validate_delivery(
-    entry: SortStudy, evidence: BridgeEvidence, approval: SortApproval
+    entry: SortStudy | SubscriptionStudy,
+    evidence: BridgeEvidence,
+    approval: SortApproval | SubscriptionApproval,
 ) -> OrcaTurnReceipt:
     old, turn = entry.turn, evidence.receipt
     if turn is None or turn.state not in ("answered", "send_unknown", "stopped", "timed_out"):
@@ -131,7 +206,7 @@ def validate_delivery(
         not evidence.answer
         or sha256_text(evidence.answer) != turn.response_sha256
         or not turn.thread_ref
-        or not turn.orca_terminal_ref
+        or (not isinstance(approval, SubscriptionApproval) and not turn.orca_terminal_ref)
         or turn.actual_model != approval.model
     ):
         raise Rejected("sort_answer_mismatch")
@@ -156,7 +231,7 @@ class SortStudyHost(BoundedHost):
         self,
         ctx: CommandContext,
         goal: UUID,
-        approval: SortApproval,
+        approval: SortApproval | SubscriptionApproval,
         pin: str,
         op: Operation,
         command: Command,
@@ -166,6 +241,26 @@ class SortStudyHost(BoundedHost):
         if op == "advance" and isinstance(view.study.detail, MeasurementIntent):
             # Only the call which committed the intent can measure it. A crash leaves
             # an occupied intervention and no new executor takes over that side effect.
+            with self.authorized(ctx) as db:
+                if check_release:
+                    check_release()
+                binding = self.enrollment(db, ctx, goal)
+                if binding.window_policy != "development-inputs-only@1":
+                    raise Rejected("sort_goal_or_source_mismatch")
+                withdrawn, ids = version_ancestry(db, ctx, view.version_ref)
+                checked_sources(db, ctx, ids)
+                if withdrawn:
+                    raise Rejected("withdrawn_reference")
+                raw = _one(
+                    db.execute(
+                        """SELECT payload->'bounded_study'->'detail' FROM research_version
+                    WHERE (project_id,goal_ref,version_ref)=(%s,%s,%s)""",
+                        (ctx.project, goal, view.study.detail.frozen_version),
+                    )
+                )[0]
+                trial = Proposed.model_validate(raw).proposal.trial
+                live = _clock(db) < view.study.permission.deadline
+            measured = read_trial(trial) if live else None
             return self._step(
                 ctx,
                 goal,
@@ -174,6 +269,7 @@ class SortStudyHost(BoundedHost):
                 "measure",
                 Command(expected_version=view.version_ref),
                 check_release,
+                measured,
             )
         return view
 
@@ -181,13 +277,21 @@ class SortStudyHost(BoundedHost):
         self,
         ctx: CommandContext,
         goal: UUID,
-        approval: SortApproval,
+        approval: SortApproval | SubscriptionApproval,
         pin: str,
         op: Operation | Literal["measure"],
         command: Command,
         check_release: Callable[[], None] | None,
+        measured: Reading | None = None,
     ) -> View:
-        if approval.study != STUDY_ID or approval.project != ctx.project or approval.goal != goal:
+        timed = isinstance(approval, SubscriptionApproval)
+        if (
+            (not timed and approval.study != STUDY_ID)
+            or approval.project != ctx.project
+            or approval.goal != goal
+        ):
+            raise Rejected("sort_approval_binding_mismatch")
+        if isinstance(approval, SubscriptionApproval) and approval.grant != ctx.grant:
             raise Rejected("sort_approval_binding_mismatch")
         # Reuse only the committed initial development observations and their actual S3 object.
         baseline = self.run(ctx, goal)
@@ -209,9 +313,17 @@ class SortStudyHost(BoundedHost):
                 """SELECT version_ref,payload->'bounded_study' FROM research_version
                 WHERE (project_id,goal_ref,kind,record_id)=(%s,%s,'context_manifest',%s)
                 ORDER BY revision""",
-                (ctx.project, goal, STUDY_ID),
+                (ctx.project, goal, approval.study),
             ).fetchall()
-            history = [(ref, SortStudy.model_validate(data)) for ref, data in rows]
+            history: list[tuple[UUID, SortStudy | SubscriptionStudy]] = [
+                (
+                    ref,
+                    SubscriptionStudy.model_validate(data)
+                    if timed
+                    else SortStudy.model_validate(data),
+                )
+                for ref, data in rows
+            ]
             parent = history[-1][0] if history else baseline
             withdrawn, sources = version_ancestry(db, ctx, parent)
             checked_sources(db, ctx, sources)
@@ -220,10 +332,47 @@ class SortStudyHost(BoundedHost):
             now = _clock(db)
             prompt = research_prompt(initial)
             schema = Proposal.model_json_schema()
+            if timed:
+                prompt = subscription_prompt(initial, None, None, None)
+                schema = ResearchChoice.model_json_schema()
             if history:
                 entry = history[-1][1]
                 if entry.permission.approval_sha256 != pin:
                     raise Rejected("sort_release_changed")
+            elif isinstance(approval, SubscriptionApproval):
+                active = db.execute(
+                    """SELECT 1 FROM (SELECT DISTINCT ON (record_id) payload->'bounded_study' AS s
+                    FROM research_version WHERE project_id=%s AND kind='context_manifest'
+                    AND payload->'bounded_study'->>'schema_version'='sort-subscription@1'
+                    ORDER BY record_id,revision DESC) latest WHERE
+                    s->'turn'->>'state' IN ('reserved','send_unknown') OR
+                    (s->'detail'->>'event'<>'waiting' AND (s->'permission'->>'deadline')::timestamptz>clock_timestamp())
+                    LIMIT 1""",
+                    (ctx.project,),
+                ).fetchone()
+                if active:
+                    raise Rejected("subscription_run_unsettled")
+                if op != "open" or not approval.issued_at <= now < approval.not_after:
+                    raise Rejected("sort_window_expired")
+                entry = SubscriptionStudy(
+                    run_ref=approval.study,
+                    previous_version_ref=baseline,
+                    round_number=1,
+                    permission=SubscriptionPermission(
+                        approval_sha256=pin,
+                        owner_event=approval.owner_event,
+                        candidate=approval.candidate,
+                        opened_at=now,
+                        window_seconds=approval.window_seconds,
+                        deadline=min(
+                            approval.not_after, now + timedelta(seconds=approval.window_seconds)
+                        ),
+                    ),
+                    turn=fresh_turn(1, prompt, approval.study),
+                    prior_result=None,
+                    rationale=None,
+                    detail=Observed(observations=initial.observations),
+                )
             else:
                 if op != "open" or not approval.issued_at <= now <= approval.start_by:
                     raise Rejected("sort_open_not_approved")
@@ -244,9 +393,18 @@ class SortStudyHost(BoundedHost):
                     detail=Observed(observations=initial.observations),
                 )
 
-            def append(new: SortStudy) -> None:
+            def append(new: SortStudy | SubscriptionStudy) -> None:
                 nonlocal entry, parent
-                entry = SortStudy.model_validate(
+                if timed:
+                    if check_release:
+                        check_release()
+                    if (
+                        op not in ("open", "finish")
+                        and not isinstance(new.detail, Waiting)
+                        and _clock(db) >= new.permission.deadline
+                    ):
+                        raise Rejected("sort_window_expired")
+                entry = type(new).model_validate(
                     {**new.model_dump(), "previous_version_ref": parent}
                 )
                 unit = _one(
@@ -263,14 +421,18 @@ class SortStudyHost(BoundedHost):
                     inclusion="Approved local development readings and their provenance",
                     exclusion="Private materials and formal holdouts excluded",
                     visible_summary=entry.detail.event,
-                    exposure="Two development exploration turns",
-                    limit=2,
+                    exposure="Public sorting observations under a frozen time window"
+                    if timed
+                    else "Two development exploration turns",
+                    limit=entry.permission.window_seconds
+                    if isinstance(entry, SubscriptionStudy)
+                    else 2,
                     counterexamples=(),
                     bounded_study=entry,
                 )
                 draft = ResearchDraft(
                     goal_ref=goal,
-                    record_id=STUDY_ID,
+                    record_id=approval.study,
                     source_refs=(binding.source.id,),
                     links=(
                         Link(role="research_unit", version_ref=unit),
@@ -282,7 +444,7 @@ class SortStudyHost(BoundedHost):
                 cmd = replace(
                     ctx,
                     expected_version=revision,
-                    command_id=uuid5(STUDY_ID, str(revision)),
+                    command_id=uuid5(approval.study, str(revision)),
                     causation_id=binding.event,
                 )
                 parent = _VersionCommands(db)._record(cmd, draft, "record_sort_study")
@@ -308,8 +470,11 @@ class SortStudyHost(BoundedHost):
             if not history:
                 append(entry)
             if entry.prior_result:
-                prompt = followup_prompt(initial, first_plan(), entry.prior_result)
-                schema = FollowupProposal.model_json_schema()
+                if timed:
+                    prompt = prompt_for_result(initial, history, entry.prior_result)
+                else:
+                    prompt = followup_prompt(initial, first_plan(), entry.prior_result)
+                    schema = FollowupProposal.model_json_schema()
             if entry.turn.request_sha256 != sha256_text(prompt):
                 raise Rejected("sort_context_changed")
             if op != "open" and command.expected_version != parent:
@@ -385,7 +550,35 @@ class SortStudyHost(BoundedHost):
                     else:
                         try:
                             rationale = None
-                            if entry.prior_result:
+                            if timed:
+                                choice = ResearchChoice.model_validate_json(evidence.answer or "")
+                                expected = (
+                                    (
+                                        entry.prior_result.measured_version,
+                                        entry.prior_result.actual.comparisons,
+                                    )
+                                    if entry.prior_result
+                                    else (None, None)
+                                )
+                                if (
+                                    choice.measured_version,
+                                    choice.observed_comparisons,
+                                ) != expected:
+                                    raise ValueError("wrong prior observation")
+                                rationale = choice.reason
+                                if choice.proposal is None:
+                                    update(
+                                        rationale=rationale,
+                                        detail=waiting("model_" + choice.action, choice.reason),
+                                    )
+                                    return View(
+                                        version_ref=parent,
+                                        study=entry,
+                                        prompt=prompt,
+                                        response_schema=schema,
+                                    )
+                                proposal = choice.proposal
+                            elif entry.prior_result:
                                 next_plan = FollowupProposal.model_validate_json(
                                     evidence.answer or ""
                                 )
@@ -442,7 +635,9 @@ class SortStudyHost(BoundedHost):
                 if _clock(db) >= entry.permission.deadline:
                     stop("sort_window_expired")
                 else:
-                    update(detail=Observed(observations=(read_trial(plan.proposal.trial),)))
+                    if measured is None or measured.trial != plan.proposal.trial:
+                        raise Rejected("sort_measurement_mismatch")
+                    update(detail=Observed(observations=(measured,)))
             if op == "advance" and not isinstance(entry.detail, Waiting):
                 if expired:
                     stop("sort_window_expired")
@@ -454,9 +649,15 @@ class SortStudyHost(BoundedHost):
                     plan = history[-3][1].detail
                     if not isinstance(plan, Proposed):
                         raise Rejected("sort_committed_prediction_required")
-                    update(detail=independent_judgment(plan, entry.detail.observations[0]))
+                    actual = entry.detail.observations[0]
+                    if timed and actual.comparisons != recompute(
+                        actual.trial.length, actual.trial.order
+                    ):
+                        stop("independent_measurement_mismatch")
+                    else:
+                        update(detail=independent_judgment(plan, actual))
                 elif isinstance(entry.detail, Judged):
-                    if entry.round_number == 2:
+                    if not timed and entry.round_number == 2:
                         stop("two_round_budget_exhausted")
                     else:
                         source = ResultSource(
@@ -467,12 +668,15 @@ class SortStudyHost(BoundedHost):
                             source_sha256=binding.source.sha256,
                             actual=entry.detail.judgment.actual,
                         )
-                        prompt = followup_prompt(initial, first_plan(), source)
-                        schema = FollowupProposal.model_json_schema()
+                        if timed:
+                            prompt = prompt_for_result(initial, history, source)
+                        else:
+                            prompt = followup_prompt(initial, first_plan(), source)
+                            schema = FollowupProposal.model_json_schema()
                         update(
-                            round_number=2,
+                            round_number=entry.round_number + 1,
                             prior_result=source,
-                            turn=fresh_turn(2, prompt),
+                            turn=fresh_turn(entry.round_number + 1, prompt, approval.study),
                             rationale=None,
                             detail=OrcaTurnEvent(),
                         )

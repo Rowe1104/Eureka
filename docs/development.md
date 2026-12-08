@@ -356,8 +356,21 @@ python tools/run_agenda_turn.py CONTAINER_ID PROJECT_UUID RUN_UUID request.json 
 
 `request.json` 是 goal/sources 对象，`fixture-answer.json` 是绑定原请求的合成答案。每个 run 使用专属日志目录。中断后用原参数重入，只恢复原键已有的交付记录；无法确定发送结果时保持 UNKNOWN。
 
-Codex CLI 0.174.0 在禁用工具和显式重试后，一次 exec 仍可能产生多个推理 POST。其 turn/start 接口缺少能在派发前强制实施的总 token 和推理请求上限。订阅目的地因此返回 `codex_hard_meter_unavailable`。真实实跑依赖可验证的硬计量能力和新授权。旧 WP-04 发布文件只适用于原研究。
+Codex CLI 0.174.0 在禁用工具和显式重试后，一次 exec 仍可能产生多个推理 POST。其 turn/start 接口缺少能在派发前强制实施的总 token 和推理请求上限。原有按后台请求数和 token 硬封顶的 agenda 放行记录仍返回 `codex_hard_meter_unavailable`。e1714 的普通订阅排序研究使用下方独立的时间窗口批准及正常入口。旧 WP-04 发布文件只适用于原研究。
 
 新建 Development 项目时，在 `python -m eureka.private_bootstrap --study "$OBSERVATIONS" --agenda-counter-goal "$MISSION"` 后可加 `--agenda-rounds 1`、`2` 或 `3`，默认一轮。研究包仍按每轮 300 action、9750 world_tick 配置。初始项目账户分别为 300 / 18601、600 / 28351、900 / 38101（action / world_tick）。后两档每多一轮增加该轮的实际用量，末轮沿用原单轮的峰值预留余量。每轮可产生一个主实验和一次独立复验。轮数进入初建清单摘要，重复初始化时核对该摘要；改轮数须另建项目。
 
 已完成的本地原生回执可在期限后按原请求、冻结提示、授权摘要、thread/turn 和计量身份对账。当前 grant 和材料读权仍须有效。宿主登记 `reconciled_after_deadline`、真实的回环计量及答复摘要，保留历史记录；过期交付不产生新选题或发送权。
+
+
+### 公开排序研究的普通订阅运行
+
+新建 Development 排序项目时使用 `python -m eureka.private_bootstrap --bounded-goal "$MISSION"`，启动该项目的正常事件消费者。时间窗口批准记录使用 `subscription-window@1`，绑定唯一 study UUID、project、goal、manager grant、公开使命摘要、实际候选及 runtime image、Codex 0.174.0 二进制摘要、普通订阅账号和 Orca 账号、gpt-6.2-sol/medium。只准公开整数排序条件和本次经复核的测量。批准时冻结 issued_at 和 not_after，并从独立受信配置固定 SHA-256。启动排队时间计入窗口。宿主以只读方式装载 `/run/eureka-sort-release/subscription.json`，使用 Development 域及 `EUREKA_SORT_OWNER_PIN`、`EUREKA_SORT_CANDIDATE`。原 WP-04 两轮批准与本次批准分别验证。
+
+Windows 控制器使用空 `D:/EurekaRun/<study>/workspace`；把同一批准文件放在 `%LOCALAPPDATA%/Eureka/research/subscription-<study>/subscription.json`。从空目录执行：
+
+```sh
+python /path/to/repo/tools/run_sort_study.py --subscription STUDY_UUID --account PROVIDER_ACCOUNT --project PROJECT_UUID --container FULL_CONTAINER_ID --approval-sha256 APPROVED_PIN
+```
+
+进程自动根据 DARE 已提交状态准备/预留、发出单轮原生请求、核对原 thread/turn/模型/档位/提示摘要、保存实际用量、冻结预测、运行白名单测量并独立复算。下一轮据公开测量选择新实验、停止或等待。相同入口恢复原窗口和原 journal；已发出的未知请求占用原键，禁止重发。普通订阅须禁用额外积分和 API 计费；没有合格账号、无法确认费用、签名绑定失效、撤权或到期则停止。后台推理 POST 数不可核实，记录为未知。

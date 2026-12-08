@@ -1,0 +1,150 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "account_ref": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Account Ref",
+      "type": "string"
+    },
+    "candidate": {
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Candidate",
+      "type": "string"
+    },
+    "client": {
+      "const": "local_orca_codex_cli",
+      "title": "Client",
+      "type": "string"
+    },
+    "client_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Client Sha256",
+      "type": "string"
+    },
+    "client_version": {
+      "const": "0.174.0",
+      "title": "Client Version",
+      "type": "string"
+    },
+    "decision": {
+      "const": "owner_released_local_subscription",
+      "title": "Decision",
+      "type": "string"
+    },
+    "destination": {
+      "const": "existing_chatgpt_subscription",
+      "title": "Destination",
+      "type": "string"
+    },
+    "effort": {
+      "const": "medium",
+      "title": "Effort",
+      "type": "string"
+    },
+    "goal": {
+      "format": "uuid",
+      "title": "Goal",
+      "type": "string"
+    },
+    "goal_sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Goal Sha256",
+      "type": "string"
+    },
+    "grant": {
+      "format": "uuid",
+      "title": "Grant",
+      "type": "string"
+    },
+    "incremental_cost_limit": {
+      "const": 0,
+      "title": "Incremental Cost Limit",
+      "type": "integer"
+    },
+    "inputs": {
+      "const": "public_synthetic_sort_counts_and_verified_results",
+      "title": "Inputs",
+      "type": "string"
+    },
+    "issued_at": {
+      "format": "date-time",
+      "title": "Issued At",
+      "type": "string"
+    },
+    "model": {
+      "const": "gpt-6.2-sol",
+      "title": "Model",
+      "type": "string"
+    },
+    "not_after": {
+      "format": "date-time",
+      "title": "Not After",
+      "type": "string"
+    },
+    "orca_account": {
+      "format": "uuid",
+      "title": "Orca Account",
+      "type": "string"
+    },
+    "owner_event": {
+      "maxLength": 512,
+      "minLength": 1,
+      "title": "Owner Event",
+      "type": "string"
+    },
+    "project": {
+      "format": "uuid",
+      "title": "Project",
+      "type": "string"
+    },
+    "runtime_image": {
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "title": "Runtime Image",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "subscription-window@1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "study": {
+      "format": "uuid",
+      "title": "Study",
+      "type": "string"
+    },
+    "window_seconds": {
+      "maximum": 1800,
+      "minimum": 1,
+      "title": "Window Seconds",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "decision",
+    "owner_event",
+    "study",
+    "project",
+    "goal",
+    "grant",
+    "goal_sha256",
+    "candidate",
+    "runtime_image",
+    "client",
+    "client_version",
+    "client_sha256",
+    "account_ref",
+    "orca_account",
+    "model",
+    "effort",
+    "destination",
+    "inputs",
+    "incremental_cost_limit",
+    "issued_at",
+    "not_after",
+    "window_seconds"
+  ],
+  "title": "SubscriptionApproval",
+  "type": "object"
+}

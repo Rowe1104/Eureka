@@ -9,6 +9,7 @@ from uuid import UUID
 
 from eureka.dare.domain.authority import Rejected
 from eureka.dare.sort_approval import SortApproval
+from eureka.dare.subscription_window import SubscriptionApproval
 from eureka.private_runtime import Deployment
 from eureka.sort_study import Command, Operation, SortStudyHost
 
@@ -18,6 +19,9 @@ def main() -> None:
     parser.add_argument("project", type=UUID)
     parser.add_argument(
         "operation", choices=("open", "reserve", "check", "finish", "advance", "block")
+    )
+    parser.add_argument(
+        "--subscription", action="store_true", help="Use the separately pinned time-window release"
     )
     args = parser.parse_args()
     if (
@@ -33,9 +37,17 @@ def main() -> None:
     release_dir = Path("/run/eureka-sort-release")
     pin = os.environ["EUREKA_SORT_OWNER_PIN"]
 
-    def release() -> SortApproval:
+    def release() -> SortApproval | SubscriptionApproval:
         if (release_dir / "withdrawn").exists():
             raise Rejected("sort_release_withdrawn")
+        if args.subscription:
+            return SubscriptionApproval.verify(
+                (release_dir / "subscription.json").read_bytes(),
+                pin,
+                project,
+                goal,
+                os.environ["EUREKA_SORT_CANDIDATE"],
+            )
         return SortApproval.verify(
             (release_dir / "c2-approval.json").read_bytes(),
             pin,
