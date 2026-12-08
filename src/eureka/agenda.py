@@ -89,6 +89,10 @@ class ReplayProposer:
         self.replay = replay
 
     def propose(self, context: AgendaInput) -> tuple[ReplayOrigin, AgendaAnswer]:
+        origin, text = self.response(context)
+        return origin, parse_answer(context, text)
+
+    def response(self, context: AgendaInput) -> tuple[ReplayOrigin, str]:
         text = self.replay.content
         thread = turn = model = None
         if self.replay.format == "codex_thread_read":
@@ -129,13 +133,17 @@ class ReplayProposer:
             if not isinstance(final_text, str):
                 raise ValueError("missing Codex text")
             text = final_text
-        answer = AgendaAnswer.model_validate(json.loads(text, object_pairs_hook=_unique))
-        if (answer.request_ref, answer.context_sha256) != (context.request_ref, context.digest):
-            raise Rejected("agenda_replay_binding_mismatch")
         return ReplayOrigin(
             format=self.replay.format,
             content_sha256=self.replay.digest,
             thread_ref=thread,
             turn_ref=turn,
             reported_model=model,
-        ), answer
+        ), text
+
+
+def parse_answer(context: AgendaInput, text: str) -> AgendaAnswer:
+    answer = AgendaAnswer.model_validate(json.loads(text, object_pairs_hook=_unique))
+    if (answer.request_ref, answer.context_sha256) != (context.request_ref, context.digest):
+        raise Rejected("agenda_replay_binding_mismatch")
+    return answer

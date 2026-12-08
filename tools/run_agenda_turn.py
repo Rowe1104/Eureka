@@ -43,7 +43,7 @@ def run_turn(view: dict[str, Any], fixture_answer: str, guard: Any) -> dict[str,
         prompt=view["prompt"],
         fixture_answer=fixture_answer,
         guard=guard,
-        request_limit=release["max_requests"],
+        request_limit=min(release["max_requests"], release["max_tokens"] // 5),
         timeout=min(30, remaining),
         capture=True,
     )

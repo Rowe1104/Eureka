@@ -9,7 +9,7 @@ from uuid import UUID, uuid5
 
 from psycopg import Connection
 
-from eureka.agenda import AgendaRequest, Replay, ReplayProposer
+from eureka.agenda import AgendaRequest, Replay, ReplayProposer, parse_answer
 from eureka.agenda_host import AgendaHost, _context, _Records
 from eureka.dare.agenda_admission import AgendaRelease, NativeMeter, Submission
 from eureka.dare.domain.authority import CommandContext, Rejected, Scope
@@ -77,9 +77,17 @@ class AgendaDispatchHost(AgendaHost):
             visible.digest,
         ) or release.account != "no_credentials":
             raise Rejected("agenda_release_binding_mismatch")
-        parsed = (
-            ReplayProposer(replay).propose(visible) if operation == "finish" and replay else None
-        )
+        parsed = None
+        if operation == "finish" and replay:
+            if replay.format != "codex_thread_read":
+                raise Rejected("native_turn_required")
+            origin, text = ReplayProposer(replay).response(visible)
+            try:
+                answer = parse_answer(visible, text)
+            except (ValueError, RecursionError, Rejected):
+                # The native effect is known even when the proposal itself must be rejected.
+                answer = None
+            parsed = origin, answer
         with self._authorized(ctx, Scope.ADMIN, write_project=True) as (db, project, grant):
             _authorize(db, ctx, grant, Scope.RESEARCH_READ)
             current, event = _context(db, ctx, project.policy_id, spec, visible.sources)

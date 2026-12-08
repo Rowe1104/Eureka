@@ -474,7 +474,7 @@ class AgendaHost(DiscoveryHost):
             context_sha256=visible.digest,
             origin=origin,
             status="rejected",
-            reason="invalid_replay",
+            reason="invalid_replay" if mode == "offline_replay" else "invalid_native_answer",
         )
         if answer:
             pool = policy_pool(db, ctx, policy)

@@ -11,7 +11,7 @@ import pytest
 from mypy_boto3_s3 import S3Client
 
 from eureka.agenda import AgendaInput, AgendaRequest, Replay, ReplayProposer
-from eureka.agenda_dispatch import AgendaDispatchHost, release_record
+from eureka.agenda_dispatch import AgendaDispatchHost, DispatchView, release_record
 from eureka.agenda_host import AgendaHost
 from eureka.dare.agenda_admission import AgendaRelease, NativeMeter
 from eureka.dare.agenda_contracts import (
@@ -378,3 +378,48 @@ def _exercise_dispatch(
     )
     with pytest.raises(Rejected, match="reservation_mismatch"):
         host.native(ctx, spec, "finish", approval, reservation=uuid4(), replay=replay, meter=meter)
+
+    # A known native turn with a malformed proposal settles once and frees the project.
+    original = host.native(other_ctx, spec, "reserve", lambda: ("c" * 64, new_release))
+    malformed_data = {
+        **data,
+        "prompt_sha256": hashlib.sha256(later.prompt().encode()).hexdigest(),
+        "thread_ref": uuid4(),
+        "turn_ref": uuid4(),
+    }
+    malformed = Replay(
+        format="codex_thread_read",
+        content=json.dumps({**malformed_data, "answer": "{}"}, default=str),
+    )
+    spent = meter.model_copy(
+        update={**malformed_data, "request_ref": later.request_ref, "release_sha256": "c" * 64}
+    )
+
+    def settle() -> DispatchView:
+        return host.native(
+            other_ctx,
+            spec,
+            "finish",
+            lambda: ("c" * 64, new_release),
+            reservation=original.reservation,
+            replay=malformed,
+            meter=spent,
+        )
+
+    refused = settle()
+    assert (
+        refused == settle()
+        and refused.submission.meter == spent
+        and refused.submission.selection_version
+    )
+    with pytest.raises(Rejected, match="selection_unavailable"):
+        host.selected(other_ctx, spec.goal, refused.submission.selection_version)
+    third_ctx = replace(ctx, command_id=uuid4())
+    _, third = host.freeze(third_ctx, spec)
+    released = release.model_copy(
+        update={"request_ref": third.request_ref, "context_sha256": third.digest}
+    )
+    assert (
+        host.native(third_ctx, spec, "reserve", lambda: ("d" * 64, released)).prompt
+        == third.prompt()
+    )

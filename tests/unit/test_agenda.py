@@ -84,3 +84,34 @@ def test_round_limit_requires_agenda_development(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("EUREKA_PRIVATE_PREVIEW", "1")
     with pytest.raises(Rejected, match="invalid_agenda_counter_goal"):
         bootstrap(agenda_goal="Synthetic mission", agenda_rounds=2)
+
+
+def test_native_receiver_caps_responses_before_sending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path("tools").resolve()))
+    bridge = importlib.import_module("run_agenda_turn")
+    binary = tmp_path / "synthetic-client"
+    binary.write_bytes(b"fixture")
+    monkeypatch.setattr(bridge.shutil, "which", lambda _: str(binary))
+    calls = []
+
+    def stop_at_receiver(*args: object, **kwargs: object) -> None:
+        calls.append(kwargs["request_limit"])
+        raise RuntimeError("checked_before_transport")
+
+    monkeypatch.setattr(bridge, "probe", stop_at_receiver)
+    view = {
+        "release": dict(
+            destination="credential_free_loopback",
+            account="no_credentials",
+            client_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+            deadline="2099-01-01T00:00:00+00:00",
+            max_requests=2,
+            max_tokens=5,
+        ),
+        "prompt": "Synthetic",
+    }
+    with pytest.raises(RuntimeError, match="checked_before_transport"):
+        bridge.run_turn(view, "{}", lambda: None)
+    assert calls == [1]
